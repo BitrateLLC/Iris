@@ -1,0 +1,210 @@
+# Iris Routing Daemon Full Example Configuration (Linux)
+
+router_id = "10.0.0.1"
+control_socket = "/run/iris/iris.ctl"
+
+[[tables]]
+name = "master4"
+family = "ipv4"
+
+[[tables]]
+name = "vrf100"
+family = "ipv4"
+
+[[tables]]
+name = "master6"
+family = "ipv6"
+
+# BIRD-like Filter DSL with live RPKI ROA validation & COW attribute mutation
+[filters.bgp_in_policy]
+default_action = "accept"
+script = """
+if roa_check() == ROA_INVALID then reject;
+if net ~ [ 0.0.0.0/0, 127.0.0.0/8+ ] then reject;
+if net ~ [ 10.0.0.0/8{16,24} ] then {
+    bgp_local_pref = 150;
+    bgp_community.add((65001, 100));
+    bgp_large_community.add((65001, 1, 100));
+    accept;
+}
+accept;
+"""
+
+[filters.export_to_kernel]
+default_action = "reject"
+
+[[filters.export_to_kernel.rules]]
+match_source = "static"
+action = "accept"
+
+[[filters.export_to_kernel.rules]]
+match_source = "ospf"
+action = "accept"
+
+[[filters.export_to_kernel.rules]]
+match_source = "bgp"
+action = "accept"
+
+[filters.export_to_bgp]
+default_action = "reject"
+
+[[filters.export_to_bgp.rules]]
+match_prefix = "10.0.0.0/8"
+min_prefix_len = 16
+max_prefix_len = 24
+action = "accept"
+
+[[protocols]]
+name = "rpki_validator"
+type = "rpki"
+table = "master4"
+# remote = "127.0.0.1:3323"
+refresh_secs = 600
+retry_secs = 30
+
+[[protocols.static_roas]]
+prefix = "203.0.113.0/24"
+max_len = 24
+asn = 65002
+
+[[protocols]]
+name = "bfd4"
+type = "bfd"
+table = "master4"
+bind_addr = "0.0.0.0:3784"
+
+[[protocols.neighbors]]
+peer_addr = "192.0.2.2:3784"
+min_tx_ms = 100
+min_rx_ms = 100
+multiplier = 3
+
+[[protocols]]
+name = "direct4"
+type = "direct"
+table = "master4"
+preference = 240
+scan_interval_secs = 10
+interfaces = ["eth*", "ens*"]
+exclude = ["lo"]
+
+[[protocols]]
+name = "static4"
+type = "static"
+table = "master4"
+preference = 200
+
+[[protocols.routes]]
+prefix = "10.10.0.0/16"
+nexthop = "192.168.1.1"
+interface = "eth0"
+
+[[protocols.routes]]
+prefix = "198.51.100.0/24"
+dest = "blackhole"
+
+[[protocols]]
+name = "ospf4"
+type = "ospf"
+table = "master4"
+area_id = "0.0.0.0"
+bind_addr = "0.0.0.0:10089"
+# Or use native Linux IP Protocol 89 Raw Socket (requires CAP_NET_RAW):
+# raw_local_ip = "192.0.2.1"
+# raw_interface = "eth0"
+hello_interval_secs = 10
+dead_interval_secs = 40
+preference = 150
+router_priority = 1
+broadcast = false
+bfd = true
+# export_filter = "export_to_bgp"
+
+[[protocols.stubs]]
+prefix = "10.10.0.0/16"
+cost = 10
+
+[[protocols.peers]]
+peer_router_id = "10.0.0.2"
+peer_endpoint = "192.0.2.2:10089"
+gateway = "192.0.2.2"
+interface = "eth0"
+cost = 10
+
+[[protocols]]
+name = "agg4"
+type = "aggregator"
+table = "master4"
+preference = 190
+
+[[protocols.summaries]]
+prefix = "10.0.0.0/8"
+as_set = true
+min_contributors = 1
+
+[[protocols]]
+name = "babel4"
+type = "babel"
+table = "master4"
+bind_addr = "0.0.0.0:6696"
+hello_interval_secs = 4
+update_interval_secs = 16
+preference = 130
+
+[[protocols.peers]]
+endpoint = "192.0.2.2:6696"
+gateway = "192.0.2.2"
+interface = "wg0"
+rxcost = 96
+
+[[protocols]]
+name = "pipe_vrf100"
+type = "pipe"
+table = "master4"
+peer_table = "vrf100"
+
+[[protocols]]
+name = "bgp_upstream"
+type = "bgp"
+table = "master4"
+local_as = 65001
+peer_as = 65002
+peer_addr = "192.0.2.2"
+peer_port = 179
+hold_time = 90
+next_hop_self = true
+igp_table = "master4"
+graceful_restart = true
+gr_time = 120
+bfd = true
+rpki_reload = true
+import_filter = "bgp_in_policy"
+export_filter = "export_to_bgp"
+
+[protocols.import_limit]
+max_routes = 100000
+action = "warn"
+
+[[protocols]]
+name = "mrt_master4"
+type = "mrt"
+table = "master4"
+filename = "/var/log/iris/master4.mrt"
+period_secs = 300
+
+# [[protocols]]
+# name = "bmp_collector"
+# type = "bmp"
+# table = "master4"
+# collector = "127.0.0.1:11019"
+# sys_name = "iris-edge-01"
+
+[[protocols]]
+name = "kernel4"
+type = "kernel"
+table = "master4"
+kernel_table = 254
+learn = false
+persist = false
+ecmp_limit = 8
+export_filter = "export_to_kernel"

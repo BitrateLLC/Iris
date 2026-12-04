@@ -1,0 +1,6 @@
+/target
+Cargo.lock
+/bird
+*.ctl
+*.pid
+.DS_Store

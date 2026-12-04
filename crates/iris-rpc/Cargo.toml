@@ -1,0 +1,16 @@
+[package]
+name = "iris-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-types.workspace = true
+iris-rib.workspace = true
+iris-core.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

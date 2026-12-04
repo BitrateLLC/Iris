@@ -1,0 +1,367 @@
+//! RPKI-to-Router (RTR) binary PDU encoder & decoder (RFC 6810 v0 / RFC 8210 v1).
+//!
+//! Analogous to BIRD's `proto/rpki/packets.c`.
+
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use ipnet::{Ipv4Net, Ipv6Net};
+use iris_types::{NetAddr, RoaRecord};
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const PDU_SERIAL_NOTIFY: u8 = 0;
+pub const PDU_SERIAL_QUERY: u8 = 1;
+pub const PDU_RESET_QUERY: u8 = 2;
+pub const PDU_CACHE_RESPONSE: u8 = 3;
+pub const PDU_IPV4_PREFIX: u8 = 4;
+pub const PDU_IPV6_PREFIX: u8 = 6;
+pub const PDU_END_OF_DATA: u8 = 7;
+pub const PDU_CACHE_RESET: u8 = 8;
+pub const PDU_ERROR_REPORT: u8 = 10;
+
+#[derive(Debug, Error)]
+pub enum RtrError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid RTR PDU length {0}")]
+    InvalidLength(u32),
+    #[error("malformed RTR PDU: {0}")]
+    Malformed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RtrPdu {
+    SerialNotify {
+        version: u8,
+        session_id: u16,
+        serial: u32,
+    },
+    SerialQuery {
+        version: u8,
+        session_id: u16,
+        serial: u32,
+    },
+    ResetQuery {
+        version: u8,
+    },
+    CacheResponse {
+        version: u8,
+        session_id: u16,
+    },
+    Ipv4Prefix {
+        version: u8,
+        announce: bool,
+        record: RoaRecord,
+    },
+    Ipv6Prefix {
+        version: u8,
+        announce: bool,
+        record: RoaRecord,
+    },
+    EndOfData {
+        version: u8,
+        session_id: u16,
+        serial: u32,
+        /// Present in RTR v1 (RFC 8210); `None` in RTR v0 (RFC 6810).
+        refresh_interval: Option<u32>,
+        retry_interval: Option<u32>,
+        expire_interval: Option<u32>,
+    },
+    CacheReset {
+        version: u8,
+    },
+    ErrorReport {
+        version: u8,
+        error_code: u16,
+        text: String,
+    },
+}
+
+pub fn encode_pdu(pdu: &RtrPdu) -> Vec<u8> {
+    let mut out = Vec::new();
+    match pdu {
+        RtrPdu::SerialNotify {
+            version,
+            session_id,
+            serial,
+        } => {
+            out.push(*version);
+            out.push(PDU_SERIAL_NOTIFY);
+            out.extend_from_slice(&session_id.to_be_bytes());
+            out.extend_from_slice(&12u32.to_be_bytes());
+            out.extend_from_slice(&serial.to_be_bytes());
+        }
+        RtrPdu::SerialQuery {
+            version,
+            session_id,
+            serial,
+        } => {
+            out.push(*version);
+            out.push(PDU_SERIAL_QUERY);
+            out.extend_from_slice(&session_id.to_be_bytes());
+            out.extend_from_slice(&12u32.to_be_bytes());
+            out.extend_from_slice(&serial.to_be_bytes());
+        }
+        RtrPdu::ResetQuery { version } => {
+            out.push(*version);
+            out.push(PDU_RESET_QUERY);
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&8u32.to_be_bytes());
+        }
+        RtrPdu::CacheResponse {
+            version,
+            session_id,
+        } => {
+            out.push(*version);
+            out.push(PDU_CACHE_RESPONSE);
+            out.extend_from_slice(&session_id.to_be_bytes());
+            out.extend_from_slice(&8u32.to_be_bytes());
+        }
+        RtrPdu::Ipv4Prefix {
+            version,
+            announce,
+            record,
+        } => {
+            if let NetAddr::V4(net) = record.prefix {
+                out.push(*version);
+                out.push(PDU_IPV4_PREFIX);
+                out.extend_from_slice(&0u16.to_be_bytes());
+                out.extend_from_slice(&20u32.to_be_bytes());
+                out.push(u8::from(*announce));
+                out.push(net.prefix_len());
+                out.push(record.max_len);
+                out.push(0);
+                out.extend_from_slice(&net.network().octets());
+                out.extend_from_slice(&record.asn.to_be_bytes());
+            }
+        }
+        RtrPdu::Ipv6Prefix {
+            version,
+            announce,
+            record,
+        } => {
+            if let NetAddr::V6(net) = record.prefix {
+                out.push(*version);
+                out.push(PDU_IPV6_PREFIX);
+                out.extend_from_slice(&0u16.to_be_bytes());
+                out.extend_from_slice(&32u32.to_be_bytes());
+                out.push(u8::from(*announce));
+                out.push(net.prefix_len());
+                out.push(record.max_len);
+                out.push(0);
+                out.extend_from_slice(&net.network().octets());
+                out.extend_from_slice(&record.asn.to_be_bytes());
+            }
+        }
+        RtrPdu::EndOfData {
+            version,
+            session_id,
+            serial,
+            refresh_interval,
+            retry_interval,
+            expire_interval,
+        } => {
+            out.push(*version);
+            out.push(PDU_END_OF_DATA);
+            out.extend_from_slice(&session_id.to_be_bytes());
+            if *version >= 1 {
+                out.extend_from_slice(&24u32.to_be_bytes());
+                out.extend_from_slice(&serial.to_be_bytes());
+                out.extend_from_slice(&refresh_interval.unwrap_or(3600).to_be_bytes());
+                out.extend_from_slice(&retry_interval.unwrap_or(600).to_be_bytes());
+                out.extend_from_slice(&expire_interval.unwrap_or(7200).to_be_bytes());
+            } else {
+                out.extend_from_slice(&12u32.to_be_bytes());
+                out.extend_from_slice(&serial.to_be_bytes());
+            }
+        }
+        RtrPdu::CacheReset { version } => {
+            out.push(*version);
+            out.push(PDU_CACHE_RESET);
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&8u32.to_be_bytes());
+        }
+        RtrPdu::ErrorReport {
+            version,
+            error_code,
+            text,
+        } => {
+            let text_bytes = text.as_bytes();
+            let total_len = (16 + text_bytes.len()) as u32;
+            out.push(*version);
+            out.push(PDU_ERROR_REPORT);
+            out.extend_from_slice(&error_code.to_be_bytes());
+            out.extend_from_slice(&total_len.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes()); // encapsulated PDU len = 0
+            out.extend_from_slice(&(text_bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(text_bytes);
+        }
+    }
+    out
+}
+
+pub async fn write_pdu<W: AsyncWrite + Unpin>(writer: &mut W, pdu: &RtrPdu) -> Result<(), RtrError> {
+    let bytes = encode_pdu(pdu);
+    writer.write_all(&bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, RtrError> {
+    let mut header = [0u8; 8];
+    reader.read_exact(&mut header).await?;
+    let version = header[0];
+    let pdu_type = header[1];
+    let session_or_code = u16::from_be_bytes([header[2], header[3]]);
+    let total_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+
+    if total_len < 8 || total_len > 65536 {
+        return Err(RtrError::InvalidLength(total_len));
+    }
+
+    let body_len = (total_len - 8) as usize;
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
+        reader.read_exact(&mut body).await?;
+    }
+
+    match pdu_type {
+        PDU_SERIAL_NOTIFY if body.len() == 4 => Ok(RtrPdu::SerialNotify {
+            version,
+            session_id: session_or_code,
+            serial: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+        }),
+        PDU_SERIAL_QUERY if body.len() == 4 => Ok(RtrPdu::SerialQuery {
+            version,
+            session_id: session_or_code,
+            serial: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+        }),
+        PDU_RESET_QUERY => Ok(RtrPdu::ResetQuery { version }),
+        PDU_CACHE_RESPONSE => Ok(RtrPdu::CacheResponse {
+            version,
+            session_id: session_or_code,
+        }),
+        PDU_IPV4_PREFIX if body.len() == 12 => {
+            let announce = (body[0] & 1) != 0;
+            let plen = body[1];
+            let max_len = body[2];
+            let ip = Ipv4Addr::new(body[4], body[5], body[6], body[7]);
+            let asn = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
+            let net = Ipv4Net::new(ip, plen)
+                .map_err(|e| RtrError::Malformed(e.to_string()))?
+                .trunc();
+            Ok(RtrPdu::Ipv4Prefix {
+                version,
+                announce,
+                record: RoaRecord {
+                    prefix: NetAddr::V4(net),
+                    max_len,
+                    asn,
+                },
+            })
+        }
+        PDU_IPV6_PREFIX if body.len() == 24 => {
+            let announce = (body[0] & 1) != 0;
+            let plen = body[1];
+            let max_len = body[2];
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&body[4..20]);
+            let ip = Ipv6Addr::from(octets);
+            let asn = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
+            let net = Ipv6Net::new(ip, plen)
+                .map_err(|e| RtrError::Malformed(e.to_string()))?
+                .trunc();
+            Ok(RtrPdu::Ipv6Prefix {
+                version,
+                announce,
+                record: RoaRecord {
+                    prefix: NetAddr::V6(net),
+                    max_len,
+                    asn,
+                },
+            })
+        }
+        PDU_END_OF_DATA if body.len() >= 4 => {
+            let serial = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            let (refresh, retry, expire) = if version >= 1 && body.len() >= 16 {
+                (
+                    Some(u32::from_be_bytes([body[4], body[5], body[6], body[7]])),
+                    Some(u32::from_be_bytes([body[8], body[9], body[10], body[11]])),
+                    Some(u32::from_be_bytes([body[12], body[13], body[14], body[15]])),
+                )
+            } else {
+                (None, None, None)
+            };
+            Ok(RtrPdu::EndOfData {
+                version,
+                session_id: session_or_code,
+                serial,
+                refresh_interval: refresh,
+                retry_interval: retry,
+                expire_interval: expire,
+            })
+        }
+        PDU_CACHE_RESET => Ok(RtrPdu::CacheReset { version }),
+        PDU_ERROR_REPORT => {
+            // RFC 8210 §5.10 layout after 8-byte header:
+            //   [0..4]                       encap_len (u32)
+            //   [4..4+encap_len]             encapsulated erroneous PDU
+            //   [4+encap_len..8+encap_len]   text_len (u32)
+            //   [8+encap_len..8+encap_len+text_len] UTF-8 diagnostic text
+            if body.len() < 8 {
+                return Err(RtrError::Malformed("ErrorReport body too short".into()));
+            }
+            let encap_len = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            let text_len_off = 4usize
+                .checked_add(encap_len)
+                .ok_or_else(|| RtrError::Malformed("ErrorReport encap_len overflow".into()))?;
+            if text_len_off + 4 > body.len() {
+                return Err(RtrError::Malformed("ErrorReport encapsulated PDU truncated".into()));
+            }
+            let text_len = u32::from_be_bytes([
+                body[text_len_off],
+                body[text_len_off + 1],
+                body[text_len_off + 2],
+                body[text_len_off + 3],
+            ]) as usize;
+            let text_start = text_len_off + 4;
+            let text_end = text_start
+                .checked_add(text_len)
+                .ok_or_else(|| RtrError::Malformed("ErrorReport text_len overflow".into()))?;
+            if text_end > body.len() {
+                return Err(RtrError::Malformed("ErrorReport text truncated".into()));
+            }
+            Ok(RtrPdu::ErrorReport {
+                version,
+                error_code: session_or_code,
+                text: String::from_utf8_lossy(&body[text_start..text_end]).to_string(),
+            })
+        }
+        other => Err(RtrError::Malformed(format!(
+            "unexpected RTR PDU type {other} len={total_len}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[tokio::test]
+    async fn rtr_v1_pdu_roundtrip() {
+        let pdu = RtrPdu::Ipv4Prefix {
+            version: 1,
+            announce: true,
+            record: RoaRecord {
+                prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+                max_len: 24,
+                asn: 65001,
+            },
+        };
+        let bytes = encode_pdu(&pdu);
+        let mut cursor = std::io::Cursor::new(bytes);
+        let decoded = read_pdu(&mut cursor).await.unwrap();
+        assert_eq!(pdu, decoded);
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "iris-proto-ospf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-types.workspace = true
+iris-filter.workspace = true
+iris-rib.workspace = true
+iris-core.workspace = true
+ipnet.workspace = true
+socket2.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+iris-sys.workspace = true

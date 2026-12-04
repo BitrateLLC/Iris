@@ -1,0 +1,18 @@
+[package]
+name = "iris-proto-bfd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-types.workspace = true
+iris-rib.workspace = true
+iris-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+iris-sys.workspace = true

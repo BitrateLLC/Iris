@@ -1,0 +1,175 @@
+name: CI & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  test:
+    name: Test Workspace (21 crates)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: iris-test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            iris-test-${{ runner.os }}-
+
+      - name: Check all workspace targets (-D warnings)
+        run: cargo check --workspace --all-targets
+
+      - name: Run full workspace test suite
+        run: cargo test --workspace
+
+      - name: Verify RIB benchmark example compiles
+        run: cargo build -p iris-rib --example bench_rib
+
+      - name: Verify pure-Rust zero C/OpenSSL/ring dependencies
+        shell: bash
+        run: |
+          if cargo tree --workspace | grep -E '\b(ring|aws-lc|openssl|boring|mbedtls|cc|cmake)\b'; then
+            echo "ERROR: forbidden C/crypto dependency found!"
+            exit 1
+          fi
+
+      - name: Smoke-check iris.toml.example with irisd --parse-only
+        run: cargo run --bin irisd -- --parse-only -c iris.toml.example
+
+  build:
+    name: Build Iris (${{ matrix.arch }})
+    needs: test
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-amd64
+            target: x86_64-unknown-linux-gnu
+            expected_elf: "x86-64"
+            cross: false
+          - arch: linux-arm64
+            target: aarch64-unknown-linux-gnu
+            expected_elf: "ARM aarch64"
+            cross: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install aarch64 GNU cross-linker
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: iris-release-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            iris-release-${{ matrix.target }}-
+
+      - name: Build, verify, and package irisd + irisctl (${{ matrix.target }})
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          cargo build --release --bin irisd --bin irisctl --target ${{ matrix.target }}
+
+          IRISD="target/${{ matrix.target }}/release/irisd"
+          IRISCTL="target/${{ matrix.target }}/release/irisctl"
+
+          for BIN in "$IRISD" "$IRISCTL"; do
+            INFO="$(file "$BIN")"
+            echo "$INFO"
+            [[ "$INFO" == *"${{ matrix.expected_elf }}"* ]]
+            echo "Dynamic dependencies ($(basename "$BIN")):"
+            readelf -d "$BIN" | grep NEEDED || true
+            if readelf -d "$BIN" | grep -E 'libssl|libcrypto'; then
+              echo "ERROR: unexpected OpenSSL dependency found in $(basename "$BIN")!"
+              exit 1
+            fi
+          done
+
+          PKG="iris-${VERSION}-${{ matrix.arch }}"
+          mkdir -p "dist/${PKG}" release-assets
+          cp "$IRISD" "dist/${PKG}/irisd"
+          cp "$IRISCTL" "dist/${PKG}/irisctl"
+          chmod +x "dist/${PKG}/irisd" "dist/${PKG}/irisctl"
+          cp iris.toml.example "dist/${PKG}/iris.toml.example"
+          tar -C dist -czf "release-assets/${PKG}.tar.gz" "${PKG}"
+          (cd release-assets && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh release-assets/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iris-${{ matrix.arch }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS.txt

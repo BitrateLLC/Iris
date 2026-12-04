@@ -1,0 +1,36 @@
+[package]
+name = "irisd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "irisd"
+path = "src/main.rs"
+
+[dependencies]
+iris-types.workspace = true
+iris-config.workspace = true
+iris-core.workspace = true
+iris-sys.workspace = true
+iris-rpc.workspace = true
+iris-proto-static.workspace = true
+iris-proto-direct.workspace = true
+iris-proto-pipe.workspace = true
+iris-proto-bgp.workspace = true
+iris-proto-ospf.workspace = true
+iris-proto-bfd.workspace = true
+iris-proto-rpki.workspace = true
+iris-proto-mrt.workspace = true
+iris-proto-bmp.workspace = true
+iris-proto-aggregator.workspace = true
+iris-proto-babel.workspace = true
+iris-proto-kernel.workspace = true
+ipnet.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

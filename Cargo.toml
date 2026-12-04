@@ -1,0 +1,80 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/iris-types",
+    "crates/iris-filter",
+    "crates/iris-rib",
+    "crates/iris-sys",
+    "crates/iris-core",
+    "crates/iris-config",
+    "crates/iris-rpc",
+    "crates/irisd",
+    "crates/irisctl",
+    "proto/static",
+    "proto/direct",
+    "proto/pipe",
+    "proto/bgp",
+    "proto/ospf",
+    "proto/bfd",
+    "proto/rpki",
+    "proto/mrt",
+    "proto/bmp",
+    "proto/aggregator",
+    "proto/babel",
+    "proto/kernel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Core workspace crates
+iris-types = { path = "crates/iris-types" }
+iris-filter = { path = "crates/iris-filter" }
+iris-rib = { path = "crates/iris-rib" }
+iris-sys = { path = "crates/iris-sys" }
+iris-core = { path = "crates/iris-core" }
+iris-config = { path = "crates/iris-config" }
+iris-rpc = { path = "crates/iris-rpc" }
+
+# Protocol plugins
+iris-proto-static = { path = "proto/static" }
+iris-proto-direct = { path = "proto/direct" }
+iris-proto-pipe = { path = "proto/pipe" }
+iris-proto-bgp = { path = "proto/bgp" }
+iris-proto-ospf = { path = "proto/ospf" }
+iris-proto-bfd = { path = "proto/bfd" }
+iris-proto-rpki = { path = "proto/rpki" }
+iris-proto-mrt = { path = "proto/mrt" }
+iris-proto-bmp = { path = "proto/bmp" }
+iris-proto-aggregator = { path = "proto/aggregator" }
+iris-proto-babel = { path = "proto/babel" }
+iris-proto-kernel = { path = "proto/kernel" }
+
+# Async & networking
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+futures = "0.3"
+ipnet = { version = "2", features = ["serde"] }
+socket2 = "0.6"
+
+# Linux Netlink (used under target_os = "linux")
+rtnetlink = "0.14"
+netlink-packet-core = "0.7"
+netlink-packet-route = "0.19"
+netlink-sys = "0.8"
+
+# Serialization & config
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+toml = "0.8"
+
+# CLI & observability
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2"
+anyhow = "1"

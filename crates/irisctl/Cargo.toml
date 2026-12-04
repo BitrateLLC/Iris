@@ -1,0 +1,16 @@
+[package]
+name = "irisctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "irisctl"
+path = "src/main.rs"
+
+[dependencies]
+iris-types.workspace = true
+iris-rpc.workspace = true
+clap.workspace = true
+tokio.workspace = true
+anyhow.workspace = true

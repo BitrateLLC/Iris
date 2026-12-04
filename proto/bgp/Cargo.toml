@@ -1,0 +1,18 @@
+[package]
+name = "iris-proto-bgp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-types.workspace = true
+iris-filter.workspace = true
+iris-rib.workspace = true
+iris-core.workspace = true
+iris-sys.workspace = true
+ipnet.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
