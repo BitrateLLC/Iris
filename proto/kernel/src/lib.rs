@@ -22,6 +22,35 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 const DEFAULT_SCAN_SECS: u64 = 30;
+/// Linux kernel default IPv6 user route priority (`IP6_RT_PRIO_USER = 1024`) when RTA_PRIORITY is unset.
+const IPV6_DEFAULT_METRIC: u32 = 1024;
+/// Linux `RTPROT_KERNEL` (2) connected routes managed by `direct`, never learned as foreign kernel routes.
+const RTPROT_KERNEL: u8 = 2;
+
+fn metrics_match(family: AddrFamily, actual: Option<u32>, expected: Option<u32>) -> bool {
+    actual == expected
+        || (family == AddrFamily::Ipv6 && expected.is_none() && actual == Some(IPV6_DEFAULT_METRIC))
+}
+
+fn needs_delete_before_replace(prefix: NetAddr, prev: &KernelRoute, next: &KernelRoute) -> bool {
+    if !metrics_match(prefix.family(), prev.metric, next.metric) {
+        return true;
+    }
+    if prefix.family() == AddrFamily::Ipv6 {
+        if std::mem::discriminant(&prev.dest) != std::mem::discriminant(&next.dest) {
+            return true;
+        }
+        // Linux IPv6 NLM_F_REPLACE fails or duplicates when toggling single-hop <-> ECMP multipath
+        if let (
+            iris_types::RouteDest::Unicast(a),
+            iris_types::RouteDest::Unicast(b),
+        ) = (&prev.dest, &next.dest)
+            && (a.len() > 1) != (b.len() > 1) {
+                return true;
+            }
+    }
+    false
+}
 
 pub struct KernelProtocol {
     name: String,
@@ -78,7 +107,7 @@ impl KernelProtocol {
             .list_routes(self.family, self.kernel_table)
             .await?;
 
-        let mut iris_in_kernel: HashMap<NetAddr, &KernelRoute> = HashMap::new();
+        let mut iris_in_kernel: HashMap<NetAddr, Vec<&KernelRoute>> = HashMap::new();
         let mut imported = 0usize;
 
         if self.learn {
@@ -86,15 +115,16 @@ impl KernelProtocol {
         }
         for kr in &kroutes {
             if kr.protocol == RTPROT_IRIS {
-                iris_in_kernel.insert(kr.prefix, kr);
+                iris_in_kernel.entry(kr.prefix).or_default().push(kr);
                 continue;
             }
-            if self.learn {
+            if self.learn && kr.protocol != RTPROT_KERNEL {
                 let mut attrs = RouteAttrs::new(self.preference, RouteSource::Kernel, kr.dest.clone());
                 attrs.igp_metric = kr.metric;
+                let path_id = (u64::from(kr.protocol) << 32) | u64::from(kr.metric.unwrap_or(0));
                 let entry = RouteEntry::new(
                     kr.prefix,
-                    RouteSourceId::new(self.name.clone(), u64::from(kr.protocol)),
+                    RouteSourceId::new(self.name.clone(), path_id),
                     ctx.interner.intern(attrs),
                 );
                 ctx.channel.update(entry).await?;
@@ -106,24 +136,38 @@ impl KernelProtocol {
         }
 
         // Reconcile: re-install any expected Iris route missing or drifted in kernel.
-        // If metric (or IPv6 route type) drifted, delete the old kernel entry first to avoid duplicate routes.
+        // Also remove any duplicate-metric RTPROT_IRIS entries for the same prefix.
         for (pfx, expected) in installed {
             match iris_in_kernel.get(pfx) {
-                Some(actual)
-                    if actual.dest == expected.dest && actual.metric == expected.metric => {}
-                Some(actual) => {
-                    debug!(protocol = %self.name, prefix = %pfx, "reconciling drifted Iris kernel route");
-                    if actual.metric != expected.metric
-                        || (pfx.family() == AddrFamily::Ipv6
-                            && std::mem::discriminant(&actual.dest)
-                                != std::mem::discriminant(&expected.dest))
-                    {
+                Some(actuals) => {
+                    let mut exact_match = false;
+                    let mut stale_to_delete = Vec::new();
+                    for actual in actuals {
+                        if !exact_match
+                            && actual.dest == expected.dest
+                            && metrics_match(pfx.family(), actual.metric, expected.metric)
+                        {
+                            exact_match = true;
+                        } else {
+                            stale_to_delete.push(*actual);
+                        }
+                    }
+                    for stale in stale_to_delete {
+                        if !exact_match
+                            && !needs_delete_before_replace(*pfx, stale, expected)
+                        {
+                            // Single drifted route that can be replaced in-place
+                            continue;
+                        }
                         let _ = ctx
                             .kernel
-                            .delete_route(self.kernel_table, *pfx, actual.metric)
+                            .delete_route(self.kernel_table, *pfx, stale.metric)
                             .await;
                     }
-                    let _ = ctx.kernel.replace_route(expected).await;
+                    if !exact_match {
+                        debug!(protocol = %self.name, prefix = %pfx, "reconciling drifted Iris kernel route");
+                        let _ = ctx.kernel.replace_route(expected).await;
+                    }
                 }
                 None => {
                     debug!(protocol = %self.name, prefix = %pfx, "re-installing missing Iris kernel route");
@@ -134,13 +178,15 @@ impl KernelProtocol {
 
         // Purge orphaned RTPROT_IRIS routes left in OS kernel from a previous ungraceful exit
         if purge_orphans {
-            for (pfx, actual) in &iris_in_kernel {
+            for (pfx, actuals) in &iris_in_kernel {
                 if !installed.contains_key(pfx) {
-                    debug!(protocol = %self.name, prefix = %pfx, "purging orphaned RTPROT_IRIS kernel route");
-                    let _ = ctx
-                        .kernel
-                        .delete_route(self.kernel_table, *pfx, actual.metric)
-                        .await;
+                    for actual in actuals {
+                        debug!(protocol = %self.name, prefix = %pfx, metric = ?actual.metric, "purging orphaned RTPROT_IRIS kernel route");
+                        let _ = ctx
+                            .kernel
+                            .delete_route(self.kernel_table, *pfx, actual.metric)
+                            .await;
+                    }
                 }
             }
         }
@@ -251,15 +297,14 @@ impl Protocol for KernelProtocol {
                             match new {
                                 Some(route) if route.attrs.source == RouteSource::Kernel => {
                                     // Optimal route reverted to a learned kernel route: remove our RTPROT_IRIS copy!
-                                    if let Some(prev) = installed.remove(&prefix) {
-                                        if let Err(err) = ctx
+                                    if let Some(prev) = installed.remove(&prefix)
+                                        && let Err(err) = ctx
                                             .kernel
                                             .delete_route(self.kernel_table, prefix, prev.metric)
                                             .await
                                         {
                                             warn!(protocol = %self.name, %prefix, error = %err, "failed removing superseded Iris route from kernel");
                                         }
-                                    }
                                 }
                                 Some(route) => {
                                     let kroute = KernelRoute {
@@ -269,19 +314,15 @@ impl Protocol for KernelProtocol {
                                         protocol: RTPROT_IRIS,
                                         metric: route.attrs.igp_metric,
                                     };
-                                    // Linux treats (prefix, priority) as distinct keys: delete old route if metric changed
-                                    if let Some(prev) = installed.get(&prefix) {
-                                        if prev.metric != kroute.metric
-                                            || (prefix.family() == AddrFamily::Ipv6
-                                                && std::mem::discriminant(&prev.dest)
-                                                    != std::mem::discriminant(&kroute.dest))
-                                        {
+                                    // Linux treats (prefix, priority) as distinct keys: delete old route if metric
+                                    // or IPv6 route type / ECMP shape changed.
+                                    if let Some(prev) = installed.get(&prefix)
+                                        && needs_delete_before_replace(prefix, prev, &kroute) {
                                             let _ = ctx
                                                 .kernel
                                                 .delete_route(self.kernel_table, prefix, prev.metric)
                                                 .await;
                                         }
-                                    }
                                     match ctx.kernel.replace_route(&kroute).await {
                                         Ok(()) => {
                                             installed.insert(prefix, kroute);
@@ -292,15 +333,14 @@ impl Protocol for KernelProtocol {
                                     }
                                 }
                                 None => {
-                                    if let Some(prev) = installed.remove(&prefix) {
-                                        if let Err(err) = ctx
+                                    if let Some(prev) = installed.remove(&prefix)
+                                        && let Err(err) = ctx
                                             .kernel
                                             .delete_route(self.kernel_table, prefix, prev.metric)
                                             .await
                                         {
                                             warn!(protocol = %self.name, %prefix, error = %err, "failed deleting route from kernel");
                                         }
-                                    }
                                 }
                             }
                         }

@@ -163,7 +163,9 @@ fn resolve_branch<T, E>(
         return;
     }
 
-    let Some((matched_prefix, bucket)) = trie.longest_prefix_match(cur_ip) else {
+    let Some((matched_prefix, bucket)) =
+        trie.longest_prefix_match_matching(cur_ip, |b| extract_best(b).is_some())
+    else {
         path_visited.remove(&cur_ip);
         return;
     };
@@ -196,25 +198,13 @@ fn resolve_branch<T, E>(
                         weight: nh.weight,
                         onlink: nh.onlink,
                     };
-                    if !out_nhs.contains(&resolved_nh) {
-                        out_nhs.push(resolved_nh);
-                    }
-                    *best_metric = Some(match *best_metric {
-                        Some(m) => m.min(next_metric),
-                        None => next_metric,
-                    });
+                    record_resolved_hop(resolved_nh, next_metric, out_nhs, best_metric);
                     continue;
                 }
 
                 // Case 2: Explicitly pinned `onlink` gateway + interface
                 if nh.onlink && nh.interface.is_some() && nh.gateway.is_some() {
-                    if !out_nhs.contains(nh) {
-                        out_nhs.push(nh.clone());
-                    }
-                    *best_metric = Some(match *best_metric {
-                        Some(m) => m.min(next_metric),
-                        None => next_metric,
-                    });
+                    record_resolved_hop(nh.clone(), next_metric, out_nhs, best_metric);
                     continue;
                 }
 
@@ -239,6 +229,31 @@ fn resolve_branch<T, E>(
     }
 
     path_visited.remove(&cur_ip);
+}
+
+fn record_resolved_hop(
+    resolved_nh: Nexthop,
+    metric: u32,
+    out_nhs: &mut Vec<Nexthop>,
+    best_metric: &mut Option<u32>,
+) {
+    match *best_metric {
+        None => {
+            *best_metric = Some(metric);
+            out_nhs.push(resolved_nh);
+        }
+        Some(cur) if metric < cur => {
+            *best_metric = Some(metric);
+            out_nhs.clear();
+            out_nhs.push(resolved_nh);
+        }
+        Some(cur) if metric == cur => {
+            if !out_nhs.contains(&resolved_nh) {
+                out_nhs.push(resolved_nh);
+            }
+        }
+        Some(_) => {}
+    }
 }
 
 #[cfg(test)]

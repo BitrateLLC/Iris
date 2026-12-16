@@ -9,11 +9,15 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use iris_core::{IrisDaemon, ProtoStatus};
+use iris_core::{BfdSessionSnapshot, IrisDaemon, ProtoStatus};
 use iris_rib::{HostEntry, PrefixRoutes, TableStats};
-use iris_types::{NetAddr, RoaRecord, RouteEntry};
+use iris_types::{InterfaceInfo, NetAddr, RoaRecord, RoaStatus, RouteEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Maximum JSON-RPC request line length accepted over the control socket (64 KiB DoS guard).
+#[cfg(unix)]
+const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum RpcError {
@@ -29,8 +33,14 @@ pub enum RpcError {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum RpcRequest {
     Status,
-    ShowProtocols,
+    ShowProtocols {
+        #[serde(default)]
+        name: Option<String>,
+    },
     ShowTables,
+    ShowInterfaces,
+    ShowBfdSessions,
+    ShowMemory,
     ShowRoutes {
         table: Option<String>,
         prefix: Option<NetAddr>,
@@ -47,8 +57,24 @@ pub enum RpcRequest {
         ip: IpAddr,
     },
     ShowRoa,
+    CheckRoa {
+        prefix: NetAddr,
+        asn: u32,
+    },
     /// Soft reload a single protocol (e.g. BGP Route-Refresh, MRT immediate dump, Direct rescan).
     ReloadProtocol {
+        name: String,
+    },
+    /// Enable an administratively disabled protocol instance (like `birdc enable <proto>`).
+    EnableProtocol {
+        name: String,
+    },
+    /// Disable a running protocol instance (like `birdc disable <proto>`).
+    DisableProtocol {
+        name: String,
+    },
+    /// Restart a protocol instance (like `birdc restart <proto>`).
+    RestartProtocol {
         name: String,
     },
     /// Triggers live diff-based reconfiguration (analogous to `birdc configure`).
@@ -66,11 +92,26 @@ pub struct DaemonStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+pub struct DaemonMemoryStats {
+    pub tables: usize,
+    pub prefixes: usize,
+    pub routes: usize,
+    pub interned_attrs: usize,
+    pub hostcache_entries: usize,
+    pub roa_records: usize,
+    pub bfd_sessions: usize,
+    pub protocols: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum RpcResponse {
     Status(DaemonStatus),
     Protocols(Vec<ProtoStatus>),
     Tables(Vec<TableStats>),
+    Interfaces(Vec<InterfaceInfo>),
+    BfdSessions(Vec<BfdSessionSnapshot>),
+    Memory(DaemonMemoryStats),
     Routes(BTreeMap<String, Vec<PrefixRoutes>>),
     LpmHit {
         table: String,
@@ -81,14 +122,31 @@ pub enum RpcResponse {
         entry: HostEntry,
     },
     Roa(Vec<RoaRecord>),
+    RoaCheck {
+        prefix: NetAddr,
+        asn: u32,
+        status: RoaStatus,
+    },
     Ack { message: String },
     Error { message: String },
 }
 
-/// Hook implemented by `irisd` to execute hot-reconfiguration when requested via RPC.
+/// Hook implemented by `irisd` to execute hot-reconfiguration and protocol enable/disable/restart.
 #[async_trait]
 pub trait ReconfigureHandler: Send + Sync {
     async fn reconfigure(&self, path: Option<&str>) -> Result<String, String>;
+
+    async fn enable_protocol(&self, name: &str) -> Result<String, String> {
+        Err(format!("enable protocol '{name}' not supported"))
+    }
+
+    async fn disable_protocol(&self, name: &str) -> Result<String, String> {
+        Err(format!("disable protocol '{name}' not supported"))
+    }
+
+    async fn restart_protocol(&self, name: &str) -> Result<String, String> {
+        Err(format!("restart protocol '{name}' not supported"))
+    }
 }
 
 /// Dispatches an incoming `RpcRequest` against the live `IrisDaemon`.
@@ -103,8 +161,43 @@ pub async fn handle_request(
             router_id: daemon.router_id(),
             started_at: daemon.started_at(),
         }),
-        RpcRequest::ShowProtocols => RpcResponse::Protocols(daemon.list_protocols().await),
+        RpcRequest::ShowProtocols { name } => {
+            let mut protos = daemon.list_protocols().await;
+            if let Some(target) = name {
+                protos.retain(|p| p.name == target);
+                if protos.is_empty() {
+                    return RpcResponse::Error {
+                        message: format!("protocol '{target}' not found"),
+                    };
+                }
+            }
+            RpcResponse::Protocols(protos)
+        }
         RpcRequest::ShowTables => RpcResponse::Tables(daemon.list_tables().await),
+        RpcRequest::ShowInterfaces => match daemon.list_interfaces().await {
+            Ok(ifaces) => RpcResponse::Interfaces(ifaces),
+            Err(e) => RpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        RpcRequest::ShowBfdSessions => RpcResponse::BfdSessions(daemon.bfd().list_sessions()),
+        RpcRequest::ShowMemory => {
+            let tables = daemon.list_tables().await;
+            let protocols = daemon.list_protocols().await;
+            let prefixes: usize = tables.iter().map(|t| t.prefix_count).sum();
+            let routes: usize = tables.iter().map(|t| t.route_count).sum();
+            let hostcache_entries: usize = tables.iter().map(|t| t.hostcache_entries).sum();
+            RpcResponse::Memory(DaemonMemoryStats {
+                tables: tables.len(),
+                prefixes,
+                routes,
+                interned_attrs: daemon.interner_len(),
+                hostcache_entries,
+                roa_records: daemon.roa_table().snapshot().len(),
+                bfd_sessions: daemon.bfd().list_sessions().len(),
+                protocols: protocols.len(),
+            })
+        }
         RpcRequest::ShowRoutes {
             table,
             prefix,
@@ -119,6 +212,14 @@ pub async fn handle_request(
             },
         },
         RpcRequest::ShowRoa => RpcResponse::Roa(daemon.roa_table().snapshot()),
+        RpcRequest::CheckRoa { prefix, asn } => {
+            let status = daemon.roa_table().validate(prefix, asn);
+            RpcResponse::RoaCheck {
+                prefix,
+                asn,
+                status,
+            }
+        }
         RpcRequest::LookupRoute { table, ip } => {
             match daemon.lookup_lpm(table.as_deref(), ip).await {
                 Ok(Some((tbl, route))) => RpcResponse::LpmHit {
@@ -152,6 +253,33 @@ pub async fn handle_request(
                 message: e.to_string(),
             },
         },
+        RpcRequest::EnableProtocol { name } => match reconf {
+            Some(handler) => match handler.enable_protocol(&name).await {
+                Ok(msg) => RpcResponse::Ack { message: msg },
+                Err(err) => RpcResponse::Error { message: err },
+            },
+            None => RpcResponse::Error {
+                message: "control handler not registered".to_string(),
+            },
+        },
+        RpcRequest::DisableProtocol { name } => match reconf {
+            Some(handler) => match handler.disable_protocol(&name).await {
+                Ok(msg) => RpcResponse::Ack { message: msg },
+                Err(err) => RpcResponse::Error { message: err },
+            },
+            None => RpcResponse::Error {
+                message: "control handler not registered".to_string(),
+            },
+        },
+        RpcRequest::RestartProtocol { name } => match reconf {
+            Some(handler) => match handler.restart_protocol(&name).await {
+                Ok(msg) => RpcResponse::Ack { message: msg },
+                Err(err) => RpcResponse::Error { message: err },
+            },
+            None => RpcResponse::Error {
+                message: "control handler not registered".to_string(),
+            },
+        },
         RpcRequest::Configure { path } => match reconf {
             Some(handler) => match handler.reconfigure(path.as_deref()).await {
                 Ok(summary) => RpcResponse::Ack { message: summary },
@@ -181,11 +309,10 @@ pub async fn serve_unix(
     use tokio::net::UnixListener;
     use tracing::{debug, error, info};
 
-    if let Some(parent) = socket_path.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(parent);
         }
-    }
     if socket_path.exists() {
         let _ = std::fs::remove_file(socket_path);
     }
@@ -206,26 +333,51 @@ pub async fn serve_unix(
                         let daemon = Arc::clone(&daemon);
                         let reconf = reconf.clone();
                         tokio::spawn(async move {
+                            use tokio::io::AsyncReadExt;
                             let (read_half, mut write_half) = stream.into_split();
                             let mut reader = BufReader::new(read_half);
-                            let mut line = String::new();
-                            while let Ok(n) = reader.read_line(&mut line).await {
+                            let mut buf = Vec::new();
+                            loop {
+                                buf.clear();
+                                let mut limited = (&mut reader).take((MAX_RPC_LINE_BYTES + 1) as u64);
+                                let Ok(n) = limited.read_until(b'\n', &mut buf).await else {
+                                    break;
+                                };
                                 if n == 0 {
                                     break;
                                 }
-                                let resp = match serde_json::from_str::<RpcRequest>(line.trim()) {
-                                    Ok(req) => handle_request(&daemon, reconf.as_ref(), req).await,
-                                    Err(err) => RpcResponse::Error {
-                                        message: format!("invalid request: {err}"),
-                                    },
-                                };
-                                if let Ok(mut payload) = serde_json::to_string(&resp) {
-                                    payload.push('\n');
-                                    if write_half.write_all(payload.as_bytes()).await.is_err() {
-                                        break;
+                                let resp = if buf.len() > MAX_RPC_LINE_BYTES {
+                                    RpcResponse::Error {
+                                        message: format!(
+                                            "RPC request exceeds maximum line length ({MAX_RPC_LINE_BYTES} bytes)"
+                                        ),
                                     }
+                                } else {
+                                    let line = String::from_utf8_lossy(&buf);
+                                    match serde_json::from_str::<RpcRequest>(line.trim()) {
+                                        Ok(req) => handle_request(&daemon, reconf.as_ref(), req).await,
+                                        Err(err) => RpcResponse::Error {
+                                            message: format!("invalid request: {err}"),
+                                        },
+                                    }
+                                };
+                                let mut payload = match serde_json::to_string(&resp) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        error!(error = %err, "failed serializing RPC response");
+                                        serde_json::to_string(&RpcResponse::Error {
+                                            message: format!("internal RPC serialization error: {err}"),
+                                        })
+                                        .unwrap_or_else(|_| {
+                                            r#"{"kind":"error","data":{"message":"serialization error"}}"#
+                                                .to_string()
+                                        })
+                                    }
+                                };
+                                payload.push('\n');
+                                if write_half.write_all(payload.as_bytes()).await.is_err() {
+                                    break;
                                 }
-                                line.clear();
                             }
                         });
                     }
@@ -273,4 +425,97 @@ pub async fn send_unix(socket_path: &Path, req: &RpcRequest) -> Result<RpcRespon
 #[cfg(not(unix))]
 pub async fn send_unix(_socket_path: &Path, _req: &RpcRequest) -> Result<RpcResponse, RpcError> {
     Err(RpcError::UnsupportedPlatform)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_sys::memory::MemoryKernelBackend;
+    use iris_types::{AddrFamily, InterfaceInfo};
+    use std::str::FromStr;
+
+    #[tokio::test]
+    async fn rpc_handles_status_interfaces_and_unknown_protocol_reload() {
+        let backend = Arc::new(MemoryKernelBackend::with_interfaces(vec![InterfaceInfo {
+            index: 2,
+            name: "eth0".into(),
+            up: true,
+            mtu: 1500,
+            addrs: vec![NetAddr::from_str("192.0.2.1/24").unwrap()],
+        }]));
+        let daemon = Arc::new(IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), backend));
+        daemon.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+
+        let resp = handle_request(&daemon, None, RpcRequest::ShowInterfaces).await;
+        match resp {
+            RpcResponse::Interfaces(ifaces) => {
+                assert_eq!(ifaces.len(), 1);
+                assert_eq!(ifaces[0].name, "eth0");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let err_resp = handle_request(
+            &daemon,
+            None,
+            RpcRequest::ReloadProtocol {
+                name: "nonexistent".into(),
+            },
+        )
+        .await;
+        assert!(matches!(err_resp, RpcResponse::Error { .. }));
+
+        // Verify ROA check, BFD sessions, and Memory stats RPC endpoints
+        daemon.roa_table().insert(RoaRecord {
+            prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+            max_len: 24,
+            asn: 65001,
+        });
+        let roa_ok = handle_request(
+            &daemon,
+            None,
+            RpcRequest::CheckRoa {
+                prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+                asn: 65001,
+            },
+        )
+        .await;
+        assert!(matches!(
+            roa_ok,
+            RpcResponse::RoaCheck {
+                status: RoaStatus::Valid,
+                ..
+            }
+        ));
+
+        let mem = handle_request(&daemon, None, RpcRequest::ShowMemory).await;
+        match mem {
+            RpcResponse::Memory(m) => {
+                assert_eq!(m.tables, 1);
+                assert_eq!(m.roa_records, 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let bfd = handle_request(&daemon, None, RpcRequest::ShowBfdSessions).await;
+        assert!(matches!(bfd, RpcResponse::BfdSessions(v) if v.is_empty()));
+
+        // Verify JSON wire roundtrip for sequence-bearing & struct RpcResponse variants
+        for req in [
+            RpcRequest::Status,
+            RpcRequest::ShowProtocols { name: None },
+            RpcRequest::ShowTables,
+            RpcRequest::ShowInterfaces,
+            RpcRequest::ShowBfdSessions,
+            RpcRequest::ShowMemory,
+            RpcRequest::ShowRoa,
+        ] {
+            let resp = handle_request(&daemon, None, req).await;
+            let json = serde_json::to_string(&resp).expect("RpcResponse must serialize to JSON");
+            let _: RpcResponse =
+                serde_json::from_str(&json).expect("RpcResponse must deserialize from JSON");
+        }
+
+        daemon.shutdown().await;
+    }
 }

@@ -211,18 +211,14 @@ pub fn encode_route_monitoring(
             }
             if let Some(ExtAttrValue::Communities(comms)) =
                 r.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity)
-            {
-                if !comms.is_empty() {
+                && !comms.is_empty() {
                     attrs.push(PathAttribute::Communities(comms.clone()));
                 }
-            }
             if let Some(ExtAttrValue::LargeCommunities(lcomms)) =
                 r.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity)
-            {
-                if !lcomms.is_empty() {
+                && !lcomms.is_empty() {
                     attrs.push(PathAttribute::LargeCommunities(lcomms.clone()));
                 }
-            }
 
             let upd = match prefix {
                 NetAddr::V4(v4) => {
@@ -239,8 +235,10 @@ pub fn encode_route_monitoring(
                     attrs.push(PathAttribute::NextHop(gw));
                     UpdateMessage {
                         withdrawn_routes: Vec::new(),
+                        withdrawn_path_ids: Vec::new(),
                         attributes: attrs,
                         nlri: vec![v4],
+                        nlri_path_ids: Vec::new(),
                     }
                 }
                 NetAddr::V6(_) => {
@@ -255,12 +253,16 @@ pub fn encode_route_monitoring(
                         afi: AFI_IPV6,
                         safi: SAFI_UNICAST,
                         nexthop: gw,
+                        nexthop_ll: None,
                         nlri: vec![prefix],
+                        path_ids: Vec::new(),
                     });
                     UpdateMessage {
                         withdrawn_routes: Vec::new(),
+                        withdrawn_path_ids: Vec::new(),
                         attributes: attrs,
                         nlri: Vec::new(),
+                        nlri_path_ids: Vec::new(),
                     }
                 }
             };
@@ -271,17 +273,22 @@ pub fn encode_route_monitoring(
             let upd = match prefix {
                 NetAddr::V4(v4) => UpdateMessage {
                     withdrawn_routes: vec![v4],
+                    withdrawn_path_ids: Vec::new(),
                     attributes: Vec::new(),
                     nlri: Vec::new(),
+                    nlri_path_ids: Vec::new(),
                 },
                 NetAddr::V6(_) => UpdateMessage {
                     withdrawn_routes: Vec::new(),
+                    withdrawn_path_ids: Vec::new(),
                     attributes: vec![PathAttribute::MpUnreachNlri {
                         afi: AFI_IPV6,
                         safi: SAFI_UNICAST,
                         withdrawn: vec![prefix],
+                        path_ids: Vec::new(),
                     }],
                     nlri: Vec::new(),
+                    nlri_path_ids: Vec::new(),
                 },
             };
             (pip, pbid, pas, upd)
@@ -411,21 +418,19 @@ impl Protocol for BmpProtocol {
             let mut replay_ok = true;
             for (prefix, route) in &current_routes {
                 let peer_key = extract_peer_meta(ctx.router_id, Some(route));
-                if announced_peers.insert(peer_key) {
-                    if let Some(up) = encode_peer_up(
+                if announced_peers.insert(peer_key)
+                    && let Some(up) = encode_peer_up(
                         ctx.router_id,
                         local_sock_ip,
                         local_as,
                         peer_key.0,
                         peer_key.1,
                         peer_key.2,
-                    ) {
-                        if stream.write_all(&up).await.is_err() {
+                    )
+                        && stream.write_all(&up).await.is_err() {
                             replay_ok = false;
                             break;
                         }
-                    }
-                }
                 if let Some(frame) =
                     encode_route_monitoring(ctx.router_id, *prefix, Some(route), None)
                 {
@@ -466,21 +471,19 @@ impl Protocol for BmpProtocol {
                                 let old_key = extract_peer_meta(ctx.router_id, Some(old_r));
                                 let new_key = extract_peer_meta(ctx.router_id, Some(new_r));
                                 if old_key != new_key {
-                                    if announced_peers.insert(old_key) {
-                                        if let Some(up) = encode_peer_up(
+                                    if announced_peers.insert(old_key)
+                                        && let Some(up) = encode_peer_up(
                                             ctx.router_id,
                                             local_sock_ip,
                                             local_as,
                                             old_key.0,
                                             old_key.1,
                                             old_key.2,
-                                        ) {
-                                            if let Err(err) = stream.write_all(&up).await {
+                                        )
+                                            && let Err(err) = stream.write_all(&up).await {
                                                 warn!(protocol = %self.cfg.name, error = %err, "BMP Peer Up write failed, reconnecting");
                                                 break;
                                             }
-                                        }
-                                    }
                                     if let Some(wd) = encode_route_monitoring(
                                         ctx.router_id,
                                         prefix,
@@ -501,21 +504,19 @@ impl Protocol for BmpProtocol {
                                 ctx.router_id,
                                 new.as_ref().or(old_ref),
                             );
-                            if announced_peers.insert(peer_key) {
-                                if let Some(up) = encode_peer_up(
+                            if announced_peers.insert(peer_key)
+                                && let Some(up) = encode_peer_up(
                                     ctx.router_id,
                                     local_sock_ip,
                                     local_as,
                                     peer_key.0,
                                     peer_key.1,
                                     peer_key.2,
-                                ) {
-                                    if let Err(err) = stream.write_all(&up).await {
+                                )
+                                    && let Err(err) = stream.write_all(&up).await {
                                         warn!(protocol = %self.cfg.name, error = %err, "BMP Peer Up write failed, reconnecting");
                                         break;
                                     }
-                                }
-                            }
 
                             if let Some(frame) = encode_route_monitoring(
                                 ctx.router_id,

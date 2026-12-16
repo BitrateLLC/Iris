@@ -1,16 +1,18 @@
 //! Configuration loader, schema, validation, and protocol fingerprinting (analogous to BIRD's `conf/`).
 
+pub mod bird_conf;
+
 use std::collections::{BTreeMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use iris_filter::{AcceptAllFilter, DslFilter, FilterAction, FilterRule, RouteFilter, RuleFilter};
 use iris_rib::ChannelLimit;
 use iris_sys::RT_TABLE_MAIN;
-use iris_types::{AddrFamily, NetAddr, Nexthop, RoaRecord, RoaTable, RouteDest, RouteSource};
+use iris_types::{AddrFamily, BgpRole, NetAddr, Nexthop, RoaRecord, RoaTable, RouteDest, RouteSource};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -20,6 +22,8 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("failed to parse TOML config: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("failed to parse BIRD2 config: {0}")]
+    BirdConfParse(String),
     #[error("validation error: {0}")]
     Validation(String),
 }
@@ -31,6 +35,8 @@ pub struct IrisConfig {
     pub control_socket: String,
     #[serde(default = "default_tables")]
     pub tables: Vec<TableConfig>,
+    #[serde(default)]
+    pub functions: Vec<String>,
     #[serde(default)]
     pub filters: BTreeMap<String, FilterConfig>,
     #[serde(default)]
@@ -137,6 +143,23 @@ impl ProtocolConfig {
         }
     }
 
+    pub fn is_disabled(&self) -> bool {
+        match self {
+            Self::Static(c) => c.disabled,
+            Self::Direct(c) => c.disabled,
+            Self::Pipe(c) => c.disabled,
+            Self::Bgp(c) => c.disabled,
+            Self::Ospf(c) => c.disabled,
+            Self::Bfd(c) => c.disabled,
+            Self::Rpki(c) => c.disabled,
+            Self::Mrt(c) => c.disabled,
+            Self::Bmp(c) => c.disabled,
+            Self::Aggregator(c) => c.disabled,
+            Self::Babel(c) => c.disabled,
+            Self::Kernel(c) => c.disabled,
+        }
+    }
+
     fn referenced_filters(&self) -> Vec<&str> {
         let mut out = Vec::new();
         match self {
@@ -189,6 +212,12 @@ impl ProtocolConfig {
                 if let Some(ref f) = c.export_filter {
                     out.push(f.as_str());
                 }
+                if let Some(ref f) = c.secondary_import_filter {
+                    out.push(f.as_str());
+                }
+                if let Some(ref f) = c.secondary_export_filter {
+                    out.push(f.as_str());
+                }
             }
             Self::Kernel(c) => {
                 if let Some(ref f) = c.import_filter {
@@ -208,6 +237,8 @@ impl ProtocolConfig {
 pub struct StaticProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default = "default_static_pref")]
     pub preference: u16,
     pub import_filter: Option<String>,
@@ -269,6 +300,8 @@ impl StaticRouteConfig {
 pub struct DirectProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default = "default_direct_pref")]
     pub preference: u16,
     #[serde(default = "default_scan_interval_secs")]
@@ -297,6 +330,10 @@ pub struct PipeProtoConfig {
     pub name: String,
     pub table: String,
     pub peer_table: String,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default = "default_true")]
+    pub transparent: bool,
     pub import_filter: Option<String>,
     pub export_filter: Option<String>,
 }
@@ -305,11 +342,14 @@ pub struct PipeProtoConfig {
 pub struct BgpProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     pub local_as: u32,
     pub peer_as: u32,
     pub peer_addr: IpAddr,
     #[serde(default = "default_bgp_port")]
     pub peer_port: u16,
+    /// Passive listening socket; see [`BgpProtoConfig::effective_listen_addr`] for the default.
     pub listen_addr: Option<SocketAddr>,
     #[serde(default)]
     pub passive: bool,
@@ -332,9 +372,48 @@ pub struct BgpProtoConfig {
     pub bfd: bool,
     #[serde(default)]
     pub rpki_reload: bool,
+    #[serde(default)]
+    pub keep_filtered: bool,
+    #[serde(default)]
+    pub add_path_rx: bool,
+    #[serde(default)]
+    pub add_path_tx: bool,
+    pub multihop: Option<u8>,
+    #[serde(default)]
+    pub ttl_security: bool,
+    #[serde(default)]
+    pub extended_next_hop: bool,
+    pub local_role: Option<BgpRole>,
+    /// Maximum allowed occurrences of `local_as` in received eBGP `AS_PATH` (`allow local as`).
+    #[serde(default)]
+    pub allow_local_as: u8,
+    /// RFC 8326 Graceful Shutdown: tag exported routes with `(65535, 0)`.
+    #[serde(default)]
+    pub graceful_shutdown: bool,
+    /// Optional CIDR range for dynamic passive BGP peering (`neighbor range <prefix>`).
+    pub peer_range: Option<String>,
+    /// Optional secondary routing table for dual-stack single-session MP-BGP (e.g. `master6`).
+    pub secondary_table: Option<String>,
+    pub secondary_local_addr: Option<IpAddr>,
+    pub secondary_import_filter: Option<String>,
+    pub secondary_export_filter: Option<String>,
     pub import_limit: Option<ChannelLimit>,
     pub import_filter: Option<String>,
     pub export_filter: Option<String>,
+}
+
+impl BgpProtoConfig {
+    /// Address to accept inbound sessions on. Like BIRD, defaults to the wildcard address of the
+    /// peer's family on port 179, so two speakers with plain configs can reach each other.
+    pub fn effective_listen_addr(&self) -> SocketAddr {
+        self.listen_addr.unwrap_or_else(|| {
+            let ip = match self.peer_addr {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            };
+            SocketAddr::new(ip, default_bgp_port())
+        })
+    }
 }
 
 fn default_true() -> bool {
@@ -368,7 +447,7 @@ pub struct OspfStubEntryConfig {
 pub struct OspfPeerEntryConfig {
     pub peer_router_id: Ipv4Addr,
     pub peer_endpoint: SocketAddr,
-    pub gateway: Ipv4Addr,
+    pub gateway: IpAddr,
     pub interface: Option<String>,
     #[serde(default = "default_ospf_cost")]
     pub cost: u16,
@@ -382,6 +461,11 @@ fn default_ospf_cost() -> u16 {
 pub struct OspfProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
+    /// OSPF protocol version: `2` = OSPFv2 (IPv4, default), `3` = OSPFv3 (IPv6, RFC 5340).
+    #[serde(default = "default_ospf_version")]
+    pub version: u8,
     #[serde(default = "default_ospf_area")]
     pub area_id: Ipv4Addr,
     /// UDP socket bind address (used when `raw_local_ip` is unset).
@@ -404,13 +488,30 @@ pub struct OspfProtoConfig {
     pub network_mask: Option<Ipv4Addr>,
     #[serde(default)]
     pub bfd: bool,
+    /// RFC 2328 §3.6 stub area flag (disallows Type-5 LSAs, clears Hello/LSA E-bit).
+    #[serde(default)]
+    pub stub_area: bool,
+    /// RFC 2328 §12.4.3 ABR default route metric (`0.0.0.0/0` Type-3 Summary LSA) for stub areas.
+    #[serde(default)]
+    pub default_cost: Option<u32>,
+    /// Optional OSPF authentication password (Simple auth when `auth_key_id` is None,
+    /// RFC 2328 Cryptographic MD5 when `auth_key_id` is `Some(id)`).
+    pub auth_password: Option<String>,
+    pub auth_key_id: Option<u8>,
     #[serde(default)]
     pub stubs: Vec<OspfStubEntryConfig>,
+    /// Optional ABR Type-3 Network Summary prefixes originated into this area.
+    #[serde(default)]
+    pub summaries: Vec<OspfStubEntryConfig>,
     #[serde(default)]
     pub peers: Vec<OspfPeerEntryConfig>,
     pub import_filter: Option<String>,
     /// Optional export filter enabling Type-5 AS-External LSA redistribution into OSPF.
     pub export_filter: Option<String>,
+}
+
+fn default_ospf_version() -> u8 {
+    2
 }
 
 fn default_ospf_priority() -> u8 {
@@ -456,6 +557,8 @@ fn default_bfd_mult() -> u8 {
 pub struct BfdProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     pub bind_addr: SocketAddr,
     #[serde(default)]
     pub neighbors: Vec<BfdNeighborEntryConfig>,
@@ -473,11 +576,18 @@ impl StaticRoaEntryConfig {
         let prefix = NetAddr::from_str(&self.prefix).map_err(|e| {
             ConfigError::Validation(format!("invalid ROA prefix '{}': {e}", self.prefix))
         })?;
-        Ok(RoaRecord {
+        let rec = RoaRecord {
             prefix,
             max_len: self.max_len,
             asn: self.asn,
-        })
+        };
+        if !rec.has_valid_bounds() {
+            return Err(ConfigError::Validation(format!(
+                "invalid ROA max_len {} for prefix {}",
+                self.max_len, self.prefix
+            )));
+        }
+        Ok(rec)
     }
 }
 
@@ -485,6 +595,8 @@ impl StaticRoaEntryConfig {
 pub struct RpkiProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     pub remote: Option<SocketAddr>,
     #[serde(default = "default_rpki_refresh")]
     pub refresh_secs: u64,
@@ -506,6 +618,8 @@ fn default_rpki_retry() -> u64 {
 pub struct MrtProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     pub filename: String,
     #[serde(default = "default_mrt_period")]
     pub period_secs: u64,
@@ -519,6 +633,8 @@ fn default_mrt_period() -> u64 {
 pub struct BmpProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     pub collector: SocketAddr,
     #[serde(default = "default_bmp_sys_name")]
     pub sys_name: String,
@@ -551,6 +667,8 @@ fn default_min_contributors() -> usize {
 pub struct AggregatorProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default = "default_agg_pref")]
     pub preference: u16,
     /// Optional local ASN written into the RFC 4271 `AGGREGATOR` path attribute.
@@ -582,6 +700,8 @@ fn default_babel_rxcost() -> u16 {
 pub struct BabelProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     pub bind_addr: SocketAddr,
     #[serde(default = "default_babel_hello")]
     pub hello_interval_secs: u16,
@@ -611,6 +731,8 @@ fn default_babel_pref() -> u16 {
 pub struct KernelProtoConfig {
     pub name: String,
     pub table: String,
+    #[serde(default)]
+    pub disabled: bool,
     #[serde(default = "default_kernel_table")]
     pub kernel_table: u32,
     #[serde(default = "default_kernel_pref")]
@@ -636,8 +758,17 @@ fn default_kernel_pref() -> u16 {
 
 impl IrisConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
         let text = std::fs::read_to_string(path)?;
-        Self::from_toml_str(&text)
+        if bird_conf::looks_like_bird_conf(Some(path), &text) {
+            bird_conf::parse_bird_conf(&text, path.parent())
+        } else {
+            Self::from_toml_str(&text)
+        }
+    }
+
+    pub fn from_bird_conf_str(content: &str) -> Result<Self, ConfigError> {
+        bird_conf::parse_bird_conf(content, None)
     }
 
     pub fn from_toml_str(content: &str) -> Result<Self, ConfigError> {
@@ -659,18 +790,42 @@ impl IrisConfig {
 
         for (fname, fcfg) in &self.filters {
             if let Some(ref script) = fcfg.script {
-                DslFilter::compile(fname, script, fcfg.default_action, None).map_err(|e| {
+                let full_script = self.compose_dsl_script(script);
+                DslFilter::compile(fname, &full_script, fcfg.default_action, None).map_err(|e| {
                     ConfigError::Validation(format!("DSL error in filter '{fname}': {e}"))
                 })?;
             }
             for r in &fcfg.rules {
+                let mut max_bits = 128u8;
                 if let Some(ref p) = r.match_prefix {
-                    NetAddr::from_str(p).map_err(|e| {
+                    let net = NetAddr::from_str(p).map_err(|e| {
                         ConfigError::Validation(format!(
                             "invalid match_prefix '{p}' in filter '{fname}': {e}"
                         ))
                     })?;
+                    max_bits = match net {
+                        NetAddr::V4(_) => 32,
+                        NetAddr::V6(_) => 128,
+                    };
                 }
+                if let (Some(min), Some(max)) = (r.min_prefix_len, r.max_prefix_len)
+                    && min > max {
+                        return Err(ConfigError::Validation(format!(
+                            "filter '{fname}' rule has min_prefix_len ({min}) > max_prefix_len ({max})"
+                        )));
+                    }
+                if let Some(min) = r.min_prefix_len
+                    && min > max_bits {
+                        return Err(ConfigError::Validation(format!(
+                            "filter '{fname}' rule min_prefix_len ({min}) exceeds {max_bits}"
+                        )));
+                    }
+                if let Some(max) = r.max_prefix_len
+                    && max > max_bits {
+                        return Err(ConfigError::Validation(format!(
+                            "filter '{fname}' rule max_prefix_len ({max}) exceeds {max_bits}"
+                        )));
+                    }
             }
         }
 
@@ -692,10 +847,21 @@ impl IrisConfig {
             for fname in p.referenced_filters() {
                 self.check_filter_ref(p.name(), Some(fname))?;
             }
+            let table_fam = table_families[p.table()];
             match p {
                 ProtocolConfig::Static(s) => {
                     for r in &s.routes {
-                        r.to_prefix_and_dest()?;
+                        let (pfx, _) = r.to_prefix_and_dest()?;
+                        if pfx.family() != table_fam {
+                            return Err(ConfigError::Validation(format!(
+                                "static '{}' route '{}' family ({}) mismatches table '{}' ({})",
+                                s.name,
+                                pfx,
+                                pfx.family(),
+                                s.table,
+                                table_fam
+                            )));
+                        }
                     }
                 }
                 ProtocolConfig::Pipe(pipe) => {
@@ -711,7 +877,7 @@ impl IrisConfig {
                             pipe.name, pipe.peer_table
                         )));
                     };
-                    if table_families[pipe.table.as_str()] != peer_fam {
+                    if table_fam != peer_fam {
                         return Err(ConfigError::Validation(format!(
                             "pipe '{}' table '{}' and peer_table '{}' have different address families",
                             pipe.name, pipe.table, pipe.peer_table
@@ -719,16 +885,91 @@ impl IrisConfig {
                     }
                 }
                 ProtocolConfig::Bgp(bgp) => {
+                    if bgp.local_as == 0 || (bgp.peer_as == 0 && bgp.peer_range.is_none()) {
+                        return Err(ConfigError::Validation(format!(
+                            "bgp '{}' local_as and peer_as must be non-zero (peer_as may be 0 only with peer_range)",
+                            bgp.name
+                        )));
+                    }
+                    if let Some(ref rng) = bgp.peer_range {
+                        NetAddr::from_str(rng).map_err(|e| {
+                            ConfigError::Validation(format!(
+                                "bgp '{}' invalid peer_range '{rng}': {e}",
+                                bgp.name
+                            ))
+                        })?;
+                    }
+                    if bgp.hold_time == 1 || bgp.hold_time == 2 {
+                        return Err(ConfigError::Validation(format!(
+                            "bgp '{}' hold_time {} is invalid per RFC 4271 (must be 0 or >= 3)",
+                            bgp.name, bgp.hold_time
+                        )));
+                    }
+                    if bgp.multihop == Some(0) {
+                        return Err(ConfigError::Validation(format!(
+                            "bgp '{}' multihop TTL must be >= 1",
+                            bgp.name
+                        )));
+                    }
+                    if let Some(ref sec_tbl) = bgp.secondary_table {
+                        let Some(&sec_fam) = table_families.get(sec_tbl.as_str()) else {
+                            return Err(ConfigError::Validation(format!(
+                                "bgp '{}' references unknown secondary_table '{sec_tbl}'",
+                                bgp.name
+                            )));
+                        };
+                        if sec_fam == table_fam {
+                            return Err(ConfigError::Validation(format!(
+                                "bgp '{}' secondary_table '{sec_tbl}' must have opposite address family from '{}'",
+                                bgp.name, bgp.table
+                            )));
+                        }
+                    }
                     if let Some(ref igp) = bgp.igp_table {
-                        if !table_families.contains_key(igp.as_str()) {
+                        let Some(&igp_fam) = table_families.get(igp.as_str()) else {
                             return Err(ConfigError::Validation(format!(
                                 "bgp '{}' references unknown igp_table '{igp}'",
                                 bgp.name
+                            )));
+                        };
+                        if igp_fam != table_fam {
+                            return Err(ConfigError::Validation(format!(
+                                "bgp '{}' igp_table '{igp}' ({igp_fam}) mismatches table '{}' ({table_fam})",
+                                bgp.name, bgp.table
                             )));
                         }
                     }
                 }
                 ProtocolConfig::Ospf(ospf) => {
+                    if ospf.version != 2 && ospf.version != 3 {
+                        return Err(ConfigError::Validation(format!(
+                            "ospf '{}' unsupported version {} (expected 2 or 3)",
+                            ospf.name, ospf.version
+                        )));
+                    }
+                    let expected_fam = if ospf.version == 3 {
+                        AddrFamily::Ipv6
+                    } else {
+                        AddrFamily::Ipv4
+                    };
+                    if table_fam != expected_fam {
+                        return Err(ConfigError::Validation(format!(
+                            "ospf '{}' (OSPFv{}) requires an {} table, got '{table_fam}'",
+                            ospf.name, ospf.version, expected_fam
+                        )));
+                    }
+                    if ospf.hello_interval_secs == 0 {
+                        return Err(ConfigError::Validation(format!(
+                            "ospf '{}' hello_interval_secs must be > 0",
+                            ospf.name
+                        )));
+                    }
+                    if ospf.dead_interval_secs <= u32::from(ospf.hello_interval_secs) {
+                        return Err(ConfigError::Validation(format!(
+                            "ospf '{}' dead_interval_secs ({}) must exceed hello_interval_secs ({})",
+                            ospf.name, ospf.dead_interval_secs, ospf.hello_interval_secs
+                        )));
+                    }
                     if ospf.bind_addr.is_none() && ospf.raw_local_ip.is_none() {
                         return Err(ConfigError::Validation(format!(
                             "ospf '{}' must configure either bind_addr (UDP) or raw_local_ip (Raw IP 89)",
@@ -736,22 +977,54 @@ impl IrisConfig {
                         )));
                     }
                     for stub in &ospf.stubs {
-                        Ipv4Net::from_str(&stub.prefix).map_err(|e| {
+                        if ospf.version == 3 {
+                            Ipv6Net::from_str(&stub.prefix).map_err(|e| {
+                                ConfigError::Validation(format!(
+                                    "ospf '{}' invalid IPv6 stub prefix '{}': {e}",
+                                    ospf.name, stub.prefix
+                                ))
+                            })?;
+                        } else {
+                            Ipv4Net::from_str(&stub.prefix).map_err(|e| {
+                                ConfigError::Validation(format!(
+                                    "ospf '{}' invalid stub prefix '{}': {e}",
+                                    ospf.name, stub.prefix
+                                ))
+                            })?;
+                        }
+                    }
+                    if ospf.stub_area && ospf.area_id.is_unspecified() {
+                        return Err(ConfigError::Validation(format!(
+                            "ospf '{}' backbone area 0.0.0.0 cannot be configured as a stub area (RFC 2328 §3.6)",
+                            ospf.name
+                        )));
+                    }
+                    for sum in &ospf.summaries {
+                        Ipv4Net::from_str(&sum.prefix).map_err(|e| {
                             ConfigError::Validation(format!(
-                                "ospf '{}' invalid stub prefix '{}': {e}",
-                                ospf.name, stub.prefix
+                                "ospf '{}' invalid summary prefix '{}': {e}",
+                                ospf.name, sum.prefix
                             ))
                         })?;
                     }
                 }
                 ProtocolConfig::Aggregator(agg) => {
                     for s in &agg.summaries {
-                        NetAddr::from_str(&s.prefix).map_err(|e| {
+                        let pfx = NetAddr::from_str(&s.prefix).map_err(|e| {
                             ConfigError::Validation(format!(
                                 "aggregator '{}' invalid summary prefix '{}': {e}",
                                 agg.name, s.prefix
                             ))
                         })?;
+                        if pfx.family() != table_fam {
+                            return Err(ConfigError::Validation(format!(
+                                "aggregator '{}' summary '{}' family ({}) mismatches table '{}' ({table_fam})",
+                                agg.name,
+                                pfx,
+                                pfx.family(),
+                                agg.table
+                            )));
+                        }
                     }
                 }
                 ProtocolConfig::Rpki(rpki) => {
@@ -772,19 +1045,38 @@ impl IrisConfig {
     }
 
     fn check_filter_ref(&self, proto: &str, name: Option<&str>) -> Result<(), ConfigError> {
-        if let Some(fname) = name {
-            if !self.filters.contains_key(fname) {
+        if let Some(fname) = name
+            && !self.filters.contains_key(fname) {
                 return Err(ConfigError::Validation(format!(
                     "protocol '{proto}' references unknown filter '{fname}'"
                 )));
             }
-        }
         Ok(())
+    }
+
+    /// Prepends global `function ... { ... }` definitions ahead of a filter DSL script.
+    fn compose_dsl_script(&self, script: &str) -> String {
+        if self.functions.is_empty() {
+            return script.to_string();
+        }
+        let mut full = String::new();
+        for f in &self.functions {
+            full.push_str(f);
+            full.push('\n');
+        }
+        full.push_str(script);
+        full
     }
 
     /// Computes a deterministic canonical fingerprint for a protocol including its referenced filters.
     pub fn protocol_fingerprint(&self, proto: &ProtocolConfig) -> String {
         let mut s = toml::to_string(proto).unwrap_or_default();
+        if !self.functions.is_empty() && !proto.referenced_filters().is_empty() {
+            for f in &self.functions {
+                s.push_str("\n#fn:\n");
+                s.push_str(f);
+            }
+        }
         for fname in proto.referenced_filters() {
             if let Some(fcfg) = self.filters.get(fname) {
                 s.push_str("\n#filter:");
@@ -794,6 +1086,55 @@ impl IrisConfig {
             }
         }
         s
+    }
+
+    /// Computes a canonical fingerprint for a protocol EXCLUDING its filter definitions/names,
+    /// allowing `irisd` to detect filter-only changes and perform hitless channel filter reload
+    /// without restarting active sessions (e.g. BGP TCP connections).
+    pub fn protocol_core_fingerprint(&self, proto: &ProtocolConfig) -> String {
+        let mut stripped = proto.clone();
+        match &mut stripped {
+            ProtocolConfig::Static(c) => {
+                c.import_filter = None;
+            }
+            ProtocolConfig::Direct(c) => {
+                c.import_filter = None;
+            }
+            ProtocolConfig::Pipe(c) => {
+                c.import_filter = None;
+                c.export_filter = None;
+            }
+            ProtocolConfig::Bgp(c) => {
+                c.import_filter = None;
+                c.export_filter = None;
+                c.secondary_import_filter = None;
+                c.secondary_export_filter = None;
+            }
+            ProtocolConfig::Ospf(c) => {
+                c.import_filter = None;
+                // Preserve Some vs None for OSPF export_filter because toggling ASBR mode requires restart
+                if c.export_filter.is_some() {
+                    c.export_filter = Some("__enabled__".to_string());
+                }
+            }
+            ProtocolConfig::Aggregator(c) => {
+                c.import_filter = None;
+                c.export_filter = None;
+            }
+            ProtocolConfig::Babel(c) => {
+                c.import_filter = None;
+                c.export_filter = None;
+            }
+            ProtocolConfig::Kernel(c) => {
+                c.import_filter = None;
+                c.export_filter = None;
+            }
+            ProtocolConfig::Bfd(_)
+            | ProtocolConfig::Rpki(_)
+            | ProtocolConfig::Mrt(_)
+            | ProtocolConfig::Bmp(_) => {}
+        }
+        toml::to_string(&stripped).unwrap_or_default()
     }
 
     /// Compiles a named filter (DSL script or structured rule chain; defaults to `AcceptAllFilter`).
@@ -811,9 +1152,11 @@ impl IrisConfig {
             .ok_or_else(|| ConfigError::Validation(format!("unknown filter '{fname}'")))?;
 
         if let Some(ref script) = cfg.script {
-            let dsl = DslFilter::compile(fname, script, cfg.default_action, roa_table).map_err(
-                |e| ConfigError::Validation(format!("DSL error in filter '{fname}': {e}")),
-            )?;
+            let full_script = self.compose_dsl_script(script);
+            let dsl = DslFilter::compile(fname, &full_script, cfg.default_action, roa_table)
+                .map_err(|e| {
+                    ConfigError::Validation(format!("DSL error in filter '{fname}': {e}"))
+                })?;
             return Ok(dsl.into_arc());
         }
 
@@ -905,5 +1248,58 @@ ecmp_limit = 8
         assert_eq!(cfg.protocols.len(), 5);
         let f = cfg.build_filter(Some("bgp_in_dsl"), Some(RoaTable::new())).unwrap();
         assert_eq!(f.name(), "bgp_in_dsl");
+    }
+
+    #[test]
+    fn rejects_invalid_families_hold_time_and_roa_bounds() {
+        // Static IPv6 route in IPv4 table
+        let bad_static = r#"
+router_id = "10.0.0.1"
+[[tables]]
+name = "master4"
+family = "ipv4"
+[[protocols]]
+name = "s1"
+type = "static"
+table = "master4"
+[[protocols.routes]]
+prefix = "2001:db8::/32"
+dest = "blackhole"
+"#;
+        assert!(IrisConfig::from_toml_str(bad_static).is_err());
+
+        // BGP hold_time = 2 (invalid per RFC 4271)
+        let bad_bgp = r#"
+router_id = "10.0.0.1"
+[[tables]]
+name = "master4"
+family = "ipv4"
+[[protocols]]
+name = "b1"
+type = "bgp"
+table = "master4"
+local_as = 65001
+peer_as = 65002
+peer_addr = "192.0.2.2"
+hold_time = 2
+"#;
+        assert!(IrisConfig::from_toml_str(bad_bgp).is_err());
+
+        // ROA max_len < prefix_len
+        let bad_roa = r#"
+router_id = "10.0.0.1"
+[[tables]]
+name = "master4"
+family = "ipv4"
+[[protocols]]
+name = "r1"
+type = "rpki"
+table = "master4"
+[[protocols.static_roas]]
+prefix = "203.0.113.0/24"
+max_len = 16
+asn = 65001
+"#;
+        assert!(IrisConfig::from_toml_str(bad_roa).is_err());
     }
 }

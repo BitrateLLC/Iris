@@ -79,11 +79,10 @@ impl DirectProtocol {
                     continue;
                 }
                 // Skip IPv6 link-local (fe80::/10) routes just like BIRD's direct protocol
-                if let iris_types::NetAddr::V6(v6) = addr {
-                    if (v6.network().segments()[0] & 0xffc0) == 0xfe80 {
+                if let iris_types::NetAddr::V6(v6) = addr
+                    && (v6.network().segments()[0] & 0xffc0) == 0xfe80 {
                         continue;
                     }
-                }
                 let attrs = ctx.interner.intern(RouteAttrs::new(
                     self.preference,
                     RouteSource::Direct,

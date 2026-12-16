@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::Parser;
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use iris_config::{IrisConfig, ProtocolConfig};
 use iris_core::{IrisDaemon, Protocol};
 use iris_proto_aggregator::{AggregateRule, AggregatorConfig, AggregatorProtocol};
@@ -58,16 +58,19 @@ struct Cli {
 struct Reconfigurator {
     daemon: Arc<IrisDaemon>,
     default_config_path: PathBuf,
-    active_control_socket: String,
-    lock: Mutex<()>,
+    /// Config-derived control socket (None when overridden via `-s/--socket` CLI flag).
+    active_control_socket: Option<String>,
+    active_config: Mutex<IrisConfig>,
 }
 
 impl Reconfigurator {
     async fn apply_from_path(&self, path: &Path) -> Result<String> {
-        let _guard = self.lock.lock().await;
+        let mut active = self.active_config.lock().await;
         let cfg = IrisConfig::from_file(path)
             .with_context(|| format!("failed loading config from {}", path.display()))?;
-        apply_config(&self.daemon, &cfg, Some(&self.active_control_socket)).await
+        let summary = apply_config(&self.daemon, &cfg, self.active_control_socket.as_deref()).await?;
+        *active = cfg;
+        Ok(summary)
     }
 }
 
@@ -80,6 +83,63 @@ impl ReconfigureHandler for Reconfigurator {
         self.apply_from_path(&target)
             .await
             .map_err(|e| format!("{e:#}"))
+    }
+
+    async fn enable_protocol(&self, name: &str) -> Result<String, String> {
+        let active = self.active_config.lock().await;
+        let proto_cfg = active
+            .protocols
+            .iter()
+            .find(|p| p.name() == name)
+            .ok_or_else(|| format!("protocol '{name}' not found in active config"))?;
+        let running = self.daemon.protocol_fingerprints().await;
+        if running.contains_key(name) {
+            return Ok(format!("protocol '{name}' is already enabled"));
+        }
+        let fp = active.protocol_fingerprint(proto_cfg);
+        let core_fp = active.protocol_core_fingerprint(proto_cfg);
+        let proto = build_protocol(&self.daemon, &active, proto_cfg)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        self.daemon
+            .spawn_protocol_with_fingerprints(proto, fp, core_fp)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(format!("enabled protocol '{name}'"))
+    }
+
+    async fn disable_protocol(&self, name: &str) -> Result<String, String> {
+        let active = self.active_config.lock().await;
+        if !active.protocols.iter().any(|p| p.name() == name) {
+            return Err(format!("protocol '{name}' not found in active config"));
+        }
+        match self.daemon.stop_protocol(name).await {
+            Ok(()) => Ok(format!("disabled protocol '{name}'")),
+            Err(iris_core::CoreError::ProtocolNotFound(_)) => {
+                Ok(format!("protocol '{name}' is already disabled"))
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    async fn restart_protocol(&self, name: &str) -> Result<String, String> {
+        let active = self.active_config.lock().await;
+        let proto_cfg = active
+            .protocols
+            .iter()
+            .find(|p| p.name() == name)
+            .ok_or_else(|| format!("protocol '{name}' not found in active config"))?;
+        let fp = active.protocol_fingerprint(proto_cfg);
+        let core_fp = active.protocol_core_fingerprint(proto_cfg);
+        let proto = build_protocol(&self.daemon, &active, proto_cfg)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let _ = self.daemon.stop_protocol(name).await;
+        self.daemon
+            .spawn_protocol_with_fingerprints(proto, fp, core_fp)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(format!("restarted protocol '{name}'"))
     }
 }
 
@@ -101,26 +161,24 @@ async fn apply_config(
             cfg.router_id
         );
     }
-    if let Some(active_sock) = active_control_socket {
-        if cfg.control_socket != active_sock {
+    if let Some(active_sock) = active_control_socket
+        && cfg.control_socket != active_sock {
             anyhow::bail!(
                 "live reconfigure cannot change control_socket ('{active_sock}' -> '{}'); restart irisd",
                 cfg.control_socket
             );
         }
-    }
 
     let existing_tables = daemon.table_families().await;
     for t in &cfg.tables {
-        if let Some(&old_family) = existing_tables.get(&t.name) {
-            if old_family != t.family {
+        if let Some(&old_family) = existing_tables.get(&t.name)
+            && old_family != t.family {
                 anyhow::bail!(
                     "live reconfigure cannot change address family of table '{}' ({old_family} -> {})",
                     t.name,
                     t.family
                 );
             }
-        }
     }
 
     // Phase 2: Create any new tables (tracking them for rollback if protocol build fails)
@@ -137,12 +195,16 @@ async fn apply_config(
         }
     }
 
-    // Phase 3: Compute diff and pre-build ALL new/modified protocols before stopping anything
-    let current = daemon.protocol_fingerprints().await;
-    let mut desired_map: BTreeMap<String, (&ProtocolConfig, String)> = BTreeMap::new();
+    // Phase 3: Compute diff and pre-build ALL new/modified enabled protocols (and hitless filter swaps)
+    let current = daemon.protocol_fingerprint_pairs().await;
+    let mut desired_map: BTreeMap<String, (&ProtocolConfig, String, String)> = BTreeMap::new();
     for p in &cfg.protocols {
+        if p.is_disabled() {
+            continue;
+        }
         let fp = cfg.protocol_fingerprint(p);
-        desired_map.insert(p.name().to_string(), (p, fp));
+        let core_fp = cfg.protocol_core_fingerprint(p);
+        desired_map.insert(p.name().to_string(), (p, fp, core_fp));
     }
 
     let desired_names: HashSet<&str> = desired_map.keys().map(String::as_str).collect();
@@ -152,56 +214,184 @@ async fn apply_config(
         .cloned()
         .collect();
 
-    let mut staged_starts: Vec<(String, Box<dyn Protocol>, String, bool)> = Vec::new();
+    struct StagedFilterReload {
+        name: String,
+        table: String,
+        peer_table: Option<String>,
+        in_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
+        out_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
+        trigger_proto_reload: bool,
+        new_fp: String,
+        new_core_fp: String,
+    }
+
+    type StagedStart = (String, Box<dyn Protocol>, String, String, bool);
+    let mut staged_starts: Vec<StagedStart> = Vec::new();
+    let mut staged_filter_reloads: Vec<StagedFilterReload> = Vec::new();
     let mut unchanged = 0usize;
 
-    for (name, (proto_cfg, new_fp)) in &desired_map {
+    for (name, (proto_cfg, new_fp, new_core_fp)) in &desired_map {
         match current.get(name) {
-            Some(old_fp) if old_fp == new_fp => {
+            Some((old_fp, _)) if old_fp == new_fp => {
                 unchanged += 1;
             }
+            Some((_, old_core_fp)) if !old_core_fp.is_empty() && old_core_fp == new_core_fp => {
+                // Only filter definitions changed -> stage hitless channel filter swap (no session flap!)
+                let roa = Some(daemon.roa_table());
+                let (in_f, out_f, peer_tbl, trigger_reload) = match proto_cfg {
+                    ProtocolConfig::Static(s) => (
+                        Some(cfg.build_filter(s.import_filter.as_deref(), roa)?),
+                        None,
+                        None,
+                        true,
+                    ),
+                    ProtocolConfig::Direct(d) => (
+                        Some(cfg.build_filter(d.import_filter.as_deref(), roa)?),
+                        None,
+                        None,
+                        true,
+                    ),
+                    ProtocolConfig::Pipe(p) => (
+                        Some(cfg.build_filter(p.import_filter.as_deref(), roa.clone())?),
+                        Some(cfg.build_filter(p.export_filter.as_deref(), roa)?),
+                        Some(p.peer_table.clone()),
+                        false,
+                    ),
+                    ProtocolConfig::Bgp(b) => (
+                        Some(cfg.build_filter(b.import_filter.as_deref(), roa.clone())?),
+                        Some(cfg.build_filter(b.export_filter.as_deref(), roa)?),
+                        None,
+                        !b.keep_filtered,
+                    ),
+                    ProtocolConfig::Ospf(o) => (
+                        Some(cfg.build_filter(o.import_filter.as_deref(), roa.clone())?),
+                        match o.export_filter.as_deref() {
+                            Some(f) => Some(cfg.build_filter(Some(f), roa)?),
+                            None => None,
+                        },
+                        None,
+                        false,
+                    ),
+                    ProtocolConfig::Aggregator(a) => (
+                        Some(cfg.build_filter(a.import_filter.as_deref(), roa.clone())?),
+                        Some(cfg.build_filter(a.export_filter.as_deref(), roa)?),
+                        None,
+                        false,
+                    ),
+                    ProtocolConfig::Babel(b) => (
+                        Some(cfg.build_filter(b.import_filter.as_deref(), roa.clone())?),
+                        Some(cfg.build_filter(b.export_filter.as_deref(), roa)?),
+                        None,
+                        false,
+                    ),
+                    ProtocolConfig::Kernel(k) => (
+                        Some(cfg.build_filter(k.import_filter.as_deref(), roa.clone())?),
+                        Some(cfg.build_filter(k.export_filter.as_deref(), roa)?),
+                        None,
+                        false,
+                    ),
+                    _ => (None, None, None, false),
+                };
+                staged_filter_reloads.push(StagedFilterReload {
+                    name: name.clone(),
+                    table: proto_cfg.table().to_string(),
+                    peer_table: peer_tbl,
+                    in_filter: in_f,
+                    out_filter: out_f,
+                    trigger_proto_reload: trigger_reload,
+                    new_fp: new_fp.clone(),
+                    new_core_fp: new_core_fp.clone(),
+                });
+            }
             Some(_) => match build_protocol(daemon, cfg, proto_cfg).await {
-                Ok(proto) => staged_starts.push((name.clone(), proto, new_fp.clone(), true)),
+                Ok(proto) => staged_starts.push((
+                    name.clone(),
+                    proto,
+                    new_fp.clone(),
+                    new_core_fp.clone(),
+                    true,
+                )),
                 Err(err) => {
                     for created in &newly_created_tables {
                         let _ = daemon.remove_table(created).await;
                     }
-                    return Err(err)
-                        .with_context(|| format!("failed staging protocol '{name}'; aborted reconfigure without stopping active protocols"));
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed staging protocol '{name}'; aborted reconfigure without stopping active protocols"
+                        )
+                    });
                 }
             },
             None => match build_protocol(daemon, cfg, proto_cfg).await {
-                Ok(proto) => staged_starts.push((name.clone(), proto, new_fp.clone(), false)),
+                Ok(proto) => staged_starts.push((
+                    name.clone(),
+                    proto,
+                    new_fp.clone(),
+                    new_core_fp.clone(),
+                    false,
+                )),
                 Err(err) => {
                     for created in &newly_created_tables {
                         let _ = daemon.remove_table(created).await;
                     }
-                    return Err(err)
-                        .with_context(|| format!("failed staging new protocol '{name}'; aborted reconfigure without stopping active protocols"));
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed staging new protocol '{name}'; aborted reconfigure without stopping active protocols"
+                        )
+                    });
                 }
             },
         }
     }
 
-    // Phase 4: Commit protocol stops, restarts, and starts
+    // Phase 4: Commit protocol stops, hitless filter reloads, restarts, and starts
     let mut stopped = 0usize;
     for name in &to_stop {
         daemon.stop_protocol(name).await?;
         stopped += 1;
     }
 
+    let mut reloaded = 0usize;
+    for item in staged_filter_reloads {
+        if let Some(peer_tbl_name) = item.peer_table {
+            // Pipe protocol has two channels: `<name>:main` (out=export_filter) and `<name>:peer` (out=import_filter)
+            if let Some(main_tbl) = daemon.get_table(&item.table).await {
+                let _ = main_tbl
+                    .update_channel_filters(format!("{}:main", item.name), None, item.out_filter)
+                    .await;
+            }
+            if let Some(peer_tbl) = daemon.get_table(&peer_tbl_name).await {
+                let _ = peer_tbl
+                    .update_channel_filters(format!("{}:peer", item.name), None, item.in_filter)
+                    .await;
+            }
+        } else if let Some(tbl) = daemon.get_table(&item.table).await {
+            let _ = tbl
+                .update_channel_filters(&item.name, item.in_filter, item.out_filter)
+                .await;
+        }
+        daemon
+            .update_protocol_fingerprints(&item.name, item.new_fp, item.new_core_fp)
+            .await;
+        if item.trigger_proto_reload {
+            let _ = daemon.reload_protocol(&item.name).await;
+        }
+        info!(protocol = %item.name, "reloaded protocol filters hitlessly");
+        reloaded += 1;
+    }
+
     let mut restarted = 0usize;
     let mut started = 0usize;
-    for (name, proto, new_fp, is_restart) in staged_starts {
+    for (name, proto, new_fp, new_core_fp, is_restart) in staged_starts {
         if is_restart {
             daemon.stop_protocol(&name).await?;
             daemon
-                .spawn_protocol_with_fingerprint(proto, new_fp)
+                .spawn_protocol_with_fingerprints(proto, new_fp, new_core_fp)
                 .await?;
             restarted += 1;
         } else {
             daemon
-                .spawn_protocol_with_fingerprint(proto, new_fp)
+                .spawn_protocol_with_fingerprints(proto, new_fp, new_core_fp)
                 .await?;
             started += 1;
         }
@@ -224,7 +414,7 @@ async fn apply_config(
 
     let created_tables = newly_created_tables.len();
     let summary = format!(
-        "reconfigured: tables+{created_tables}/-{removed_tables}, protocols started={started} restarted={restarted} stopped={stopped} unchanged={unchanged}"
+        "reconfigured: tables+{created_tables}/-{removed_tables}, protocols started={started} reloaded={reloaded} restarted={restarted} stopped={stopped} unchanged={unchanged}"
     );
     info!("{summary}");
     Ok(summary)
@@ -276,13 +466,16 @@ async fn build_protocol(
         ProtocolConfig::Pipe(p) => {
             let in_filter = cfg.build_filter(p.import_filter.as_deref(), roa.clone())?;
             let out_filter = cfg.build_filter(p.export_filter.as_deref(), roa)?;
-            Ok(Box::new(PipeProtocol::new(
-                p.name.clone(),
-                p.table.clone(),
-                p.peer_table.clone(),
-                in_filter,
-                out_filter,
-            )))
+            Ok(Box::new(
+                PipeProtocol::new(
+                    p.name.clone(),
+                    p.table.clone(),
+                    p.peer_table.clone(),
+                    in_filter,
+                    out_filter,
+                )
+                .with_transparent(p.transparent),
+            ))
         }
         ProtocolConfig::Bgp(b) => {
             let table = daemon
@@ -290,7 +483,19 @@ async fn build_protocol(
                 .await
                 .with_context(|| format!("unknown table '{}'", b.table))?;
             let in_filter = cfg.build_filter(b.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_filter(b.export_filter.as_deref(), roa)?;
+            let out_filter = cfg.build_filter(b.export_filter.as_deref(), roa.clone())?;
+            let (secondary_family, secondary_in_filter, secondary_out_filter) =
+                if let Some(ref sec_name) = b.secondary_table {
+                    let sec_tbl = daemon
+                        .get_table(sec_name)
+                        .await
+                        .with_context(|| format!("unknown secondary table '{sec_name}'"))?;
+                    let sec_in = cfg.build_filter(b.secondary_import_filter.as_deref(), roa.clone())?;
+                    let sec_out = cfg.build_filter(b.secondary_export_filter.as_deref(), roa)?;
+                    (Some(sec_tbl.family()), Some(sec_in), Some(sec_out))
+                } else {
+                    (None, None, None)
+                };
             Ok(Box::new(BgpProtocol::new(BgpPeerConfig {
                 name: b.name.clone(),
                 table: b.table.clone(),
@@ -299,7 +504,7 @@ async fn build_protocol(
                 peer_as: b.peer_as,
                 peer_addr: b.peer_addr,
                 peer_port: b.peer_port,
-                listen_addr: b.listen_addr,
+                listen_addr: Some(b.effective_listen_addr()),
                 passive: b.passive,
                 local_addr: b.local_addr,
                 hold_time: b.hold_time,
@@ -312,6 +517,25 @@ async fn build_protocol(
                 gr_time: b.gr_time,
                 bfd: b.bfd,
                 rpki_reload: b.rpki_reload,
+                keep_filtered: b.keep_filtered,
+                add_path_rx: b.add_path_rx,
+                add_path_tx: b.add_path_tx,
+                multihop: b.multihop,
+                ttl_security: b.ttl_security,
+                extended_next_hop: b.extended_next_hop,
+                local_role: b.local_role,
+                allow_local_as: b.allow_local_as,
+                graceful_shutdown: b.graceful_shutdown,
+                peer_range: b
+                    .peer_range
+                    .as_deref()
+                    .map(NetAddr::from_str)
+                    .transpose()?,
+                secondary_table: b.secondary_table.clone(),
+                secondary_family,
+                secondary_local_addr: b.secondary_local_addr,
+                secondary_in_filter,
+                secondary_out_filter,
                 import_limit: b.import_limit,
                 in_filter,
                 out_filter,
@@ -323,6 +547,49 @@ async fn build_protocol(
                 Some(name) => Some(cfg.build_filter(Some(name), roa)?),
                 None => None,
             };
+            if o.version == 3 {
+                let bind_addr = o
+                    .bind_addr
+                    .with_context(|| format!("ospfv3 '{}' requires bind_addr", o.name))?;
+                let mut stubs = Vec::with_capacity(o.stubs.len());
+                for s in &o.stubs {
+                    stubs.push(iris_proto_ospf::v3::OspfV3StubConfig {
+                        prefix: Ipv6Net::from_str(&s.prefix)?,
+                        cost: s.cost,
+                    });
+                }
+                let mut peers = Vec::with_capacity(o.peers.len());
+                for p in &o.peers {
+                    let gw = match p.gateway {
+                        std::net::IpAddr::V6(v6) => v6,
+                        std::net::IpAddr::V4(_) => {
+                            anyhow::bail!("ospfv3 '{}' peer gateway must be IPv6", o.name);
+                        }
+                    };
+                    peers.push(iris_proto_ospf::v3::OspfV3PeerConfig {
+                        peer_router_id: p.peer_router_id,
+                        peer_endpoint: p.peer_endpoint,
+                        gateway: gw,
+                        interface: p.interface.clone(),
+                        cost: p.cost,
+                    });
+                }
+                return Ok(Box::new(iris_proto_ospf::v3::OspfV3Protocol::new(
+                    iris_proto_ospf::v3::OspfV3Config {
+                        name: o.name.clone(),
+                        table: o.table.clone(),
+                        area_id: o.area_id,
+                        bind_addr,
+                        hello_interval_secs: o.hello_interval_secs,
+                        dead_interval_secs: o.dead_interval_secs.min(u32::from(u16::MAX)) as u16,
+                        preference: o.preference,
+                        stubs,
+                        peers,
+                        in_filter,
+                        export_filter,
+                    },
+                )));
+            }
             let transport = if let Some(local_ip) = o.raw_local_ip {
                 OspfTransportMode::RawIp {
                     local_ip,
@@ -340,17 +607,37 @@ async fn build_protocol(
                     cost: s.cost,
                 });
             }
-            let peers = o
-                .peers
-                .iter()
-                .map(|p| OspfPeerConfig {
+            let mut summaries = Vec::with_capacity(o.summaries.len());
+            for s in &o.summaries {
+                summaries.push(OspfStubConfig {
+                    prefix: Ipv4Net::from_str(&s.prefix)?,
+                    cost: s.cost,
+                });
+            }
+            let auth = match (&o.auth_password, o.auth_key_id) {
+                (Some(key), Some(key_id)) => iris_proto_ospf::packet::OspfAuth::Cryptographic {
+                    key_id,
+                    key: key.clone(),
+                },
+                (Some(pw), None) => iris_proto_ospf::packet::OspfAuth::Simple(pw.clone()),
+                _ => iris_proto_ospf::packet::OspfAuth::None,
+            };
+            let mut peers = Vec::with_capacity(o.peers.len());
+            for p in &o.peers {
+                let gw = match p.gateway {
+                    std::net::IpAddr::V4(v4) => v4,
+                    std::net::IpAddr::V6(_) => {
+                        anyhow::bail!("ospfv2 '{}' peer gateway must be IPv4", o.name);
+                    }
+                };
+                peers.push(OspfPeerConfig {
                     peer_router_id: p.peer_router_id,
                     peer_endpoint: p.peer_endpoint,
-                    gateway: p.gateway,
+                    gateway: gw,
                     interface: p.interface.clone(),
                     cost: p.cost,
-                })
-                .collect();
+                });
+            }
             Ok(Box::new(OspfProtocol::new(OspfConfig {
                 name: o.name.clone(),
                 table: o.table.clone(),
@@ -363,7 +650,12 @@ async fn build_protocol(
                 broadcast: o.broadcast,
                 network_mask: o.network_mask,
                 bfd: o.bfd,
+                stub_area: o.stub_area,
+                default_cost: o.default_cost,
+                auth,
                 stubs,
+                summaries,
+                asbr_summaries: Vec::new(),
                 peers,
                 in_filter,
                 export_filter,
@@ -513,16 +805,20 @@ async fn main() -> Result<()> {
 
     apply_config(&daemon, &cfg, None).await?;
 
+    let (socket_path, active_control_socket) = match cli.socket {
+        Some(cli_sock) => (cli_sock, None),
+        None => (
+            PathBuf::from(&cfg.control_socket),
+            Some(cfg.control_socket.clone()),
+        ),
+    };
     let reconf = Arc::new(Reconfigurator {
         daemon: Arc::clone(&daemon),
         default_config_path: cli.config.clone(),
-        active_control_socket: cfg.control_socket.clone(),
-        lock: Mutex::new(()),
+        active_control_socket,
+        active_config: Mutex::new(cfg.clone()),
     });
 
-    let socket_path = cli
-        .socket
-        .unwrap_or_else(|| PathBuf::from(&cfg.control_socket));
     let rpc_daemon = Arc::clone(&daemon);
     let rpc_reconf: Arc<dyn ReconfigureHandler> = reconf.clone();
     let rpc_socket = socket_path.clone();
@@ -609,5 +905,220 @@ async fn run_signal_loop(
                 info!("received Ctrl-C");
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use iris_rpc::{RpcRequest, RpcResponse};
+    use iris_types::{NetAddr, RoaStatus};
+
+    #[tokio::test]
+    async fn irisd_unix_rpc_lifecycle_and_hitless_bird_conf_reload() {
+        let dir = std::env::temp_dir().join(format!("irisd-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sock_path = dir.join("iris.ctl");
+        let conf_path = dir.join("bird.conf");
+
+        let make_conf = |pipe_accept_second: bool| {
+            let allow_pfx = if pipe_accept_second {
+                "198.51.100.0/24, 203.0.113.0/24"
+            } else {
+                "198.51.100.0/24"
+            };
+            format!(
+                r#"
+router id 10.255.0.1;
+control socket "{}";
+ipv4 table vrf100;
+
+filter pipe_out {{
+    if net ~ [ {allow_pfx} ] then accept;
+    reject;
+}}
+
+protocol rpki rpki1 {{
+    roa 203.0.113.0/24 max 24 as 65001;
+}}
+
+protocol static static4 {{
+    ipv4 {{ table master4; import all; }};
+    route 198.51.100.0/24 blackhole;
+    route 203.0.113.0/24 blackhole;
+}}
+
+protocol pipe p_vrf {{
+    table master4;
+    peer table vrf100;
+    import none;
+    export filter pipe_out;
+}}
+
+protocol kernel kernel4 {{
+    kernel table 254;
+    ipv4 {{ import none; export all; }};
+}}
+"#,
+                sock_path.display()
+            )
+        };
+
+        std::fs::write(&conf_path, make_conf(false)).unwrap();
+        let cfg = IrisConfig::from_file(&conf_path).unwrap();
+        let daemon = Arc::new(IrisDaemon::new(
+            cfg.router_id,
+            Arc::new(MemoryKernelBackend::new()),
+        ));
+        apply_config(&daemon, &cfg, None).await.unwrap();
+
+        let reconf = Arc::new(Reconfigurator {
+            daemon: Arc::clone(&daemon),
+            default_config_path: conf_path.clone(),
+            active_control_socket: Some(sock_path.to_string_lossy().into_owned()),
+            active_config: Mutex::new(cfg.clone()),
+        });
+        let rpc_d = Arc::clone(&daemon);
+        let rpc_r: Arc<dyn ReconfigureHandler> = reconf.clone();
+        let rpc_s = sock_path.clone();
+        let rpc_task = tokio::spawn(async move {
+            let _ = iris_rpc::serve_unix(rpc_d, Some(rpc_r), &rpc_s).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // 1. Status & Protocols
+        let st = iris_rpc::send_unix(&sock_path, &RpcRequest::Status)
+            .await
+            .unwrap();
+        assert!(matches!(st, RpcResponse::Status(s) if s.router_id == std::net::Ipv4Addr::new(10, 255, 0, 1)));
+
+        let protos = iris_rpc::send_unix(&sock_path, &RpcRequest::ShowProtocols { name: None })
+            .await
+            .unwrap();
+        match protos {
+            RpcResponse::Protocols(list) => assert_eq!(list.len(), 4),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 2. Pipe initially exports ONLY 198.51.100.0/24 into vrf100
+        let vrf_routes = iris_rpc::send_unix(
+            &sock_path,
+            &RpcRequest::ShowRoutes {
+                table: Some("vrf100".into()),
+                prefix: None,
+                in_subnet: None,
+            },
+        )
+        .await
+        .unwrap();
+        match vrf_routes {
+            RpcResponse::Routes(map) => {
+                assert_eq!(map.get("vrf100").map(|v| v.len()), Some(1));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 3. RPKI ROA check via Unix RPC
+        let roa_resp = iris_rpc::send_unix(
+            &sock_path,
+            &RpcRequest::CheckRoa {
+                prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+                asn: 65001,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            roa_resp,
+            RpcResponse::RoaCheck {
+                status: RoaStatus::Valid,
+                ..
+            }
+        ));
+
+        // 4. Filter-only edit -> hitless reload MUST NOT restart p_vrf (restarted=0, reloaded=1)
+        std::fs::write(&conf_path, make_conf(true)).unwrap();
+        let reconf_resp = iris_rpc::send_unix(&sock_path, &RpcRequest::Configure { path: None })
+            .await
+            .unwrap();
+        match reconf_resp {
+            RpcResponse::Ack { message } => {
+                assert!(
+                    message.contains("restarted=0") && message.contains("reloaded=1"),
+                    "expected hitless filter reload, got: {message}"
+                );
+            }
+            other => panic!("unexpected reconfigure response: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let vrf_after = iris_rpc::send_unix(
+            &sock_path,
+            &RpcRequest::ShowRoutes {
+                table: Some("vrf100".into()),
+                prefix: None,
+                in_subnet: None,
+            },
+        )
+        .await
+        .unwrap();
+        match vrf_after {
+            RpcResponse::Routes(map) => {
+                assert_eq!(
+                    map.get("vrf100").map(|v| v.len()),
+                    Some(2),
+                    "hitless filter reload must export second prefix into vrf100"
+                );
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 5. Disable & re-enable protocol via RPC
+        let dis = iris_rpc::send_unix(
+            &sock_path,
+            &RpcRequest::DisableProtocol {
+                name: "static4".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(dis, RpcResponse::Ack { .. }));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let vrf_empty = iris_rpc::send_unix(
+            &sock_path,
+            &RpcRequest::ShowRoutes {
+                table: Some("vrf100".into()),
+                prefix: None,
+                in_subnet: None,
+            },
+        )
+        .await
+        .unwrap();
+        match vrf_empty {
+            RpcResponse::Routes(map) => assert!(map.get("vrf100").unwrap().is_empty()),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let ena = iris_rpc::send_unix(
+            &sock_path,
+            &RpcRequest::EnableProtocol {
+                name: "static4".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ena, RpcResponse::Ack { .. }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // 6. Clean Shutdown via RPC
+        let sd = iris_rpc::send_unix(&sock_path, &RpcRequest::Shutdown)
+            .await
+            .unwrap();
+        assert!(matches!(sd, RpcResponse::Ack { .. }));
+        daemon.shutdown().await;
+        let _ = rpc_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

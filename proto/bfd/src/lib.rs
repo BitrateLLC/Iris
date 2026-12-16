@@ -5,14 +5,17 @@
 
 pub mod packet;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_trait::async_trait;
-use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
+use iris_core::{
+    BfdRegistry, BfdSessionSnapshot, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext,
+};
 use iris_rib::ChannelConfig;
 use iris_types::ProtoClass;
+use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -60,6 +63,12 @@ impl SessionState {
             self.desired_min_tx_us.max(100_000)
         };
         Duration::from_micros(u64::from(us.max(10_000)))
+    }
+
+    /// RFC 5880 §6.8.7: periodic transmission ceases when the peer advertises
+    /// `required_min_rx_us == 0` (Poll/Final exchanges still proceed).
+    fn should_transmit_periodic(&self) -> bool {
+        self.peer_min_rx_us > 0 || self.last_rx.is_none()
     }
 
     /// RFC 5880 §6.8.7: applies 0–25% jitter (75%..=100% of negotiated TX interval; 75%..=90%
@@ -176,7 +185,7 @@ impl BfdProtocol {
         )
     }
 
-    fn publish_states(&self, sessions: &HashMap<SocketAddr, SessionState>) {
+    fn publish_states(&self, sessions: &HashMap<SocketAddr, SessionState>, static_peers: &HashSet<SocketAddr>, bfd: &BfdRegistry) {
         if let Some(ref tx) = self.state_tx {
             let map = sessions
                 .values()
@@ -184,7 +193,114 @@ impl BfdProtocol {
                 .collect();
             let _ = tx.send(map);
         }
+        let mut snaps: Vec<BfdSessionSnapshot> = sessions
+            .values()
+            .map(|s| BfdSessionSnapshot {
+                peer: s.peer,
+                state: s.state.to_string(),
+                local_disc: s.my_disc,
+                remote_disc: s.your_disc,
+                min_tx_ms: s.desired_min_tx_us / 1000,
+                min_rx_ms: s.required_min_rx_us / 1000,
+                multiplier: s.detect_mult,
+                dynamic: !static_peers.contains(&s.peer),
+            })
+            .collect();
+        snaps.sort_by_key(|s| s.peer);
+        bfd.update_snapshots(snaps);
     }
+
+    async fn sync_dynamic_requests(
+        &self,
+        bfd: &BfdRegistry,
+        socket: &UdpSocket,
+        static_peers: &HashSet<SocketAddr>,
+        sessions: &mut HashMap<SocketAddr, SessionState>,
+        next_disc: &mut u32,
+    ) -> bool {
+        let reqs = bfd.active_requests();
+        let mut wanted_ips: HashSet<IpAddr> = HashSet::new();
+        let mut changed = false;
+
+        for req in reqs {
+            wanted_ips.insert(req.peer);
+            let already_tracked = sessions.values().any(|s| s.peer.ip() == req.peer);
+            if !already_tracked {
+                let peer_addr = SocketAddr::new(req.peer, req.port);
+                let my_disc = *next_disc;
+                *next_disc = next_disc.wrapping_add(1).max(1);
+                info!(
+                    protocol = %self.cfg.name,
+                    peer = %peer_addr,
+                    "adding dynamic BFD session on protocol request"
+                );
+                sessions.insert(
+                    peer_addr,
+                    SessionState {
+                        peer: peer_addr,
+                        state: BfdState::Down,
+                        diag: 0,
+                        my_disc,
+                        your_disc: 0,
+                        desired_min_tx_us: req.min_tx_ms.saturating_mul(1000).max(10_000),
+                        required_min_rx_us: req.min_rx_ms.saturating_mul(1000).max(10_000),
+                        peer_desired_min_tx_us: req.min_tx_ms.saturating_mul(1000).max(10_000),
+                        peer_min_rx_us: req.min_rx_ms.saturating_mul(1000).max(10_000),
+                        detect_mult: req.multiplier.max(1),
+                        peer_detect_mult: req.multiplier.max(1),
+                        last_rx: None,
+                        next_tx: Instant::now() - Duration::from_secs(1),
+                        tx_seq: 0,
+                    },
+                );
+                changed = true;
+            }
+        }
+
+        // Tear down dynamic sessions no longer requested by any protocol
+        let to_remove: Vec<SocketAddr> = sessions
+            .keys()
+            .copied()
+            .filter(|addr| !static_peers.contains(addr) && !wanted_ips.contains(&addr.ip()))
+            .collect();
+        for addr in to_remove {
+            if let Some(mut sess) = sessions.remove(&addr) {
+                let was_up = sess.state == BfdState::Up;
+                sess.state = BfdState::AdminDown;
+                let pkt = sess.build_packet(false).encode();
+                let _ = socket.send_to(&pkt, sess.peer).await;
+                if was_up {
+                    bfd.notify(sess.peer.ip(), false);
+                }
+                info!(protocol = %self.cfg.name, peer = %addr, "removed dynamic BFD session");
+                changed = true;
+            }
+        }
+
+        changed
+    }
+}
+
+/// Binds a BFD UDP socket with RFC 5881 §5 GTSM (IPv4 TTL=255 / IPv6 Hop Limit=255).
+fn bind_bfd_socket(bind_addr: SocketAddr) -> anyhow::Result<UdpSocket> {
+    let domain = match bind_addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let sock = Socket::new(domain, Type::DGRAM, Some(SockProtocol::UDP))?;
+    let _ = sock.set_reuse_address(true);
+    match bind_addr {
+        SocketAddr::V4(_) => {
+            let _ = sock.set_ttl_v4(255);
+        }
+        SocketAddr::V6(_) => {
+            let _ = sock.set_unicast_hops_v6(255);
+        }
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&bind_addr.into())?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    Ok(UdpSocket::from_std(std_sock)?)
 }
 
 #[async_trait]
@@ -215,7 +331,7 @@ impl Protocol for BfdProtocol {
         mut cmd_rx: mpsc::Receiver<ProtoCmd>,
     ) -> anyhow::Result<()> {
         let since = SystemTime::now();
-        let socket = UdpSocket::bind(self.cfg.bind_addr).await?;
+        let socket = bind_bfd_socket(self.cfg.bind_addr)?;
         info!(
             protocol = %self.cfg.name,
             bind = %socket.local_addr()?,
@@ -224,8 +340,12 @@ impl Protocol for BfdProtocol {
         );
 
         let mut sessions: HashMap<SocketAddr, SessionState> = HashMap::new();
-        for (idx, nb) in self.cfg.neighbors.iter().enumerate() {
-            let my_disc = 0x4952_0001u32.wrapping_add(idx as u32);
+        let mut static_peers: HashSet<SocketAddr> = HashSet::new();
+        let mut next_disc = 0x4952_0001u32;
+        for nb in &self.cfg.neighbors {
+            let my_disc = next_disc;
+            next_disc = next_disc.wrapping_add(1).max(1);
+            static_peers.insert(nb.peer_addr);
             sessions.insert(
                 nb.peer_addr,
                 SessionState {
@@ -246,7 +366,10 @@ impl Protocol for BfdProtocol {
                 },
             );
         }
-        self.publish_states(&sessions);
+        let _ = self
+            .sync_dynamic_requests(&ctx.bfd, &socket, &static_peers, &mut sessions, &mut next_disc)
+            .await;
+        self.publish_states(&sessions, &static_peers, &ctx.bfd);
 
         // Adapt driver tick resolution to the fastest configured neighbor timer (clamped 2ms..=20ms)
         let min_timer_ms = self
@@ -265,14 +388,22 @@ impl Protocol for BfdProtocol {
                 _ = ctx.cancel.cancelled() => {
                     break;
                 }
+                _ = ctx.bfd.wait_requests_changed() => {
+                    if self
+                        .sync_dynamic_requests(&ctx.bfd, &socket, &static_peers, &mut sessions, &mut next_disc)
+                        .await
+                    {
+                        self.publish_states(&sessions, &static_peers, &ctx.bfd);
+                    }
+                }
                 _ = tick.tick() => {
                     let now = Instant::now();
                     let mut changed = false;
                     for sess in sessions.values_mut() {
                         // Check detection timeout
-                        if sess.state == BfdState::Up || sess.state == BfdState::Init {
-                            if let Some(last) = sess.last_rx {
-                                if now.duration_since(last) > sess.detect_timeout() {
+                        if (sess.state == BfdState::Up || sess.state == BfdState::Init)
+                            && let Some(last) = sess.last_rx
+                                && now.duration_since(last) > sess.detect_timeout() {
                                     let was_up = sess.state == BfdState::Up;
                                     warn!(
                                         protocol = %self.cfg.name,
@@ -287,11 +418,9 @@ impl Protocol for BfdProtocol {
                                     }
                                     changed = true;
                                 }
-                            }
-                        }
 
                         // Transmit periodic BFD control packet with RFC 5880 §6.8.7 jitter
-                        if now >= sess.next_tx {
+                        if now >= sess.next_tx && sess.should_transmit_periodic() {
                             let pkt = sess.build_packet(false).encode();
                             if let Err(err) = socket.send_to(&pkt, sess.peer).await {
                                 debug!(protocol = %self.cfg.name, peer = %sess.peer, error = %err, "BFD send failed");
@@ -300,14 +429,16 @@ impl Protocol for BfdProtocol {
                         }
                     }
                     if changed {
-                        self.publish_states(&sessions);
+                        self.publish_states(&sessions, &static_peers, &ctx.bfd);
                     }
                 }
                 recv = socket.recv_from(&mut rx_buf) => {
-                    if let Ok((n, src)) = recv {
-                        if let Ok(pkt) = BfdControlPacket::decode(&rx_buf[..n]) {
-                            // RFC 5880 §6.8.6: My Discriminator must be non-zero
-                            if pkt.my_discriminator == 0 {
+                    if let Ok((n, src)) = recv
+                        && let Ok(pkt) = BfdControlPacket::decode(&rx_buf[..n]) {
+                            // RFC 5880 §6.8.6: Your Discriminator == 0 is only valid in Down/AdminDown
+                            if pkt.your_discriminator == 0
+                                && !matches!(pkt.state, BfdState::Down | BfdState::AdminDown)
+                            {
                                 continue;
                             }
                             // Demultiplex by Your Discriminator first (supports RFC 5881 ephemeral
@@ -326,8 +457,8 @@ impl Protocol for BfdProtocol {
                                     .map(|(k, _)| *k)
                             };
 
-                            if let Some(key) = sess_key {
-                                if let Some(sess) = sessions.get_mut(&key) {
+                            if let Some(key) = sess_key
+                                && let Some(sess) = sessions.get_mut(&key) {
                                     let transition = sess.on_receive(&pkt);
                                     // RFC 5880 §6.8.7: Poll (P) requires immediate Final (F) reply
                                     if pkt.poll {
@@ -353,12 +484,10 @@ impl Protocol for BfdProtocol {
                                         } else if prev_state == BfdState::Up {
                                             ctx.bfd.notify(sess.peer.ip(), false);
                                         }
-                                        self.publish_states(&sessions);
+                                        self.publish_states(&sessions, &static_peers, &ctx.bfd);
                                     }
                                 }
-                            }
                         }
-                    }
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -386,6 +515,7 @@ impl Protocol for BfdProtocol {
             let pkt = sess.build_packet(false).encode();
             let _ = socket.send_to(&pkt, sess.peer).await;
         }
+        ctx.bfd.update_snapshots(Vec::new());
 
         let _ = ctx.channel.detach().await;
         Ok(())
@@ -446,5 +576,100 @@ mod tests {
         assert_eq!(rx1.borrow().get(&p2.ip()), Some(&BfdState::Down));
 
         d1.shutdown().await;
+    }
+
+    #[test]
+    fn bfd_session_suppresses_periodic_tx_when_peer_min_rx_is_zero() {
+        let mut sess = SessionState {
+            peer: "127.0.0.1:3784".parse().unwrap(),
+            state: BfdState::Down,
+            diag: 0,
+            my_disc: 100,
+            your_disc: 0,
+            desired_min_tx_us: 50_000,
+            required_min_rx_us: 50_000,
+            peer_desired_min_tx_us: 50_000,
+            peer_min_rx_us: 50_000,
+            detect_mult: 3,
+            peer_detect_mult: 3,
+            last_rx: None,
+            next_tx: Instant::now(),
+            tx_seq: 0,
+        };
+        assert!(sess.should_transmit_periodic());
+        let pkt = BfdControlPacket {
+            version: BFD_VERSION,
+            diag: 0,
+            state: BfdState::Init,
+            poll: false,
+            final_flag: false,
+            control_plane_independent: false,
+            detect_mult: 3,
+            my_discriminator: 200,
+            your_discriminator: 100,
+            desired_min_tx_us: 50_000,
+            required_min_rx_us: 0,
+            required_min_echo_rx_us: 0,
+        };
+        assert_eq!(sess.on_receive(&pkt), Some((BfdState::Down, BfdState::Up)));
+        assert!(!sess.should_transmit_periodic());
+    }
+
+    #[tokio::test]
+    async fn dynamic_bfd_session_request_starts_and_cleans_up_session() {
+        let p1 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let p2 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+
+        let d1 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), Arc::new(MemoryKernelBackend::new()));
+        let d2 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
+        d1.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        d2.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+
+        // Daemon 1 starts BFD with NO static neighbors; BGP/OSPF will request a dynamic session
+        let (bfd1, rx1) = BfdProtocol::with_state_watcher(BfdConfig {
+            name: "bfd1".into(),
+            table: "master4".into(),
+            bind_addr: p1,
+            neighbors: Vec::new(),
+        });
+        let bfd2 = BfdProtocol::new(BfdConfig {
+            name: "bfd2".into(),
+            table: "master4".into(),
+            bind_addr: p2,
+            neighbors: vec![BfdNeighborConfig {
+                peer_addr: p1,
+                min_tx_ms: 40,
+                min_rx_ms: 40,
+                multiplier: 3,
+            }],
+        });
+        d1.spawn_protocol(Box::new(bfd1)).await.unwrap();
+        d2.spawn_protocol(Box::new(bfd2)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(d1.bfd().list_sessions().is_empty());
+
+        // Client protocol requests dynamic session to p2
+        d1.bfd().request_session(
+            "bgp1",
+            iris_core::BfdSessionRequest {
+                peer: p2.ip(),
+                port: p2.port(),
+                min_tx_ms: 40,
+                min_rx_ms: 40,
+                multiplier: 3,
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(rx1.borrow().get(&p2.ip()), Some(&BfdState::Up));
+        assert_eq!(d1.bfd().list_sessions().len(), 1);
+        assert!(d1.bfd().list_sessions()[0].dynamic);
+
+        // Client protocol shuts down and releases session -> BFD tears it down cleanly
+        d1.bfd().release_sessions("bgp1");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(d1.bfd().list_sessions().is_empty());
+
+        d1.shutdown().await;
+        d2.shutdown().await;
     }
 }

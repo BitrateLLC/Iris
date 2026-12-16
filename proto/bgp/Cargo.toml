@@ -13,6 +13,7 @@ iris-sys.workspace = true
 ipnet.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
+socket2.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

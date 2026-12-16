@@ -9,6 +9,7 @@
 
 pub mod packet;
 pub mod spf;
+pub mod v3;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(unix)]
@@ -16,12 +17,13 @@ use std::mem::MaybeUninit;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(unix)]
 use std::net::SocketAddrV4;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use ipnet::Ipv4Net;
-use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
+use iris_core::{BfdSessionRequest, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_filter::RouteFilter;
 use iris_rib::{ChannelConfig, RouteEvent};
 use iris_types::{
@@ -36,13 +38,13 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 #[cfg(unix)]
-use crate::packet::OSPF_ALL_SPF_ROUTERS;
+use crate::packet::{OSPF_ALL_DR_ROUTERS, OSPF_ALL_SPF_ROUTERS};
 use crate::packet::{
     DBD_FLAG_INIT, DBD_FLAG_MASTER, DBD_FLAG_MORE, LINK_TYPE_P2P, LINK_TYPE_STUB,
     LINK_TYPE_TRANSIT, LSA_INITIAL_SEQ, LSA_MAX_AGE, LSA_TYPE_AS_EXTERNAL, LSA_TYPE_NETWORK,
-    LSA_TYPE_ROUTER, Lsa, LsaBody, LsaHeader, LsrKey, OSPF_IP_PROTO, OspfDbd,
-    OspfHello, OspfPacket, OspfPayload, RouterLink, decode_packet, encode_packet, lsa_next_seq,
-    lsa_seq_cmp,
+    LSA_TYPE_ROUTER, LSA_TYPE_SUMMARY_ASBR, LSA_TYPE_SUMMARY_NET, Lsa, LsaBody, LsaHeader, LsrKey,
+    OSPF_IP_PROTO, OspfAuth, OspfDbd, OspfHello, OspfPacket, OspfPayload, RouterLink,
+    decode_packet_with_auth, encode_packet_with_auth, lsa_next_seq, lsa_seq_cmp,
 };
 use crate::spf::{
     DirectNeighborHop, DrCandidate, DrElectionResult, Lsdb, compute_spf, elect_dr_bdr,
@@ -119,8 +121,11 @@ impl TransportSocket {
                         Some(SockProto::from(OSPF_IP_PROTO)),
                     )?;
                     sock.set_nonblocking(true)?;
+                    sock.set_ttl_v4(1)?;
+                    sock.set_multicast_ttl_v4(1)?;
                     sock.set_multicast_loop_v4(false)?;
                     sock.join_multicast_v4(&OSPF_ALL_SPF_ROUTERS, local_ip)?;
+                    let _ = sock.join_multicast_v4(&OSPF_ALL_DR_ROUTERS, local_ip);
                     if let Some(ifname) = interface {
                         #[cfg(target_os = "linux")]
                         sock.bind_device(Some(ifname.as_bytes()))?;
@@ -250,7 +255,18 @@ pub struct OspfConfig {
     pub network_mask: Option<Ipv4Addr>,
     /// Subscribe to `iris-proto-bfd` for millisecond neighbor down detection.
     pub bfd: bool,
+    /// RFC 2328 §3.6 Stub Area: clears Options E-bit (0x02), rejects mismatched Hellos,
+    /// and suppresses Type-5 AS-External LSAs.
+    pub stub_area: bool,
+    /// RFC 2328 §12.4.3 ABR default route metric (`0.0.0.0/0` Type-3 Summary LSA) for stub areas.
+    pub default_cost: Option<u32>,
+    /// RFC 2328 Appendix D packet authentication (None, Simple Password, or Cryptographic MD5).
+    pub auth: OspfAuth,
     pub stubs: Vec<OspfStubConfig>,
+    /// Optional ABR Type-3 Network Summary prefixes originated by this router (sets Router-LSA B-bit).
+    pub summaries: Vec<OspfStubConfig>,
+    /// Optional ABR Type-4 ASBR Summary entries `(asbr_router_id, metric)` (sets Router-LSA B-bit).
+    pub asbr_summaries: Vec<(Ipv4Addr, u32)>,
     pub peers: Vec<OspfPeerConfig>,
     pub in_filter: Arc<dyn RouteFilter>,
     /// Export filter for redistributing RIB routes into OSPF as Type-5 AS-External LSAs.
@@ -275,6 +291,8 @@ struct NeighborState {
     last_dbd: Option<OspfDbd>,
     /// Unacknowledged LSAs awaiting LSAck for RFC 2328 §13.5 reliable retransmission.
     rxmt_lsas: HashMap<LsrKey, (Lsa, Instant)>,
+    /// RFC 2328 §D.4.3 last accepted MD5 cryptographic sequence number for replay protection.
+    last_crypto_seq: Option<u32>,
 }
 
 /// Allocates a Type-5 AS-External `link_state_id` per RFC 2328 Appendix E to avoid collisions
@@ -288,16 +306,16 @@ fn allocate_ext_lsid(
         return Some(existing);
     }
     let net_ip = v4net.network();
-    if !lsid_to_prefix.contains_key(&net_ip) {
+    if let std::collections::hash_map::Entry::Vacant(e) = lsid_to_prefix.entry(net_ip) {
         prefix_to_lsid.insert(v4net, net_ip);
-        lsid_to_prefix.insert(net_ip, v4net);
+        e.insert(v4net);
         return Some(net_ip);
     }
     // RFC 2328 Appendix E fallback: host bits all ones (network | !netmask)
     let alt_ip = Ipv4Addr::from(u32::from(net_ip) | !u32::from(v4net.netmask()));
-    if !lsid_to_prefix.contains_key(&alt_ip) {
+    if let std::collections::hash_map::Entry::Vacant(e) = lsid_to_prefix.entry(alt_ip) {
         prefix_to_lsid.insert(v4net, alt_ip);
-        lsid_to_prefix.insert(alt_ip, v4net);
+        e.insert(v4net);
         return Some(alt_ip);
     }
     None
@@ -305,11 +323,109 @@ fn allocate_ext_lsid(
 
 pub struct OspfProtocol {
     cfg: OspfConfig,
+    tx_crypto_seq: AtomicU32,
 }
 
 impl OspfProtocol {
     pub fn new(cfg: OspfConfig) -> Self {
-        Self { cfg }
+        let init_seq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(1);
+        Self {
+            cfg,
+            tx_crypto_seq: AtomicU32::new(init_seq),
+        }
+    }
+
+    fn encode_pkt(&self, pkt: &OspfPacket) -> Vec<u8> {
+        let seq = self.tx_crypto_seq.fetch_add(1, Ordering::Relaxed);
+        encode_packet_with_auth(pkt, &self.cfg.auth, seq)
+    }
+
+    /// RFC 2328 §A.2 Options field: E-bit (`0x02`) is set for normal areas and cleared for stub areas.
+    fn area_options(&self) -> u8 {
+        if self.cfg.stub_area { 0x00 } else { 0x02 }
+    }
+
+    /// Builds ABR Type-3 Network-Summary and Type-4 ASBR-Summary LSAs configured for this area.
+    fn build_abr_summary_lsas(&self, router_id: Ipv4Addr, seq_num: u32) -> Vec<Lsa> {
+        let opts = self.area_options();
+        let mut out = Vec::with_capacity(
+            self.cfg.summaries.len()
+                + self.cfg.asbr_summaries.len()
+                + usize::from(self.cfg.stub_area && self.cfg.default_cost.is_some()),
+        );
+        for s in &self.cfg.summaries {
+            out.push(
+                Lsa {
+                    header: LsaHeader {
+                        age: 0,
+                        options: opts,
+                        lsa_type: LSA_TYPE_SUMMARY_NET,
+                        link_state_id: s.prefix.network(),
+                        advertising_router: router_id,
+                        seq_num,
+                        checksum: 0,
+                        length: 0,
+                    },
+                    body: LsaBody::Summary {
+                        network_mask: s.prefix.netmask(),
+                        metric: u32::from(s.cost),
+                    },
+                }
+                .with_checksum(),
+            );
+        }
+        // RFC 2328 §12.4.3: Stub-area ABR originates a Type-3 default route 0.0.0.0/0.
+        if self.cfg.stub_area
+            && let Some(cost) = self.cfg.default_cost
+        {
+            out.push(
+                Lsa {
+                    header: LsaHeader {
+                        age: 0,
+                        options: opts,
+                        lsa_type: LSA_TYPE_SUMMARY_NET,
+                        link_state_id: Ipv4Addr::UNSPECIFIED,
+                        advertising_router: router_id,
+                        seq_num,
+                        checksum: 0,
+                        length: 0,
+                    },
+                    body: LsaBody::Summary {
+                        network_mask: Ipv4Addr::UNSPECIFIED,
+                        metric: cost & 0x00ff_ffff,
+                    },
+                }
+                .with_checksum(),
+            );
+        }
+        // RFC 2328 §3.6: Type-4 ASBR-Summary LSAs are not flooded into stub areas.
+        if !self.cfg.stub_area {
+            for &(asbr_rid, metric) in &self.cfg.asbr_summaries {
+                out.push(
+                    Lsa {
+                        header: LsaHeader {
+                            age: 0,
+                            options: opts,
+                            lsa_type: LSA_TYPE_SUMMARY_ASBR,
+                            link_state_id: asbr_rid,
+                            advertising_router: router_id,
+                            seq_num,
+                            checksum: 0,
+                            length: 0,
+                        },
+                        body: LsaBody::Summary {
+                            network_mask: Ipv4Addr::UNSPECIFIED,
+                            metric,
+                        },
+                    }
+                    .with_checksum(),
+                );
+            }
+        }
+        out
     }
 
     fn local_interface_ip(&self, router_id: Ipv4Addr) -> Ipv4Addr {
@@ -363,7 +479,7 @@ impl OspfProtocol {
         if lsas.is_empty() {
             return;
         }
-        let lsu = encode_packet(&OspfPacket {
+        let lsu = self.encode_pkt(&OspfPacket {
             router_id,
             area_id: self.cfg.area_id,
             payload: OspfPayload::LinkStateUpdate(lsas.to_vec()),
@@ -412,16 +528,16 @@ impl OspfProtocol {
             }
         } else {
             for peer in &self.cfg.peers {
-                if let Some(nbr) = neighbors.get(&peer.peer_router_id) {
-                    if nbr.state == OspfNbrState::Full {
+                if let Some(nbr) = neighbors.get(&peer.peer_router_id)
+                    && nbr.state == OspfNbrState::Full {
                         links.push(RouterLink {
                             link_id: peer.peer_router_id,
-                            link_data: peer.gateway,
+                            // RFC 2328 §12.4.1.1: for numbered P2P links, link_data is local interface IP
+                            link_data: local_if_ip,
                             link_type: LINK_TYPE_P2P,
                             metric: peer.cost,
                         });
                     }
-                }
             }
         }
 
@@ -433,17 +549,32 @@ impl OspfProtocol {
                 metric: stub.cost,
             });
         }
+        // RFC 2328 §12.4.1: set B-bit (0x01) when ABR, E-bit (0x02) when ASBR (not in stub areas)
+        let mut router_flags = 0u8;
+        if !self.cfg.summaries.is_empty()
+            || !self.cfg.asbr_summaries.is_empty()
+            || (self.cfg.stub_area && self.cfg.default_cost.is_some())
+        {
+            router_flags |= 0x01;
+        }
+        if !self.cfg.stub_area && self.cfg.export_filter.is_some() {
+            router_flags |= 0x02;
+        }
         Lsa {
             header: LsaHeader {
                 age: 0,
-                options: 0x02,
+                options: self.area_options(),
                 lsa_type: LSA_TYPE_ROUTER,
                 link_state_id: router_id,
                 advertising_router: router_id,
                 seq_num,
                 checksum: 0,
+                length: 0,
             },
-            body: LsaBody::Router { flags: 0, links },
+            body: LsaBody::Router {
+                flags: router_flags,
+                links,
+            },
         }
         .with_checksum()
     }
@@ -486,12 +617,13 @@ impl OspfProtocol {
             let net_lsa = Lsa {
                 header: LsaHeader {
                     age: 0,
-                    options: 0x02,
+                    options: self.area_options(),
                     lsa_type: LSA_TYPE_NETWORK,
                     link_state_id: dr.interface_ip,
                     advertising_router: router_id,
                     seq_num: *seq_num,
                     checksum: 0,
+                    length: 0,
                 },
                 body: LsaBody::Network {
                     network_mask: self.effective_network_mask(),
@@ -543,10 +675,19 @@ impl OspfProtocol {
             let mut attrs = RouteAttrs::new(
                 self.cfg.preference,
                 RouteSource::Ospf,
-                RouteDest::Unicast(vec![route.nexthop]),
+                RouteDest::Unicast(route.nexthops),
             );
             attrs.igp_metric = Some(route.metric1);
             attrs.from = Some(IpAddr::V4(route.advertising_router));
+            let rt_code = match route.route_type {
+                crate::spf::OspfRouteType::IntraArea => 1u32,
+                crate::spf::OspfRouteType::InterArea => 2u32,
+                crate::spf::OspfRouteType::ExternalType1 => 3u32,
+                crate::spf::OspfRouteType::ExternalType2 => 4u32,
+            };
+            attrs
+                .ext_attrs
+                .insert(ExtAttrKey::OspfRouteType, ExtAttrValue::U32(rt_code));
             attrs
                 .ext_attrs
                 .insert(ExtAttrKey::OspfMetric1, ExtAttrValue::U32(route.metric1));
@@ -627,13 +768,13 @@ impl OspfProtocol {
         cur_bdr: &mut Ipv4Addr,
     ) -> Vec<u8> {
         let _ = self.recompute_dr_bdr(router_id, neighbors, cur_dr, cur_bdr);
-        encode_packet(&OspfPacket {
+        self.encode_pkt(&OspfPacket {
             router_id,
             area_id: self.cfg.area_id,
             payload: OspfPayload::Hello(OspfHello {
                 network_mask: self.effective_network_mask(),
                 hello_interval: self.cfg.hello_interval_secs,
-                options: 0x02,
+                options: self.area_options(),
                 priority: self.cfg.router_priority,
                 dead_interval: self.cfg.dead_interval_secs,
                 designated_router: *cur_dr,
@@ -710,6 +851,9 @@ impl Protocol for OspfProtocol {
         let mut installed_routes = 0usize;
 
         lsdb.install(self.build_self_router_lsa(ctx.router_id, seq_num, &neighbors, None));
+        for sum_lsa in self.build_abr_summary_lsas(ctx.router_id, seq_num) {
+            lsdb.install(sum_lsa);
+        }
 
         let hello_dur = Duration::from_secs(u64::from(self.cfg.hello_interval_secs.max(1)));
         let dead_dur = Duration::from_secs(u64::from(self.cfg.dead_interval_secs.max(3)));
@@ -717,6 +861,20 @@ impl Protocol for OspfProtocol {
         let mut lsa_age_tick = tokio::time::interval(Duration::from_secs(10));
         lsa_age_tick.tick().await;
         let mut bfd_rx = ctx.bfd.subscribe();
+        if self.cfg.bfd {
+            for p in &self.cfg.peers {
+                ctx.bfd.request_session(
+                    &self.cfg.name,
+                    BfdSessionRequest {
+                        peer: IpAddr::V4(p.gateway),
+                        port: 3784,
+                        min_tx_ms: 100,
+                        min_rx_ms: 100,
+                        multiplier: 3,
+                    },
+                );
+            }
+        }
         let mut rx_buf = [0u8; 4096];
 
         loop {
@@ -764,14 +922,17 @@ impl Protocol for OspfProtocol {
                         )
                         .await;
                     }
-                    if aged_out {
-                        if let Ok(n) = self.sync_spf_to_rib(&ctx, &lsdb, &direct_hops).await {
+                    if aged_out
+                        && let Ok(n) = self.sync_spf_to_rib(&ctx, &lsdb, &direct_hops).await {
                             installed_routes = n;
                         }
-                    }
                 }
                 ev = ctx.channel.recv_event() => {
                     let Some(ev) = ev else { break; };
+                    if self.cfg.stub_area {
+                        // RFC 2328 §3.6: AS-external-LSAs are not originated in stub areas.
+                        continue;
+                    }
                     if let RouteEvent::RouteChanged { prefix: NetAddr::V4(v4net), new, .. } = ev {
                         let mut ext_changed = None;
                         match new {
@@ -791,6 +952,7 @@ impl Protocol for OspfProtocol {
                                             advertising_router: ctx.router_id,
                                             seq_num: ext_seq_num,
                                             checksum: 0,
+                                            length: 0,
                                         },
                                         body: LsaBody::AsExternal {
                                             network_mask: v4net.netmask(),
@@ -823,6 +985,7 @@ impl Protocol for OspfProtocol {
                                                     advertising_router: ctx.router_id,
                                                     seq_num: ext_seq_num,
                                                     checksum: 0,
+                                                    length: 0,
                                                 },
                                                 body: LsaBody::AsExternal {
                                                     network_mask: v4net.netmask(),
@@ -851,8 +1014,8 @@ impl Protocol for OspfProtocol {
                     }
                 }
                 bfd_ev = bfd_rx.recv(), if self.cfg.bfd => {
-                    if let Ok(ev) = bfd_ev {
-                        if !ev.up {
+                    if let Ok(ev) = bfd_ev
+                        && !ev.up {
                             let dead_rids: Vec<Ipv4Addr> = neighbors
                                 .values()
                                 .filter(|n| IpAddr::V4(n.gateway) == ev.peer)
@@ -882,7 +1045,6 @@ impl Protocol for OspfProtocol {
                                 }
                             }
                         }
-                    }
                 }
                 _ = hello_tick.tick() => {
                     let now = Instant::now();
@@ -931,12 +1093,12 @@ impl Protocol for OspfProtocol {
 
                     for nbr in neighbors.values_mut() {
                         if nbr.state == OspfNbrState::ExStart {
-                            let dbd = encode_packet(&OspfPacket {
+                            let dbd = self.encode_pkt(&OspfPacket {
                                 router_id: ctx.router_id,
                                 area_id: self.cfg.area_id,
                                 payload: OspfPayload::DatabaseDescription(OspfDbd {
                                     interface_mtu: 1500,
-                                    options: 0x02,
+                                    options: self.area_options(),
                                     flags: DBD_FLAG_INIT | DBD_FLAG_MORE | DBD_FLAG_MASTER,
                                     dd_seq: nbr.dd_seq,
                                     lsa_headers: Vec::new(),
@@ -945,13 +1107,22 @@ impl Protocol for OspfProtocol {
                             let _ = socket.send_packet(&dbd, Some(nbr.endpoint)).await;
                         } else if nbr.state == OspfNbrState::Exchange && nbr.is_master {
                             if let Some(ref last) = nbr.last_dbd {
-                                let dbd = encode_packet(&OspfPacket {
+                                let dbd = self.encode_pkt(&OspfPacket {
                                     router_id: ctx.router_id,
                                     area_id: self.cfg.area_id,
                                     payload: OspfPayload::DatabaseDescription(last.clone()),
                                 });
                                 let _ = socket.send_packet(&dbd, Some(nbr.endpoint)).await;
                             }
+                        } else if nbr.state == OspfNbrState::Loading && !nbr.requested.is_empty() {
+                            // RFC 2328 §10.9: retransmit outstanding LSRs while in Loading state
+                            let reqs: Vec<LsrKey> = nbr.requested.iter().copied().collect();
+                            let lsr = self.encode_pkt(&OspfPacket {
+                                router_id: ctx.router_id,
+                                area_id: self.cfg.area_id,
+                                payload: OspfPayload::LinkStateRequest(reqs),
+                            });
+                            let _ = socket.send_packet(&lsr, Some(nbr.endpoint)).await;
                         } else if nbr.state == OspfNbrState::Full && !nbr.rxmt_lsas.is_empty() {
                             let mut resend = Vec::new();
                             for (lsa, sent_at) in nbr.rxmt_lsas.values_mut() {
@@ -961,7 +1132,7 @@ impl Protocol for OspfProtocol {
                                 }
                             }
                             if !resend.is_empty() {
-                                let lsu = encode_packet(&OspfPacket {
+                                let lsu = self.encode_pkt(&OspfPacket {
                                     router_id: ctx.router_id,
                                     area_id: self.cfg.area_id,
                                     payload: OspfPayload::LinkStateUpdate(resend),
@@ -973,12 +1144,27 @@ impl Protocol for OspfProtocol {
                 }
                 recv = socket.recv_packet(&mut rx_buf) => {
                     if let Ok((n, src)) = recv {
-                        let Ok(pkt) = decode_packet(&rx_buf[..n]) else {
+                        let Ok((pkt, rx_crypto_seq)) =
+                            decode_packet_with_auth(&rx_buf[..n], &self.cfg.auth)
+                        else {
                             continue;
                         };
                         if pkt.area_id != self.cfg.area_id || pkt.router_id == ctx.router_id {
                             continue;
                         }
+                        if let Some(seq) = rx_crypto_seq
+                            && let Some(nbr) = neighbors.get_mut(&pkt.router_id) {
+                                if nbr.last_crypto_seq.is_some_and(|prev| seq < prev) {
+                                    warn!(
+                                        protocol = %self.cfg.name,
+                                        peer = %pkt.router_id,
+                                        seq,
+                                        "dropping replayed OSPF MD5 packet"
+                                    );
+                                    continue;
+                                }
+                                nbr.last_crypto_seq = Some(seq);
+                            }
                         let mut lsdb_changed = false;
                         match pkt.payload {
                             OspfPayload::Hello(h) => {
@@ -990,6 +1176,16 @@ impl Protocol for OspfProtocol {
                                         protocol = %self.cfg.name,
                                         peer = %pkt.router_id,
                                         "ignoring OSPF Hello with mismatched hello/dead interval"
+                                    );
+                                    continue;
+                                }
+                                if (h.options & 0x02) != (self.area_options() & 0x02) {
+                                    debug!(
+                                        protocol = %self.cfg.name,
+                                        peer = %pkt.router_id,
+                                        peer_options = h.options,
+                                        local_options = self.area_options(),
+                                        "ignoring OSPF Hello with mismatched E-bit (stub area capability)"
                                     );
                                     continue;
                                 }
@@ -1035,6 +1231,7 @@ impl Protocol for OspfProtocol {
                                         dbd_summary: VecDeque::new(),
                                         last_dbd: None,
                                         rxmt_lsas: HashMap::new(),
+                                        last_crypto_seq: rx_crypto_seq,
                                     }
                                 });
                                 entry.last_seen = Instant::now();
@@ -1043,8 +1240,35 @@ impl Protocol for OspfProtocol {
                                 entry.declared_dr = h.designated_router;
                                 entry.declared_bdr = h.backup_dr;
 
+                                let mut dropped_from_full = false;
                                 if sees_me && matches!(entry.state, OspfNbrState::Init | OspfNbrState::Down) {
                                     entry.state = OspfNbrState::TwoWay;
+                                } else if !sees_me
+                                    && !matches!(entry.state, OspfNbrState::Init | OspfNbrState::Down)
+                                {
+                                    // RFC 2328 §10.3 `1-WayReceived`: peer restarted and no longer lists us
+                                    dropped_from_full = entry.state == OspfNbrState::Full;
+                                    entry.state = OspfNbrState::Init;
+                                    entry.requested.clear();
+                                    entry.dbd_summary.clear();
+                                    entry.last_dbd = None;
+                                    entry.rxmt_lsas.clear();
+                                    info!(protocol = %self.cfg.name, neighbor = %pkt.router_id, "OSPF 1-WayReceived -> resetting neighbor to Init");
+                                }
+
+                                if dropped_from_full {
+                                    self.regenerate_and_flood_self_lsas(
+                                        ctx.router_id,
+                                        &mut seq_num,
+                                        &mut lsdb,
+                                        &mut neighbors,
+                                        &mut cur_dr,
+                                        &mut cur_bdr,
+                                        &socket,
+                                        false,
+                                    )
+                                    .await;
+                                    lsdb_changed = true;
                                 }
 
                                 // Recompute DR/BDR with >= TwoWay neighbors before deciding adjacency
@@ -1052,8 +1276,8 @@ impl Protocol for OspfProtocol {
 
                                 let mut start_dbd = false;
                                 let mut dd_seq = 1u32;
-                                if let Some(nbr) = neighbors.get_mut(&pkt.router_id) {
-                                    if nbr.state == OspfNbrState::TwoWay
+                                if let Some(nbr) = neighbors.get_mut(&pkt.router_id)
+                                    && nbr.state == OspfNbrState::TwoWay
                                         && self.should_form_adjacency(ctx.router_id, nbr, cur_dr, cur_bdr)
                                     {
                                         nbr.state = OspfNbrState::ExStart;
@@ -1061,7 +1285,6 @@ impl Protocol for OspfProtocol {
                                         start_dbd = true;
                                         debug!(protocol = %self.cfg.name, neighbor = %pkt.router_id, "OSPF neighbor TwoWay -> ExStart");
                                     }
-                                }
 
                                 // Reply immediately with Hello when discovering a new neighbor so 2-Way converges in ms
                                 if is_new_nbr {
@@ -1070,12 +1293,12 @@ impl Protocol for OspfProtocol {
                                 }
 
                                 if start_dbd {
-                                    let dbd = encode_packet(&OspfPacket {
+                                    let dbd = self.encode_pkt(&OspfPacket {
                                         router_id: ctx.router_id,
                                         area_id: self.cfg.area_id,
                                         payload: OspfPayload::DatabaseDescription(OspfDbd {
                                             interface_mtu: 1500,
-                                            options: 0x02,
+                                            options: self.area_options(),
                                             flags: DBD_FLAG_INIT | DBD_FLAG_MORE | DBD_FLAG_MASTER,
                                             dd_seq,
                                             lsa_headers: Vec::new(),
@@ -1124,13 +1347,13 @@ impl Protocol for OspfProtocol {
                                             };
                                             let resp_dbd = OspfDbd {
                                                 interface_mtu: 1500,
-                                                options: 0x02,
+                                                options: self.area_options(),
                                                 flags: reply_flags,
                                                 dd_seq: nbr.dd_seq,
                                                 lsa_headers: chunk,
                                             };
                                             nbr.last_dbd = Some(resp_dbd.clone());
-                                            let resp = encode_packet(&OspfPacket {
+                                            let resp = self.encode_pkt(&OspfPacket {
                                                 router_id: ctx.router_id,
                                                 area_id: self.cfg.area_id,
                                                 payload: OspfPayload::DatabaseDescription(resp_dbd),
@@ -1164,7 +1387,7 @@ impl Protocol for OspfProtocol {
                                             }
                                         }
                                         if !missing.is_empty() {
-                                            let lsr = encode_packet(&OspfPacket {
+                                            let lsr = self.encode_pkt(&OspfPacket {
                                                 router_id: ctx.router_id,
                                                 area_id: self.cfg.area_id,
                                                 payload: OspfPayload::LinkStateRequest(missing),
@@ -1188,13 +1411,13 @@ impl Protocol for OspfProtocol {
                                         }
                                         let resp_dbd = OspfDbd {
                                             interface_mtu: 1500,
-                                            options: 0x02,
+                                            options: self.area_options(),
                                             flags: reply_flags,
                                             dd_seq: nbr.dd_seq,
                                             lsa_headers: chunk,
                                         };
                                         nbr.last_dbd = Some(resp_dbd.clone());
-                                        let resp = encode_packet(&OspfPacket {
+                                        let resp = self.encode_pkt(&OspfPacket {
                                             router_id: ctx.router_id,
                                             area_id: self.cfg.area_id,
                                             payload: OspfPayload::DatabaseDescription(resp_dbd),
@@ -1218,7 +1441,7 @@ impl Protocol for OspfProtocol {
                                     && dbd.dd_seq == nbr.dd_seq
                                 {
                                     if let Some(ref cached) = nbr.last_dbd {
-                                        let resp = encode_packet(&OspfPacket {
+                                        let resp = self.encode_pkt(&OspfPacket {
                                             router_id: ctx.router_id,
                                             area_id: self.cfg.area_id,
                                             payload: OspfPayload::DatabaseDescription(
@@ -1297,13 +1520,13 @@ impl Protocol for OspfProtocol {
                                         }
                                         let resp_dbd = OspfDbd {
                                             interface_mtu: 1500,
-                                            options: 0x02,
+                                            options: self.area_options(),
                                             flags: reply_flags,
                                             dd_seq: nbr.dd_seq,
                                             lsa_headers: chunk,
                                         };
                                         nbr.last_dbd = Some(resp_dbd.clone());
-                                        let resp = encode_packet(&OspfPacket {
+                                        let resp = self.encode_pkt(&OspfPacket {
                                             router_id: ctx.router_id,
                                             area_id: self.cfg.area_id,
                                             payload: OspfPayload::DatabaseDescription(resp_dbd),
@@ -1312,7 +1535,7 @@ impl Protocol for OspfProtocol {
                                     }
 
                                     if !missing.is_empty() {
-                                        let lsr = encode_packet(&OspfPacket {
+                                        let lsr = self.encode_pkt(&OspfPacket {
                                             router_id: ctx.router_id,
                                             area_id: self.cfg.area_id,
                                             payload: OspfPayload::LinkStateRequest(missing),
@@ -1359,7 +1582,7 @@ impl Protocol for OspfProtocol {
                                     .filter_map(|k| lsdb.get(k).cloned())
                                     .collect();
                                 if !lsas.is_empty() {
-                                    let lsu = encode_packet(&OspfPacket {
+                                    let lsu = self.encode_pkt(&OspfPacket {
                                         router_id: ctx.router_id,
                                         area_id: self.cfg.area_id,
                                         payload: OspfPayload::LinkStateUpdate(lsas),
@@ -1381,17 +1604,55 @@ impl Protocol for OspfProtocol {
                                         if nbr.state == OspfNbrState::Loading && nbr.requested.is_empty() {
                                             nbr.state = OspfNbrState::Full;
                                             became_full = true;
+                                            if self.cfg.bfd {
+                                                ctx.bfd.request_session(
+                                                    &self.cfg.name,
+                                                    BfdSessionRequest {
+                                                        peer: IpAddr::V4(nbr.gateway),
+                                                        port: 3784,
+                                                        min_tx_ms: 100,
+                                                        min_rx_ms: 100,
+                                                        multiplier: 3,
+                                                    },
+                                                );
+                                            }
                                             info!(protocol = %self.cfg.name, neighbor = %pkt.router_id, "OSPF neighbor Loading -> Full");
                                         }
                                     }
-                                    if lsdb.install(lsa.clone()) {
+                                    // RFC 2328 §13.4: If peer floods a newer self-originated LSA (e.g. after restart),
+                                    // advance our local sequence counter so re-origination overrides it cleanly.
+                                    if lsa.header.advertising_router == ctx.router_id {
+                                        if lsa.header.lsa_type == LSA_TYPE_AS_EXTERNAL {
+                                            if lsa_seq_cmp(lsa.header.seq_num, ext_seq_num)
+                                                == std::cmp::Ordering::Greater
+                                            {
+                                                ext_seq_num = lsa.header.seq_num;
+                                            }
+                                        } else if lsa_seq_cmp(lsa.header.seq_num, seq_num)
+                                            == std::cmp::Ordering::Greater
+                                        {
+                                            seq_num = lsa.header.seq_num;
+                                        }
+                                    }
+                                    if self.cfg.stub_area
+                                        && matches!(
+                                            lsa.header.lsa_type,
+                                            LSA_TYPE_AS_EXTERNAL | LSA_TYPE_SUMMARY_ASBR
+                                        )
+                                    {
+                                        // RFC 2328 §3.6: drop Type-5/Type-4 LSAs in stub areas.
+                                        continue;
+                                    }
+                                    if !matches!(lsa.body, LsaBody::OpaqueRaw(_))
+                                        && lsdb.install(lsa.clone())
+                                    {
                                         newly_installed.push(lsa);
                                         lsdb_changed = true;
                                     }
                                 }
 
                                 if !ack_hdrs.is_empty() {
-                                    let ack = encode_packet(&OspfPacket {
+                                    let ack = self.encode_pkt(&OspfPacket {
                                         router_id: ctx.router_id,
                                         area_id: self.cfg.area_id,
                                         payload: OspfPayload::LinkStateAck(ack_hdrs),
@@ -1488,6 +1749,9 @@ impl Protocol for OspfProtocol {
             }
         }
 
+        if self.cfg.bfd {
+            ctx.bfd.release_sessions(&self.cfg.name);
+        }
         let _ = ctx.channel.detach().await;
         Ok(())
     }
@@ -1498,10 +1762,81 @@ mod tests {
     use super::*;
     use iris_core::IrisDaemon;
     use iris_filter::AcceptAllFilter;
+    use iris_rib::{ChannelHandle, RoutingTableHandle};
     use iris_sys::memory::MemoryKernelBackend;
     use iris_types::{AddrFamily, NetAddr};
     use std::net::UdpSocket as StdUdp;
     use std::str::FromStr;
+
+    async fn daemon(router_id: Ipv4Addr) -> (IrisDaemon, RoutingTableHandle) {
+        let d = IrisDaemon::new(router_id, Arc::new(MemoryKernelBackend::new()));
+        let t = d.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        (d, t)
+    }
+
+    /// Adds a static route; it lives as long as the returned channel.
+    async fn inject(table: &RoutingTableHandle, src: &str, pfx: &str) -> (ChannelHandle, NetAddr) {
+        let pfx = NetAddr::from_str(pfx).unwrap();
+        let ch = table
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new(src)
+            })
+            .await
+            .unwrap();
+        let attrs = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+        ch.update(RouteEntry::new(
+            pfx,
+            RouteSourceId::new(src, 0),
+            Arc::new(attrs),
+        ))
+        .await
+        .unwrap();
+        (ch, pfx)
+    }
+
+    /// Backbone-area instance without peers; tests override what they exercise.
+    fn ospf_cfg(name: &str, addr: SocketAddr) -> OspfConfig {
+        OspfConfig {
+            name: name.into(),
+            table: "master4".into(),
+            area_id: Ipv4Addr::UNSPECIFIED,
+            transport: OspfTransportMode::Udp(addr),
+            hello_interval_secs: 1,
+            dead_interval_secs: 5,
+            preference: 150,
+            router_priority: 1,
+            broadcast: false,
+            network_mask: None,
+            bfd: false,
+            stub_area: false,
+            default_cost: None,
+            auth: OspfAuth::None,
+            stubs: Vec::new(),
+            summaries: Vec::new(),
+            asbr_summaries: Vec::new(),
+            peers: Vec::new(),
+            in_filter: Arc::new(AcceptAllFilter),
+            export_filter: None,
+        }
+    }
+
+    fn ospf_peer(rid: Ipv4Addr, endpoint: SocketAddr, gateway: &str, dev: &str) -> OspfPeerConfig {
+        OspfPeerConfig {
+            peer_router_id: rid,
+            peer_endpoint: endpoint,
+            gateway: gateway.parse().unwrap(),
+            interface: Some(dev.into()),
+            cost: 10,
+        }
+    }
+
+    fn stub(prefix: &str, cost: u16) -> Vec<OspfStubConfig> {
+        vec![OspfStubConfig {
+            prefix: Ipv4Net::from_str(prefix).unwrap(),
+            cost,
+        }]
+    }
 
     #[tokio::test]
     async fn two_ospf_routers_complete_dbd_lsr_full_fsm_and_exchange_external_routes() {
@@ -1511,83 +1846,31 @@ mod tests {
         let r1 = Ipv4Addr::new(10, 0, 0, 1);
         let r2 = Ipv4Addr::new(10, 0, 0, 2);
 
-        let d1 = IrisDaemon::new(r1, Arc::new(MemoryKernelBackend::new()));
-        let d2 = IrisDaemon::new(r2, Arc::new(MemoryKernelBackend::new()));
-        let t1 = d1.create_table("master4", AddrFamily::Ipv4).await.unwrap();
-        let t2 = d2.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        let (d1, t1) = daemon(r1).await;
+        let (d2, t2) = daemon(r2).await;
 
-        let ch2 = t2
-            .attach_channel(ChannelConfig {
-                export_enabled: false,
-                ..ChannelConfig::new("static2")
-            })
-            .await
-            .unwrap();
-        let ext_pfx = NetAddr::from_str("198.51.100.0/24").unwrap();
-        ch2.update(RouteEntry::new(
-            ext_pfx,
-            RouteSourceId::new("static2", 0),
-            Arc::new(RouteAttrs::new(
-                200,
-                RouteSource::Static,
-                RouteDest::Blackhole,
-            )),
-        ))
-        .await
-        .unwrap();
+        let (_ch2, ext_pfx) = inject(&t2, "static2", "198.51.100.0/24").await;
 
         let ospf1 = OspfProtocol::new(OspfConfig {
-            name: "ospf1".into(),
-            table: "master4".into(),
-            area_id: Ipv4Addr::UNSPECIFIED,
-            transport: OspfTransportMode::Udp(addr1),
-            hello_interval_secs: 1,
-            dead_interval_secs: 5,
-            preference: 150,
-            router_priority: 1,
-            broadcast: false,
-            network_mask: None,
-            bfd: false,
-            stubs: vec![OspfStubConfig {
-                prefix: Ipv4Net::from_str("10.100.1.0/24").unwrap(),
-                cost: 1,
-            }],
-            peers: vec![OspfPeerConfig {
-                peer_router_id: r2,
-                peer_endpoint: addr2,
-                gateway: Ipv4Addr::new(10, 0, 12, 2),
-                interface: Some("eth0".into()),
-                cost: 10,
-            }],
-            in_filter: Arc::new(AcceptAllFilter),
-            export_filter: None,
+            auth: OspfAuth::Cryptographic {
+                key_id: 7,
+                key: "iris-ospf-md5!".into(),
+            },
+            stubs: stub("10.100.1.0/24", 1),
+            summaries: stub("172.16.0.0/16", 25),
+            peers: vec![ospf_peer(r2, addr2, "10.0.12.2", "eth0")],
+            ..ospf_cfg("ospf1", addr1)
         });
 
         let ospf2 = OspfProtocol::new(OspfConfig {
-            name: "ospf2".into(),
-            table: "master4".into(),
-            area_id: Ipv4Addr::UNSPECIFIED,
-            transport: OspfTransportMode::Udp(addr2),
-            hello_interval_secs: 1,
-            dead_interval_secs: 5,
-            preference: 150,
-            router_priority: 1,
-            broadcast: false,
-            network_mask: None,
-            bfd: false,
-            stubs: vec![OspfStubConfig {
-                prefix: Ipv4Net::from_str("10.200.2.0/24").unwrap(),
-                cost: 5,
-            }],
-            peers: vec![OspfPeerConfig {
-                peer_router_id: r1,
-                peer_endpoint: addr1,
-                gateway: Ipv4Addr::new(10, 0, 12, 1),
-                interface: Some("eth0".into()),
-                cost: 10,
-            }],
-            in_filter: Arc::new(AcceptAllFilter),
+            auth: OspfAuth::Cryptographic {
+                key_id: 7,
+                key: "iris-ospf-md5!".into(),
+            },
+            stubs: stub("10.200.2.0/24", 5),
+            peers: vec![ospf_peer(r1, addr1, "10.0.12.1", "eth0")],
             export_filter: Some(Arc::new(AcceptAllFilter)),
+            ..ospf_cfg("ospf2", addr2)
         });
 
         d1.spawn_protocol(Box::new(ospf1)).await.unwrap();
@@ -1605,7 +1888,107 @@ mod tests {
         assert_eq!(r1_ext.len(), 1);
         assert_eq!(r1_ext[0].routes[0].attrs.source, RouteSource::Ospf);
 
+        // Router 2 should learn Router 1's ABR Type-3 Summary LSA 172.16.0.0/16 as Inter-Area (cost 10 + 25 = 35)
+        let sum_pfx = NetAddr::from_str("172.16.0.0/16").unwrap();
+        let r2_sum = t2.query_routes(Some(sum_pfx)).await.unwrap();
+        assert_eq!(r2_sum.len(), 1);
+        assert_eq!(r2_sum[0].routes[0].attrs.igp_metric, Some(35));
+        assert_eq!(
+            r2_sum[0].routes[0]
+                .attrs
+                .ext_attrs
+                .get(&ExtAttrKey::OspfRouteType),
+            Some(&ExtAttrValue::U32(2)) // InterArea
+        );
+
         d1.shutdown().await;
         d2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stub_area_abr_default_route_and_hello_ebit_validation() {
+        let s1 = StdUdp::bind("127.0.0.1:0").unwrap();
+        let addr1 = s1.local_addr().unwrap();
+        let s2 = StdUdp::bind("127.0.0.1:0").unwrap();
+        let addr2 = s2.local_addr().unwrap();
+        let s3 = StdUdp::bind("127.0.0.1:0").unwrap();
+        let addr3 = s3.local_addr().unwrap();
+        drop(s1);
+        drop(s2);
+        drop(s3);
+
+        let r1 = Ipv4Addr::new(10, 1, 0, 1);
+        let r2 = Ipv4Addr::new(10, 1, 0, 2);
+        let r3 = Ipv4Addr::new(10, 1, 0, 3);
+        let stub_area_id = Ipv4Addr::new(0, 0, 0, 1);
+
+        let (d1, t1) = daemon(r1).await;
+        let (d2, t2) = daemon(r2).await;
+        let (d3, t3) = daemon(r3).await;
+
+        // Inject an external static route on ABR (r1): in a stub area, Type-5 MUST be suppressed.
+        let (_ch1, suppressed_ext) = inject(&t1, "static1", "203.0.113.0/24").await;
+
+        // r1: Stub Area 0.0.0.1 ABR with default_cost = 15, peered with stub r2 and misconfigured non-stub r3.
+        let ospf1 = OspfProtocol::new(OspfConfig {
+            area_id: stub_area_id,
+            stub_area: true,
+            default_cost: Some(15),
+            stubs: stub("10.10.1.0/24", 1),
+            peers: vec![
+                ospf_peer(r2, addr2, "10.0.12.2", "eth0"),
+                ospf_peer(r3, addr3, "10.0.13.3", "eth1"),
+            ],
+            export_filter: Some(Arc::new(AcceptAllFilter)),
+            ..ospf_cfg("ospf_abr", addr1)
+        });
+
+        // r2: Matching stub area peer (E-bit = 0)
+        let ospf2 = OspfProtocol::new(OspfConfig {
+            area_id: stub_area_id,
+            stub_area: true,
+            stubs: stub("10.10.2.0/24", 2),
+            peers: vec![ospf_peer(r1, addr1, "10.0.12.1", "eth0")],
+            ..ospf_cfg("ospf_stub_peer", addr2)
+        });
+
+        // r3: Misconfigured normal area peer (E-bit = 1) in area 0.0.0.1 -> Hello MUST be rejected!
+        let ospf3 = OspfProtocol::new(OspfConfig {
+            area_id: stub_area_id,
+            stubs: stub("10.10.3.0/24", 3),
+            peers: vec![ospf_peer(r1, addr1, "10.0.13.1", "eth0")],
+            ..ospf_cfg("ospf_mismatch", addr3)
+        });
+
+        d1.spawn_protocol(Box::new(ospf1)).await.unwrap();
+        d2.spawn_protocol(Box::new(ospf2)).await.unwrap();
+        d3.spawn_protocol(Box::new(ospf3)).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        // r2 learns ABR's 0.0.0.0/0 Type-3 default route with cost = 10 + 15 = 25
+        let default_pfx = NetAddr::from_str("0.0.0.0/0").unwrap();
+        let r2_default = t2.query_routes(Some(default_pfx)).await.unwrap();
+        assert_eq!(r2_default.len(), 1);
+        assert_eq!(r2_default[0].routes[0].attrs.igp_metric, Some(25));
+        assert_eq!(
+            r2_default[0].routes[0]
+                .attrs
+                .ext_attrs
+                .get(&ExtAttrKey::OspfRouteType),
+            Some(&ExtAttrValue::U32(2)) // InterArea
+        );
+
+        // r2 MUST NOT learn the Type-5 external route suppressed by stub area rules
+        let r2_ext = t2.query_routes(Some(suppressed_ext)).await.unwrap();
+        assert!(r2_ext.is_empty());
+
+        // r3 (E-bit mismatch) MUST NOT form adjacency or learn any routes from r1
+        let r3_routes = t3.query_routes(None).await.unwrap();
+        assert!(r3_routes.is_empty());
+
+        d1.shutdown().await;
+        d2.shutdown().await;
+        d3.shutdown().await;
     }
 }

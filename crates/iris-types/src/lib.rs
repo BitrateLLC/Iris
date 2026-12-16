@@ -351,6 +351,7 @@ pub enum ExtAttrKey {
     BgpNextHop,
     BgpMedExternal,
     BgpCommunity,
+    BgpExtCommunity,
     BgpLargeCommunity,
     BgpOriginatorId,
     BgpClusterList,
@@ -359,7 +360,10 @@ pub enum ExtAttrKey {
     BgpPeerRouterId,
     BgpIsEbgp,
     BgpFromRrClient,
+    /// RFC 9234 Only-To-Customer (OTC) AS number for route leak prevention.
+    BgpOtc,
     BgpUnknownTransitive,
+    OspfRouteType,
     OspfMetric1,
     OspfMetric2,
     OspfTag,
@@ -378,11 +382,113 @@ pub enum ExtAttrValue {
     Ipv4List(Vec<std::net::Ipv4Addr>),
     AsPath(Vec<AsPathSegment>),
     Communities(Vec<(u16, u16)>),
+    /// RFC 4360 8-octet BGP Extended Communities encoded in network byte order (`u64`).
+    ExtCommunities(Vec<u64>),
     LargeCommunities(Vec<(u32, u32, u32)>),
     Aggregator(u32, std::net::Ipv4Addr),
     RawAttrs(Vec<(u8, u8, Vec<u8>)>),
     StringList(Vec<String>),
     Text(String),
+}
+
+/// Encodes an RFC 4360 2-octet AS-Specific Extended Community `(sub_type, asn, local_admin)`.
+/// Common `sub_type`: `0x02` = Route Target (`rt`), `0x03` = Route Origin (`ro`).
+pub fn encode_ext_comm_as2(sub_type: u8, asn: u16, local_admin: u32) -> u64 {
+    (u64::from(sub_type) << 48) | (u64::from(asn) << 32) | u64::from(local_admin)
+}
+
+/// Encodes an RFC 4360 IPv4-Address-Specific Extended Community `(sub_type, ip, local_admin)`.
+pub fn encode_ext_comm_ipv4(sub_type: u8, ip: std::net::Ipv4Addr, local_admin: u16) -> u64 {
+    ((0x01u64) << 56)
+        | (u64::from(sub_type) << 48)
+        | (u64::from(u32::from(ip)) << 16)
+        | u64::from(local_admin)
+}
+
+/// Encodes an RFC 5668 4-octet AS-Specific Extended Community `(sub_type, asn, local_admin)`.
+pub fn encode_ext_comm_as4(sub_type: u8, asn: u32, local_admin: u16) -> u64 {
+    ((0x02u64) << 56)
+        | (u64::from(sub_type) << 48)
+        | (u64::from(asn) << 16)
+        | u64::from(local_admin)
+}
+
+/// Formats an RFC 4360 8-octet extended community in BIRD-like human-readable form.
+pub fn format_ext_community(ec: u64) -> String {
+    let type_hi = ((ec >> 56) & 0xFF) as u8;
+    let type_lo = ((ec >> 48) & 0xFF) as u8;
+    let kind = match type_lo {
+        0x02 => "rt",
+        0x03 => "ro",
+        _ => "",
+    };
+    match type_hi & 0x3F {
+        0x00 if !kind.is_empty() => {
+            let asn = ((ec >> 32) & 0xFFFF) as u16;
+            let val = (ec & 0xFFFF_FFFF) as u32;
+            format!("({kind}, {asn}, {val})")
+        }
+        0x01 if !kind.is_empty() => {
+            let ip = std::net::Ipv4Addr::from(((ec >> 16) & 0xFFFF_FFFF) as u32);
+            let val = (ec & 0xFFFF) as u16;
+            format!("({kind}, {ip}, {val})")
+        }
+        0x02 if !kind.is_empty() => {
+            let asn = ((ec >> 16) & 0xFFFF_FFFF) as u32;
+            let val = (ec & 0xFFFF) as u16;
+            format!("({kind}, {asn}, {val})")
+        }
+        _ => format!("(unknown, 0x{type_hi:02x}{type_lo:02x}, 0x{:012x})", ec & 0xFFFF_FFFF_FFFF),
+    }
+}
+
+/// RFC 9234 BGP peering role negotiated via Capability 9 and enforced via OTC (Attribute 35).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum BgpRole {
+    Provider = 0,
+    RsServer = 1,
+    RsClient = 2,
+    Customer = 3,
+    Peer = 4,
+}
+
+impl BgpRole {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Provider),
+            1 => Some(Self::RsServer),
+            2 => Some(Self::RsClient),
+            3 => Some(Self::Customer),
+            4 => Some(Self::Peer),
+            _ => None,
+        }
+    }
+
+    /// RFC 9234 §4.2: returns the only valid remote peer role compatible with `self`.
+    pub fn expected_peer_role(self) -> Self {
+        match self {
+            Self::Provider => Self::Customer,
+            Self::Customer => Self::Provider,
+            Self::RsServer => Self::RsClient,
+            Self::RsClient => Self::RsServer,
+            Self::Peer => Self::Peer,
+        }
+    }
+}
+
+impl fmt::Display for BgpRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Provider => "provider",
+            Self::RsServer => "rs_server",
+            Self::RsClient => "rs_client",
+            Self::Customer => "customer",
+            Self::Peer => "peer",
+        };
+        write!(f, "{s}")
+    }
 }
 
 /// Shared, immutable route attribute block (analogous to BIRD's `struct rta`).
@@ -484,6 +590,18 @@ pub struct RoaRecord {
     pub asn: u32,
 }
 
+impl RoaRecord {
+    /// Returns true if `prefix.prefix_len() <= max_len <= 32 (IPv4) / 128 (IPv6)`.
+    pub fn has_valid_bounds(&self) -> bool {
+        let max_bits = match self.prefix {
+            NetAddr::V4(_) => 32,
+            NetAddr::V6(_) => 128,
+        };
+        let plen = self.prefix.prefix_len();
+        self.max_len >= plen && self.max_len <= max_bits
+    }
+}
+
 /// Result of RFC 6811 ROA validation (analogous to BIRD's `ROA_UNKNOWN` / `ROA_VALID` / `ROA_INVALID`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -531,8 +649,8 @@ impl RoaTable {
     pub fn insert_for_source(&self, source: &str, record: RoaRecord) {
         let mut guard = self.sources.write().expect("roa table lock poisoned");
         let list = guard.entry(source.to_string()).or_default();
-        if !list.contains(&record) {
-            list.push(record);
+        if let Err(idx) = list.binary_search(&record) {
+            list.insert(idx, record);
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -540,14 +658,12 @@ impl RoaTable {
 
     pub fn remove_for_source(&self, source: &str, record: &RoaRecord) {
         let mut guard = self.sources.write().expect("roa table lock poisoned");
-        if let Some(list) = guard.get_mut(source) {
-            let before = list.len();
-            list.retain(|r| r != record);
-            if list.len() != before {
+        if let Some(list) = guard.get_mut(source)
+            && let Ok(idx) = list.binary_search(record) {
+                list.remove(idx);
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
             }
-        }
     }
 
     pub fn clear_source(&self, source: &str) {
@@ -579,7 +695,14 @@ impl RoaTable {
     }
 
     pub fn len(&self) -> usize {
-        self.snapshot().len()
+        let guard = self.sources.read().expect("roa table lock poisoned");
+        if guard.len() <= 1 {
+            return guard.values().next().map_or(0, Vec::len);
+        }
+        let mut merged: Vec<RoaRecord> = guard.values().flatten().copied().collect();
+        merged.sort();
+        merged.dedup();
+        merged.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -587,7 +710,11 @@ impl RoaTable {
         guard.values().all(Vec::is_empty)
     }
 
-    /// Evaluates RFC 6811 origin validation across all active RPKI sources.
+    /// Evaluates RFC 6811 + RFC 7607 origin validation across all active RPKI sources.
+    ///
+    /// Per RFC 6483/6811/7607 and BIRD2 (`nest/rt-table.c`), `origin_asn == 0` (AS0 ROA or
+    /// indeterminate origin AS) can NEVER yield `RoaStatus::Valid` — if any covering VRP exists,
+    /// the outcome is `RoaStatus::Invalid`.
     pub fn validate(&self, prefix: NetAddr, origin_asn: u32) -> RoaStatus {
         let guard = self.sources.read().expect("roa table lock poisoned");
         let mut covered = false;
@@ -596,7 +723,7 @@ impl RoaTable {
             for vrp in list {
                 if vrp.prefix.contains_net(&prefix) {
                     covered = true;
-                    if vrp.asn == origin_asn && plen <= vrp.max_len {
+                    if origin_asn != 0 && vrp.asn == origin_asn && plen <= vrp.max_len {
                         return RoaStatus::Valid;
                     }
                 }
@@ -607,6 +734,52 @@ impl RoaTable {
         } else {
             RoaStatus::Unknown
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpki_as0_never_validates_and_bounds_checked() {
+        let roa = RoaTable::new();
+        let rec = RoaRecord {
+            prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+            max_len: 24,
+            asn: 0, // AS0 ROA: explicitly forbids origination by any AS
+        };
+        assert!(rec.has_valid_bounds());
+        roa.insert(rec);
+
+        // RFC 7607 / BIRD2: AS0 must NEVER match as Valid, even when querying with origin_asn=0
+        assert_eq!(
+            roa.validate(NetAddr::from_str("203.0.113.0/24").unwrap(), 0),
+            RoaStatus::Invalid
+        );
+        assert_eq!(
+            roa.validate(NetAddr::from_str("203.0.113.0/24").unwrap(), 65001),
+            RoaStatus::Invalid
+        );
+        assert_eq!(
+            roa.validate(NetAddr::from_str("198.51.100.0/24").unwrap(), 0),
+            RoaStatus::Unknown
+        );
+
+        let bad_rec = RoaRecord {
+            prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+            max_len: 16,
+            asn: 65001,
+        };
+        assert!(!bad_rec.has_valid_bounds());
+    }
+
+    #[test]
+    fn ext_community_format_roundtrip() {
+        let rt_as2 = encode_ext_comm_as2(0x02, 65001, 100);
+        assert_eq!(format_ext_community(rt_as2), "(rt, 65001, 100)");
+        let ro_as4 = encode_ext_comm_as4(0x03, 4_200_000_001, 42);
+        assert_eq!(format_ext_community(ro_as4), "(ro, 4200000001, 42)");
     }
 }
 

@@ -75,32 +75,27 @@ pub struct FilterRule {
 
 impl FilterRule {
     pub fn matches(&self, route: &RouteEntry) -> bool {
-        if let Some(ref net) = self.match_prefix {
-            if !net.contains_net(&route.prefix) {
+        if let Some(ref net) = self.match_prefix
+            && !net.contains_net(&route.prefix) {
                 return false;
             }
-        }
         let plen = route.prefix.prefix_len();
-        if let Some(min) = self.min_prefix_len {
-            if plen < min {
+        if let Some(min) = self.min_prefix_len
+            && plen < min {
                 return false;
             }
-        }
-        if let Some(max) = self.max_prefix_len {
-            if plen > max {
+        if let Some(max) = self.max_prefix_len
+            && plen > max {
                 return false;
             }
-        }
-        if let Some(src) = self.match_source {
-            if route.attrs.source != src {
+        if let Some(src) = self.match_source
+            && route.attrs.source != src {
                 return false;
             }
-        }
-        if let Some(ref proto) = self.match_proto {
-            if route.source.proto_name != *proto {
+        if let Some(ref proto) = self.match_proto
+            && route.source.proto_name != *proto {
                 return false;
             }
-        }
         true
     }
 }

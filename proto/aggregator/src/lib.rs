@@ -24,6 +24,69 @@ use iris_types::{
 use tokio::sync::mpsc;
 use tracing::{debug, info};
 
+/// Well-known RFC 1997 communities that MUST be preserved on aggregation to prevent route leaks.
+const PRESERVED_WELL_KNOWN_COMMS: [(u16, u16); 3] = [
+    (0xFFFF, 0xFF01), // NO_EXPORT
+    (0xFFFF, 0xFF02), // NO_ADVERTISE
+    (0xFFFF, 0xFF03), // NO_EXPORT_SUBCONFED
+];
+
+/// RFC 4271 §9.2.2.2 BGP AS_PATH aggregation: preserves longest common leading `AS_SEQUENCE`
+/// across all contributing BGP paths and unions all remaining ASNs into a trailing `AS_SET`.
+fn aggregate_as_paths(paths: &[Vec<AsPathSegment>]) -> Vec<AsPathSegment> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    // Extract leading AS_SEQUENCE from each contributor
+    let leading_seqs: Vec<&[u32]> = paths
+        .iter()
+        .map(|segs| match segs.first() {
+            Some(AsPathSegment::AsSequence(v)) => v.as_slice(),
+            _ => &[],
+        })
+        .collect();
+    let min_lead = leading_seqs.iter().map(|s| s.len()).min().unwrap_or(0);
+    let mut common_len = 0usize;
+    while common_len < min_lead {
+        let candidate = leading_seqs[0][common_len];
+        if leading_seqs.iter().all(|s| s[common_len] == candidate) {
+            common_len += 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut out = Vec::new();
+    if common_len > 0 {
+        out.push(AsPathSegment::AsSequence(
+            leading_seqs[0][..common_len].to_vec(),
+        ));
+    }
+
+    let mut remainder = BTreeSet::new();
+    for segs in paths {
+        for (idx, seg) in segs.iter().enumerate() {
+            match seg {
+                AsPathSegment::AsSequence(v) => {
+                    let start = if idx == 0 { common_len } else { 0 };
+                    for &asn in &v[start..] {
+                        remainder.insert(asn);
+                    }
+                }
+                AsPathSegment::AsSet(v) => {
+                    for &asn in v {
+                        remainder.insert(asn);
+                    }
+                }
+            }
+        }
+    }
+    if !remainder.is_empty() {
+        out.push(AsPathSegment::AsSet(remainder.into_iter().collect()));
+    }
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct AggregateRule {
     pub summary_prefix: NetAddr,
@@ -86,40 +149,63 @@ impl AggregatorProtocol {
                     }
                 }
 
-                if rule.as_set {
-                    let mut asn_set = BTreeSet::new();
-                    for (_, r) in &matching {
-                        if let Some(ExtAttrValue::AsPath(segs)) =
-                            r.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath)
-                        {
-                            for seg in segs {
-                                match seg {
-                                    AsPathSegment::AsSet(asns)
-                                    | AsPathSegment::AsSequence(asns) => {
-                                        for &asn in asns {
-                                            asn_set.insert(asn);
-                                        }
-                                    }
-                                }
+                // RFC 4271 §9.2.2.2: propagate worst ORIGIN (Incomplete=2 > EGP=1 > IGP=0),
+                // contributor ATOMIC_AGGREGATE, and restrictive well-known communities.
+                let mut worst_origin: u32 = 0;
+                let mut any_atomic_aggregate = false;
+                let mut preserved_comms: Vec<(u16, u16)> = Vec::new();
+                let mut contributor_paths: Vec<Vec<AsPathSegment>> = Vec::new();
+
+                for (_, r) in &matching {
+                    if let Some(ExtAttrValue::U32(orig)) =
+                        r.attrs.ext_attrs.get(&ExtAttrKey::BgpOrigin)
+                    {
+                        worst_origin = worst_origin.max(*orig);
+                    }
+                    if matches!(
+                        r.attrs.ext_attrs.get(&ExtAttrKey::BgpAtomicAggregate),
+                        Some(ExtAttrValue::Bool(true))
+                    ) {
+                        any_atomic_aggregate = true;
+                    }
+                    if let Some(ExtAttrValue::Communities(comms)) =
+                        r.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity)
+                    {
+                        for &wk in &PRESERVED_WELL_KNOWN_COMMS {
+                            if comms.contains(&wk) && !preserved_comms.contains(&wk) {
+                                preserved_comms.push(wk);
                             }
                         }
                     }
-                    if !asn_set.is_empty() {
-                        attrs.ext_attrs.insert(
-                            ExtAttrKey::BgpAsPath,
-                            ExtAttrValue::AsPath(vec![AsPathSegment::AsSet(
-                                asn_set.into_iter().collect(),
-                            )]),
-                        );
+                    if let Some(ExtAttrValue::AsPath(segs)) =
+                        r.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath)
+                    {
+                        contributor_paths.push(segs.clone());
+                    }
+                }
+
+                attrs
+                    .ext_attrs
+                    .insert(ExtAttrKey::BgpOrigin, ExtAttrValue::U32(worst_origin));
+                if !preserved_comms.is_empty() {
+                    attrs.ext_attrs.insert(
+                        ExtAttrKey::BgpCommunity,
+                        ExtAttrValue::Communities(preserved_comms),
+                    );
+                }
+
+                if rule.as_set {
+                    let agg_path = aggregate_as_paths(&contributor_paths);
+                    if !agg_path.is_empty() {
+                        attrs
+                            .ext_attrs
+                            .insert(ExtAttrKey::BgpAsPath, ExtAttrValue::AsPath(agg_path));
                     }
                 } else {
                     // RFC 4271 §5.1.6: set ATOMIC_AGGREGATE when AS_PATH info is omitted
-                    attrs.ext_attrs.insert(
-                        ExtAttrKey::BgpAtomicAggregate,
-                        ExtAttrValue::Bool(true),
-                    );
+                    any_atomic_aggregate = true;
                 }
-                if rule.summary_only {
+                if any_atomic_aggregate || rule.summary_only {
                     attrs.ext_attrs.insert(
                         ExtAttrKey::BgpAtomicAggregate,
                         ExtAttrValue::Bool(true),
@@ -335,7 +421,13 @@ mod tests {
         let mut a1 = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
         a1.ext_attrs.insert(
             ExtAttrKey::BgpAsPath,
-            ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![65001])]),
+            ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![65001, 65010])]),
+        );
+        a1.ext_attrs
+            .insert(ExtAttrKey::BgpOrigin, ExtAttrValue::U32(0));
+        a1.ext_attrs.insert(
+            ExtAttrKey::BgpCommunity,
+            ExtAttrValue::Communities(vec![(0xFFFF, 0xFF01)]), // NO_EXPORT
         );
         ch.update(RouteEntry::new(
             c1,
@@ -345,20 +437,56 @@ mod tests {
         .await
         .unwrap();
 
+        let c2 = NetAddr::from_str("10.10.2.0/24").unwrap();
+        let mut a2 = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
+        a2.ext_attrs.insert(
+            ExtAttrKey::BgpAsPath,
+            ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![65001, 65020])]),
+        );
+        a2.ext_attrs
+            .insert(ExtAttrKey::BgpOrigin, ExtAttrValue::U32(2)); // Incomplete > IGP
+        ch.update(RouteEntry::new(
+            c2,
+            RouteSourceId::new("bgp1", 0),
+            Arc::new(a2),
+        ))
+        .await
+        .unwrap();
+
         tokio::time::sleep(Duration::from_millis(80)).await;
         let agg_routes = table.query_routes(Some(summary)).await.unwrap();
         assert_eq!(agg_routes.len(), 1);
         assert_eq!(agg_routes[0].routes[0].attrs.source, RouteSource::Aggregated);
+        // Preserves common leading AS_SEQUENCE [65001] and unions remainder into AS_SET [65010, 65020]
         assert_eq!(
             agg_routes[0].routes[0]
                 .attrs
                 .ext_attrs
                 .get(&ExtAttrKey::BgpAsPath),
-            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSet(vec![65001])]))
+            Some(&ExtAttrValue::AsPath(vec![
+                AsPathSegment::AsSequence(vec![65001]),
+                AsPathSegment::AsSet(vec![65010, 65020]),
+            ]))
+        );
+        // Worst ORIGIN (Incomplete=2) and NO_EXPORT community preserved
+        assert_eq!(
+            agg_routes[0].routes[0]
+                .attrs
+                .ext_attrs
+                .get(&ExtAttrKey::BgpOrigin),
+            Some(&ExtAttrValue::U32(2))
+        );
+        assert_eq!(
+            agg_routes[0].routes[0]
+                .attrs
+                .ext_attrs
+                .get(&ExtAttrKey::BgpCommunity),
+            Some(&ExtAttrValue::Communities(vec![(0xFFFF, 0xFF01)]))
         );
 
-        // Withdraw contributor -> summary automatically withdrawn
+        // Withdraw both contributors -> summary automatically withdrawn
         ch.withdraw(c1, RouteSourceId::new("bgp1", 0)).await.unwrap();
+        ch.withdraw(c2, RouteSourceId::new("bgp1", 0)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(table.query_routes(Some(summary)).await.unwrap().is_empty());
 

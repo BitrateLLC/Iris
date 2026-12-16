@@ -12,6 +12,8 @@ pub const BABEL_MAGIC: u8 = 42;
 pub const BABEL_VERSION: u8 = 2;
 pub const BABEL_DEFAULT_PORT: u16 = 6696;
 pub const BABEL_INFINITY: u16 = 0xFFFF;
+/// Safe Babel UDP payload size fitting comfortably below IPv6 1280-byte minimum MTU.
+pub const BABEL_SAFE_MTU: usize = 1200;
 
 pub const TLV_PAD1: u8 = 0;
 pub const TLV_PADN: u8 = 1;
@@ -66,6 +68,12 @@ pub enum BabelTlv {
         metric: u16,
         prefix: NetAddr,
     },
+    /// RFC 8966 §4.6.9: Update TLV with `AE = 0` (`AE_WILDCARD`) and `metric = 0xFFFF`,
+    /// retracting all routes previously advertised by the sending neighbor.
+    WildcardRetraction {
+        interval_cs: u16,
+        seqno: u16,
+    },
     RouteRequest {
         prefix: Option<NetAddr>,
     },
@@ -77,129 +85,188 @@ pub enum BabelTlv {
     },
 }
 
-pub fn encode_packet(tlvs: &[BabelTlv]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for tlv in tlvs {
-        match tlv {
-            BabelTlv::Hello {
-                flags,
-                seqno,
-                interval_cs,
-            } => {
-                body.push(TLV_HELLO);
-                body.push(6);
-                body.extend_from_slice(&flags.to_be_bytes());
-                body.extend_from_slice(&seqno.to_be_bytes());
-                body.extend_from_slice(&interval_cs.to_be_bytes());
-            }
-            BabelTlv::Ihu {
-                ae,
-                rxcost,
-                interval_cs,
-                address,
-            } => {
-                let addr_bytes: Vec<u8> = match address {
-                    Some(IpAddr::V4(v4)) => v4.octets().to_vec(),
-                    Some(IpAddr::V6(v6)) => v6.octets().to_vec(),
-                    None => Vec::new(),
-                };
-                body.push(TLV_IHU);
-                body.push((6 + addr_bytes.len()) as u8);
-                body.push(*ae);
-                body.push(0);
-                body.extend_from_slice(&rxcost.to_be_bytes());
-                body.extend_from_slice(&interval_cs.to_be_bytes());
-                body.extend_from_slice(&addr_bytes);
-            }
-            BabelTlv::RouterId(rid) => {
-                body.push(TLV_ROUTER_ID);
-                body.push(10);
-                body.extend_from_slice(&0u16.to_be_bytes());
-                body.extend_from_slice(&rid.to_be_bytes());
-            }
-            BabelTlv::NextHop(ip) => {
-                body.push(TLV_NEXT_HOP);
-                match ip {
-                    IpAddr::V4(v4) => {
-                        body.push(6);
-                        body.push(AE_IPV4);
-                        body.push(0);
-                        body.extend_from_slice(&v4.octets());
-                    }
-                    IpAddr::V6(v6) => {
-                        body.push(18);
-                        body.push(AE_IPV6);
-                        body.push(0);
-                        body.extend_from_slice(&v6.octets());
-                    }
+fn encode_tlv(tlv: &BabelTlv, body: &mut Vec<u8>) {
+    match tlv {
+        BabelTlv::Hello {
+            flags,
+            seqno,
+            interval_cs,
+        } => {
+            body.push(TLV_HELLO);
+            body.push(6);
+            body.extend_from_slice(&flags.to_be_bytes());
+            body.extend_from_slice(&seqno.to_be_bytes());
+            body.extend_from_slice(&interval_cs.to_be_bytes());
+        }
+        BabelTlv::Ihu {
+            ae,
+            rxcost,
+            interval_cs,
+            address,
+        } => {
+            let addr_bytes: Vec<u8> = match address {
+                Some(IpAddr::V4(v4)) => v4.octets().to_vec(),
+                Some(IpAddr::V6(v6)) => v6.octets().to_vec(),
+                None => Vec::new(),
+            };
+            body.push(TLV_IHU);
+            body.push((6 + addr_bytes.len()) as u8);
+            body.push(*ae);
+            body.push(0);
+            body.extend_from_slice(&rxcost.to_be_bytes());
+            body.extend_from_slice(&interval_cs.to_be_bytes());
+            body.extend_from_slice(&addr_bytes);
+        }
+        BabelTlv::RouterId(rid) => {
+            body.push(TLV_ROUTER_ID);
+            body.push(10);
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&rid.to_be_bytes());
+        }
+        BabelTlv::NextHop(ip) => {
+            body.push(TLV_NEXT_HOP);
+            match ip {
+                IpAddr::V4(v4) => {
+                    body.push(6);
+                    body.push(AE_IPV4);
+                    body.push(0);
+                    body.extend_from_slice(&v4.octets());
                 }
-            }
-            BabelTlv::Update {
-                ae,
-                flags,
-                plen,
-                omitted,
-                interval_cs,
-                seqno,
-                metric,
-                prefix,
-            } => {
-                let (eff_ae, pfx_bytes) = encode_prefix_bytes(*prefix);
-                let _ = ae;
-                body.push(TLV_UPDATE);
-                body.push((10 + pfx_bytes.len()) as u8);
-                body.push(eff_ae);
-                body.push(*flags);
-                body.push(*plen);
-                body.push(*omitted);
-                body.extend_from_slice(&interval_cs.to_be_bytes());
-                body.extend_from_slice(&seqno.to_be_bytes());
-                body.extend_from_slice(&metric.to_be_bytes());
-                body.extend_from_slice(&pfx_bytes);
-            }
-            BabelTlv::RouteRequest { prefix } => {
-                body.push(TLV_ROUTE_REQUEST);
-                match prefix {
-                    None => {
-                        body.push(2);
-                        body.push(AE_WILDCARD);
-                        body.push(0);
-                    }
-                    Some(net) => {
-                        let (ae, pfx_bytes) = encode_prefix_bytes(*net);
-                        body.push((2 + pfx_bytes.len()) as u8);
-                        body.push(ae);
-                        body.push(net.prefix_len());
-                        body.extend_from_slice(&pfx_bytes);
-                    }
+                IpAddr::V6(v6) => {
+                    body.push(18);
+                    body.push(AE_IPV6);
+                    body.push(0);
+                    body.extend_from_slice(&v6.octets());
                 }
-            }
-            BabelTlv::SeqnoRequest {
-                seqno,
-                hop_count,
-                router_id,
-                prefix,
-            } => {
-                let (ae, pfx_bytes) = encode_prefix_bytes(*prefix);
-                body.push(TLV_SEQNO_REQUEST);
-                body.push((14 + pfx_bytes.len()) as u8);
-                body.push(ae);
-                body.push(prefix.prefix_len());
-                body.extend_from_slice(&seqno.to_be_bytes());
-                body.push(*hop_count);
-                body.push(0);
-                body.extend_from_slice(&router_id.to_be_bytes());
-                body.extend_from_slice(&pfx_bytes);
             }
         }
+        BabelTlv::Update {
+            ae,
+            flags,
+            plen,
+            omitted,
+            interval_cs,
+            seqno,
+            metric,
+            prefix,
+        } => {
+            let (eff_ae, pfx_bytes) = encode_prefix_bytes(*prefix);
+            let _ = ae;
+            body.push(TLV_UPDATE);
+            body.push((10 + pfx_bytes.len()) as u8);
+            body.push(eff_ae);
+            body.push(*flags);
+            body.push(*plen);
+            body.push(*omitted);
+            body.extend_from_slice(&interval_cs.to_be_bytes());
+            body.extend_from_slice(&seqno.to_be_bytes());
+            body.extend_from_slice(&metric.to_be_bytes());
+            body.extend_from_slice(&pfx_bytes);
+        }
+        BabelTlv::WildcardRetraction { interval_cs, seqno } => {
+            body.push(TLV_UPDATE);
+            body.push(10);
+            body.push(AE_WILDCARD);
+            body.push(0);
+            body.push(0);
+            body.push(0);
+            body.extend_from_slice(&interval_cs.to_be_bytes());
+            body.extend_from_slice(&seqno.to_be_bytes());
+            body.extend_from_slice(&BABEL_INFINITY.to_be_bytes());
+        }
+        BabelTlv::RouteRequest { prefix } => {
+            body.push(TLV_ROUTE_REQUEST);
+            match prefix {
+                None => {
+                    body.push(2);
+                    body.push(AE_WILDCARD);
+                    body.push(0);
+                }
+                Some(net) => {
+                    let (ae, pfx_bytes) = encode_prefix_bytes(*net);
+                    body.push((2 + pfx_bytes.len()) as u8);
+                    body.push(ae);
+                    body.push(net.prefix_len());
+                    body.extend_from_slice(&pfx_bytes);
+                }
+            }
+        }
+        BabelTlv::SeqnoRequest {
+            seqno,
+            hop_count,
+            router_id,
+            prefix,
+        } => {
+            let (ae, pfx_bytes) = encode_prefix_bytes(*prefix);
+            body.push(TLV_SEQNO_REQUEST);
+            body.push((14 + pfx_bytes.len()) as u8);
+            body.push(ae);
+            body.push(prefix.prefix_len());
+            body.extend_from_slice(&seqno.to_be_bytes());
+            body.push(*hop_count);
+            body.push(0);
+            body.extend_from_slice(&router_id.to_be_bytes());
+            body.extend_from_slice(&pfx_bytes);
+        }
     }
+}
 
+fn wrap_babel_packet(body: &[u8]) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(4 + body.len());
     pkt.push(BABEL_MAGIC);
     pkt.push(BABEL_VERSION);
     pkt.extend_from_slice(&(body.len() as u16).to_be_bytes());
-    pkt.extend_from_slice(&body);
+    pkt.extend_from_slice(body);
     pkt
+}
+
+pub fn encode_packet(tlvs: &[BabelTlv]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for tlv in tlvs {
+        encode_tlv(tlv, &mut body);
+    }
+    wrap_babel_packet(&body)
+}
+
+/// Encodes `tlvs` into one or more Babel UDP packets each at most `max_packet_bytes` long,
+/// automatically repeating the active `RouterId` and `NextHop` TLVs at the start of any
+/// continuation packet that begins with an `Update` TLV (RFC 8966 §4.5).
+pub fn encode_packets_chunked(tlvs: &[BabelTlv], max_packet_bytes: usize) -> Vec<Vec<u8>> {
+    let limit = max_packet_bytes.max(64);
+    let mut packets = Vec::new();
+    let mut body = Vec::new();
+    let mut active_rid: Option<u64> = None;
+    let mut active_nh: Option<IpAddr> = None;
+
+    for tlv in tlvs {
+        match tlv {
+            BabelTlv::RouterId(rid) => active_rid = Some(*rid),
+            BabelTlv::NextHop(nh) => active_nh = Some(*nh),
+            _ => {}
+        }
+
+        let mut tlv_bytes = Vec::new();
+        encode_tlv(tlv, &mut tlv_bytes);
+
+        if !body.is_empty() && 4 + body.len() + tlv_bytes.len() > limit {
+            packets.push(wrap_babel_packet(&body));
+            body.clear();
+            if matches!(tlv, BabelTlv::Update { .. }) {
+                if let Some(rid) = active_rid {
+                    encode_tlv(&BabelTlv::RouterId(rid), &mut body);
+                }
+                if let Some(nh) = active_nh {
+                    encode_tlv(&BabelTlv::NextHop(nh), &mut body);
+                }
+            }
+        }
+        body.extend_from_slice(&tlv_bytes);
+    }
+
+    if !body.is_empty() {
+        packets.push(wrap_babel_packet(&body));
+    }
+    packets
 }
 
 pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
@@ -306,7 +373,9 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
                 let interval_cs = u16::from_be_bytes([data[4], data[5]]);
                 let seqno = u16::from_be_bytes([data[6], data[7]]);
                 let metric = u16::from_be_bytes([data[8], data[9]]);
-                if let Some(prefix) = decode_update_prefix_bytes(
+                if ae == AE_WILDCARD && metric == BABEL_INFINITY {
+                    tlvs.push(BabelTlv::WildcardRetraction { interval_cs, seqno });
+                } else if let Some(prefix) = decode_update_prefix_bytes(
                     ae,
                     flags,
                     plen,
@@ -518,5 +587,47 @@ mod tests {
             }
             other => panic!("expected Update, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wildcard_retraction_and_mtu_chunking_roundtrip() {
+        let retract = encode_packet(&[BabelTlv::WildcardRetraction {
+            interval_cs: 400,
+            seqno: 9,
+        }]);
+        assert_eq!(
+            decode_packet(&retract).unwrap(),
+            vec![BabelTlv::WildcardRetraction {
+                interval_cs: 400,
+                seqno: 9
+            }]
+        );
+
+        let mut tlvs = vec![BabelTlv::RouterId(0xAABB_CCDD_EEFF_0011)];
+        for i in 0..120u8 {
+            tlvs.push(BabelTlv::Update {
+                ae: AE_IPV4,
+                flags: 0,
+                plen: 24,
+                omitted: 0,
+                interval_cs: 400,
+                seqno: 1,
+                metric: 96,
+                prefix: NetAddr::V4(Ipv4Net::new(Ipv4Addr::new(10, 10, i, 0), 24).unwrap()),
+            });
+        }
+        let chunks = encode_packets_chunked(&tlvs, BABEL_SAFE_MTU);
+        assert!(chunks.len() >= 2, "expected multiple MTU-safe chunks");
+        let mut seen_updates = 0usize;
+        for chunk in &chunks {
+            assert!(chunk.len() <= BABEL_SAFE_MTU);
+            let decoded = decode_packet(chunk).unwrap();
+            assert_eq!(decoded[0], BabelTlv::RouterId(0xAABB_CCDD_EEFF_0011));
+            seen_updates += decoded
+                .iter()
+                .filter(|t| matches!(t, BabelTlv::Update { .. }))
+                .count();
+        }
+        assert_eq!(seen_updates, 120);
     }
 }

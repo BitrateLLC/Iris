@@ -55,9 +55,6 @@ jobs:
             exit 1
           fi
 
-      - name: Smoke-check iris.toml.example with irisd --parse-only
-        run: cargo run --bin irisd -- --parse-only -c iris.toml.example
-
   build:
     name: Build Iris (${{ matrix.arch }})
     needs: test
@@ -135,7 +132,6 @@ jobs:
           cp "$IRISD" "dist/${PKG}/irisd"
           cp "$IRISCTL" "dist/${PKG}/irisctl"
           chmod +x "dist/${PKG}/irisd" "dist/${PKG}/irisctl"
-          cp iris.toml.example "dist/${PKG}/iris.toml.example"
           tar -C dist -czf "release-assets/${PKG}.tar.gz" "${PKG}"
           (cd release-assets && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           ls -lh release-assets/

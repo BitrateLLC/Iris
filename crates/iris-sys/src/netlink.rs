@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::RwLock;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
@@ -26,6 +27,7 @@ use crate::{KernelBackend, KernelRoute, RTPROT_IRIS, SysError};
 
 pub struct LinuxNetlinkBackend {
     handle: Handle,
+    ifindex_cache: RwLock<HashMap<String, u32>>,
 }
 
 impl LinuxNetlinkBackend {
@@ -34,10 +36,21 @@ impl LinuxNetlinkBackend {
         let (connection, handle, _) =
             new_connection().map_err(|e| SysError::Netlink(e.to_string()))?;
         tokio::spawn(connection);
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            ifindex_cache: RwLock::new(HashMap::new()),
+        })
     }
 
     async fn resolve_ifindex(&self, name: &str) -> Result<u32, SysError> {
+        if let Some(&idx) = self
+            .ifindex_cache
+            .read()
+            .expect("ifindex cache poisoned")
+            .get(name)
+        {
+            return Ok(idx);
+        }
         let mut links = self
             .handle
             .link()
@@ -49,7 +62,12 @@ impl LinuxNetlinkBackend {
             .await
             .map_err(|e| SysError::Netlink(e.to_string()))?
         {
-            Ok(link.header.index)
+            let idx = link.header.index;
+            self.ifindex_cache
+                .write()
+                .expect("ifindex cache poisoned")
+                .insert(name.to_string(), idx);
+            Ok(idx)
         } else {
             Err(SysError::InterfaceNotFound(name.to_string()))
         }
@@ -57,6 +75,7 @@ impl LinuxNetlinkBackend {
 
     async fn ifindex_name_map(&self) -> Result<HashMap<u32, String>, SysError> {
         let mut map = HashMap::new();
+        let mut rev = HashMap::new();
         let mut links = self.handle.link().get().execute();
         while let Some(link) = links
             .try_next()
@@ -65,11 +84,13 @@ impl LinuxNetlinkBackend {
         {
             for attr in link.attributes {
                 if let LinkAttribute::IfName(name) = attr {
+                    rev.insert(name.clone(), link.header.index);
                     map.insert(link.header.index, name);
                     break;
                 }
             }
         }
+        *self.ifindex_cache.write().expect("ifindex cache poisoned") = rev;
         Ok(map)
     }
 
@@ -86,27 +107,35 @@ impl LinuxNetlinkBackend {
             warn!(error = %err, groups, "failed binding Netlink multicast socket");
             return None;
         }
-        tokio::spawn(conn);
+        let conn_handle = tokio::spawn(conn);
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         tokio::spawn(async move {
-            while let Some((msg, _)) = messages.next().await {
-                // BIRD `sysdep/linux/netlink.c` behavior: ignore kernel echoes of our own RTPROT_IRIS
-                // route additions/deletions so `learn = true` never enters a self-triggering scan loop.
-                if ignore_iris_route_echo {
-                    if let NetlinkPayload::InnerMessage(
-                        RouteNetlinkMessage::NewRoute(r) | RouteNetlinkMessage::DelRoute(r),
-                    ) = msg.payload
-                    {
-                        if u8::from(r.header.protocol) == RTPROT_IRIS {
-                            continue;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => {
+                        break;
+                    }
+                    item = messages.next() => {
+                        let Some((msg, _)) = item else {
+                            break;
+                        };
+                        // BIRD `sysdep/linux/netlink.c` behavior: ignore kernel echoes of our own RTPROT_IRIS
+                        // route additions/deletions so `learn = true` never enters a self-triggering scan loop.
+                        if ignore_iris_route_echo
+                            && let NetlinkPayload::InnerMessage(
+                                RouteNetlinkMessage::NewRoute(r) | RouteNetlinkMessage::DelRoute(r),
+                            ) = msg.payload
+                                && u8::from(r.header.protocol) == RTPROT_IRIS {
+                                    continue;
+                                }
+                        if tx.try_send(()).is_err() && tx.is_closed() {
+                            break;
                         }
                     }
                 }
-                if tx.try_send(()).is_err() && tx.is_closed() {
-                    break;
-                }
             }
+            conn_handle.abort();
         });
         Some(rx)
     }
@@ -232,14 +261,27 @@ impl KernelBackend for LinuxNetlinkBackend {
                         }
                         if nhs.len() == 1 {
                             let nh = &nhs[0];
-                            if let Some(IpAddr::V4(gw)) = nh.gateway {
-                                req = req.gateway(gw);
-                                if nh.onlink {
-                                    req.message_mut().header.flags.push(RouteFlag::Onlink);
+                            match nh.gateway {
+                                Some(IpAddr::V4(gw)) => {
+                                    req = req.gateway(gw);
+                                    if nh.onlink {
+                                        req.message_mut().header.flags.push(RouteFlag::Onlink);
+                                    }
                                 }
-                            } else if nh.interface.is_some() {
-                                // Device-only route requires RT_SCOPE_LINK on Linux
-                                req.message_mut().header.scope = RouteScope::Link;
+                                Some(IpAddr::V6(gw)) => {
+                                    return Err(SysError::UnsupportedDest(format!(
+                                        "IPv6 gateway {gw} on IPv4 route requires RTA_VIA"
+                                    )));
+                                }
+                                None if nh.interface.is_some() => {
+                                    // Device-only route requires RT_SCOPE_LINK on Linux
+                                    req.message_mut().header.scope = RouteScope::Link;
+                                }
+                                None => {
+                                    return Err(SysError::UnsupportedDest(
+                                        "nexthop missing both gateway and interface".into(),
+                                    ));
+                                }
                             }
                             if let Some(ref ifname) = nh.interface {
                                 let idx = self.resolve_ifindex(ifname).await?;
@@ -256,9 +298,17 @@ impl KernelBackend for LinuxNetlinkBackend {
                                 if let Some(ref ifname) = nh.interface {
                                     rnh.interface_index = self.resolve_ifindex(ifname).await?;
                                 }
-                                if let Some(IpAddr::V4(gw)) = nh.gateway {
-                                    rnh.attributes
-                                        .push(RouteAttribute::Gateway(RouteAddress::Inet(gw)));
+                                match nh.gateway {
+                                    Some(IpAddr::V4(gw)) => {
+                                        rnh.attributes
+                                            .push(RouteAttribute::Gateway(RouteAddress::Inet(gw)));
+                                    }
+                                    Some(IpAddr::V6(gw)) => {
+                                        return Err(SysError::UnsupportedDest(format!(
+                                            "IPv6 gateway {gw} on IPv4 ECMP route requires RTA_VIA"
+                                        )));
+                                    }
+                                    None => {}
                                 }
                                 hops.push(rnh);
                             }
@@ -303,13 +353,26 @@ impl KernelBackend for LinuxNetlinkBackend {
                         }
                         if nhs.len() == 1 {
                             let nh = &nhs[0];
-                            if let Some(IpAddr::V6(gw)) = nh.gateway {
-                                req = req.gateway(gw);
-                                if nh.onlink {
-                                    req.message_mut().header.flags.push(RouteFlag::Onlink);
+                            match nh.gateway {
+                                Some(IpAddr::V6(gw)) => {
+                                    req = req.gateway(gw);
+                                    if nh.onlink {
+                                        req.message_mut().header.flags.push(RouteFlag::Onlink);
+                                    }
                                 }
-                            } else if nh.interface.is_some() {
-                                req.message_mut().header.scope = RouteScope::Link;
+                                Some(IpAddr::V4(gw)) => {
+                                    return Err(SysError::UnsupportedDest(format!(
+                                        "IPv4 gateway {gw} invalid on IPv6 route"
+                                    )));
+                                }
+                                None if nh.interface.is_some() => {
+                                    req.message_mut().header.scope = RouteScope::Link;
+                                }
+                                None => {
+                                    return Err(SysError::UnsupportedDest(
+                                        "nexthop missing both gateway and interface".into(),
+                                    ));
+                                }
                             }
                             if let Some(ref ifname) = nh.interface {
                                 let idx = self.resolve_ifindex(ifname).await?;
@@ -326,9 +389,17 @@ impl KernelBackend for LinuxNetlinkBackend {
                                 if let Some(ref ifname) = nh.interface {
                                     rnh.interface_index = self.resolve_ifindex(ifname).await?;
                                 }
-                                if let Some(IpAddr::V6(gw)) = nh.gateway {
-                                    rnh.attributes
-                                        .push(RouteAttribute::Gateway(RouteAddress::Inet6(gw)));
+                                match nh.gateway {
+                                    Some(IpAddr::V6(gw)) => {
+                                        rnh.attributes
+                                            .push(RouteAttribute::Gateway(RouteAddress::Inet6(gw)));
+                                    }
+                                    Some(IpAddr::V4(gw)) => {
+                                        return Err(SysError::UnsupportedDest(format!(
+                                            "IPv4 gateway {gw} invalid on IPv6 ECMP route"
+                                        )));
+                                    }
+                                    None => {}
                                 }
                                 hops.push(rnh);
                             }
@@ -367,6 +438,9 @@ impl KernelBackend for LinuxNetlinkBackend {
         debug!(table_id, %prefix, ?metric, "deleting route via netlink");
         let mut msg = RouteMessage::default();
         msg.header.protocol = RouteProtocol::from(RTPROT_IRIS);
+        // BIRD `sysdep/linux/netlink.c`: use RT_SCOPE_NOWHERE wildcard so both RT_SCOPE_UNIVERSE
+        // and RT_SCOPE_LINK (device-only) routes are matched and deleted cleanly on Linux IPv4.
+        msg.header.scope = RouteScope::NoWhere;
         msg.attributes.push(RouteAttribute::Table(table_id));
         if let Some(m) = metric {
             msg.attributes.push(RouteAttribute::Priority(m));

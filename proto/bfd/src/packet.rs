@@ -14,6 +14,12 @@ pub enum BfdCodecError {
     UnsupportedVersion(u8),
     #[error("invalid length field: {0}")]
     InvalidLength(u8),
+    #[error("invalid detect multiplier: {0}")]
+    InvalidDetectMult(u8),
+    #[error("multipoint (M) flag must be zero")]
+    UnsupportedMultipoint,
+    #[error("my_discriminator must be non-zero")]
+    ZeroMyDiscriminator,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,10 +108,26 @@ impl BfdControlPacket {
         let poll = (buf[1] & 0x20) != 0;
         let final_flag = (buf[1] & 0x10) != 0;
         let control_plane_independent = (buf[1] & 0x08) != 0;
+        let auth_present = (buf[1] & 0x04) != 0;
+        let multipoint = (buf[1] & 0x01) != 0;
+        if multipoint {
+            return Err(BfdCodecError::UnsupportedMultipoint);
+        }
         let detect_mult = buf[2];
+        if detect_mult == 0 {
+            return Err(BfdCodecError::InvalidDetectMult(0));
+        }
         let length = buf[3];
-        if usize::from(length) < BFD_CONTROL_LEN || usize::from(length) > buf.len() {
+        let min_len = if auth_present { 26 } else { BFD_CONTROL_LEN };
+        if usize::from(length) < min_len
+            || (!auth_present && usize::from(length) != BFD_CONTROL_LEN)
+            || usize::from(length) > buf.len()
+        {
             return Err(BfdCodecError::InvalidLength(length));
+        }
+        let my_discriminator = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if my_discriminator == 0 {
+            return Err(BfdCodecError::ZeroMyDiscriminator);
         }
         Ok(Self {
             version,
@@ -115,7 +137,7 @@ impl BfdControlPacket {
             final_flag,
             control_plane_independent,
             detect_mult,
-            my_discriminator: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            my_discriminator,
             your_discriminator: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
             desired_min_tx_us: u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]),
             required_min_rx_us: u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]),
@@ -147,5 +169,65 @@ mod tests {
         let bytes = pkt.encode();
         let decoded = BfdControlPacket::decode(&bytes).unwrap();
         assert_eq!(pkt, decoded);
+    }
+
+    #[test]
+    fn rejects_rfc5880_malformed_packets() {
+        let valid = BfdControlPacket {
+            version: BFD_VERSION,
+            diag: 0,
+            state: BfdState::Down,
+            poll: false,
+            final_flag: false,
+            control_plane_independent: false,
+            detect_mult: 3,
+            my_discriminator: 1,
+            your_discriminator: 0,
+            desired_min_tx_us: 100_000,
+            required_min_rx_us: 100_000,
+            required_min_echo_rx_us: 0,
+        }
+        .encode();
+
+        // detect_mult == 0
+        let mut bad_mult = valid;
+        bad_mult[2] = 0;
+        assert!(matches!(
+            BfdControlPacket::decode(&bad_mult),
+            Err(BfdCodecError::InvalidDetectMult(0))
+        ));
+
+        // Multipoint M bit set
+        let mut bad_m = valid;
+        bad_m[1] |= 0x01;
+        assert!(matches!(
+            BfdControlPacket::decode(&bad_m),
+            Err(BfdCodecError::UnsupportedMultipoint)
+        ));
+
+        // A == 0 but length != 24
+        let mut bad_len = vec![0u8; 28];
+        bad_len[..24].copy_from_slice(&valid);
+        bad_len[3] = 28;
+        assert!(matches!(
+            BfdControlPacket::decode(&bad_len),
+            Err(BfdCodecError::InvalidLength(28))
+        ));
+
+        // A == 1 but length < 26
+        let mut bad_auth_len = valid;
+        bad_auth_len[1] |= 0x04;
+        assert!(matches!(
+            BfdControlPacket::decode(&bad_auth_len),
+            Err(BfdCodecError::InvalidLength(24))
+        ));
+
+        // My Discriminator == 0
+        let mut bad_disc = valid;
+        bad_disc[4..8].fill(0);
+        assert!(matches!(
+            BfdControlPacket::decode(&bad_disc),
+            Err(BfdCodecError::ZeroMyDiscriminator)
+        ));
     }
 }

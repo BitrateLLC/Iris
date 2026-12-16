@@ -2,10 +2,10 @@
 //!
 //! Analogous to BIRD's `nest/proto.c`.
 
-use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use iris_rib::{
@@ -13,10 +13,10 @@ use iris_rib::{
     TableStats, spawn_routing_table,
 };
 use iris_sys::KernelBackend;
-use iris_types::{AddrFamily, NetAddr, ProtoClass, RoaTable, RouteEntry};
+use iris_types::{AddrFamily, InterfaceInfo, NetAddr, ProtoClass, RoaTable, RouteEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -33,6 +33,10 @@ pub enum CoreError {
     DuplicateProtocol(String),
     #[error("protocol '{0}' not found")]
     ProtocolNotFound(String),
+    #[error("protocol '{0}' reload failed: {1}")]
+    ReloadFailed(String, String),
+    #[error("kernel error: {0}")]
+    Sys(#[from] iris_sys::SysError),
     #[error("rib error: {0}")]
     Rib(#[from] iris_rib::RibError),
 }
@@ -131,10 +135,37 @@ pub struct BfdEvent {
     pub up: bool,
 }
 
-/// Daemon-wide BFD liveness registry (analogous to BIRD's `nest/bfd.h` notification hooks).
+/// Dynamic BFD session request registered by client protocols (e.g. BGP/OSPF with `bfd on`),
+/// analogous to BIRD's `bfd_request_session()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BfdSessionRequest {
+    pub peer: IpAddr,
+    pub port: u16,
+    pub min_tx_ms: u32,
+    pub min_rx_ms: u32,
+    pub multiplier: u8,
+}
+
+/// Live snapshot of a single BFD session for `irisctl show bfd sessions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BfdSessionSnapshot {
+    pub peer: SocketAddr,
+    pub state: String,
+    pub local_disc: u32,
+    pub remote_disc: u32,
+    pub min_tx_ms: u32,
+    pub min_rx_ms: u32,
+    pub multiplier: u8,
+    pub dynamic: bool,
+}
+
+/// Daemon-wide BFD liveness & dynamic session registry (analogous to BIRD's `nest/bfd.h`).
 #[derive(Clone)]
 pub struct BfdRegistry {
     tx: broadcast::Sender<BfdEvent>,
+    requests: Arc<StdMutex<HashMap<(String, IpAddr), BfdSessionRequest>>>,
+    req_notify: Arc<Notify>,
+    snapshots: Arc<StdMutex<Vec<BfdSessionSnapshot>>>,
 }
 
 impl Default for BfdRegistry {
@@ -146,7 +177,12 @@ impl Default for BfdRegistry {
 impl BfdRegistry {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
-        Self { tx }
+        Self {
+            tx,
+            requests: Arc::new(StdMutex::new(HashMap::new())),
+            req_notify: Arc::new(Notify::new()),
+            snapshots: Arc::new(StdMutex::new(Vec::new())),
+        }
     }
 
     pub fn notify(&self, peer: IpAddr, up: bool) {
@@ -155,6 +191,62 @@ impl BfdRegistry {
 
     pub fn subscribe(&self) -> broadcast::Receiver<BfdEvent> {
         self.tx.subscribe()
+    }
+
+    /// Requests a dynamic BFD session on behalf of `owner` protocol (e.g. BGP or OSPF).
+    pub fn request_session(&self, owner: &str, req: BfdSessionRequest) {
+        let mut guard = self.requests.lock().expect("bfd requests lock poisoned");
+        guard.insert((owner.to_string(), req.peer), req);
+        drop(guard);
+        self.req_notify.notify_waiters();
+    }
+
+    /// Releases all dynamic BFD session requests previously owned by `owner`.
+    pub fn release_sessions(&self, owner: &str) {
+        let mut guard = self.requests.lock().expect("bfd requests lock poisoned");
+        let before = guard.len();
+        guard.retain(|(o, _), _| o != owner);
+        let changed = guard.len() != before;
+        drop(guard);
+        if changed {
+            self.req_notify.notify_waiters();
+        }
+    }
+
+    /// Returns merged active dynamic session requests deduplicated by peer IP (choosing
+    /// the tightest timers when multiple protocols monitor the same peer).
+    pub fn active_requests(&self) -> Vec<BfdSessionRequest> {
+        let guard = self.requests.lock().expect("bfd requests lock poisoned");
+        let mut merged: HashMap<IpAddr, BfdSessionRequest> = HashMap::new();
+        for req in guard.values() {
+            merged
+                .entry(req.peer)
+                .and_modify(|e| {
+                    e.min_tx_ms = e.min_tx_ms.min(req.min_tx_ms);
+                    e.min_rx_ms = e.min_rx_ms.min(req.min_rx_ms);
+                    e.multiplier = e.multiplier.min(req.multiplier.max(1));
+                })
+                .or_insert_with(|| req.clone());
+        }
+        merged.into_values().collect()
+    }
+
+    /// Waits until dynamic BFD session requests change.
+    pub async fn wait_requests_changed(&self) {
+        self.req_notify.notified().await;
+    }
+
+    /// Updates the live BFD session snapshot list (called by `BfdProtocol`).
+    pub fn update_snapshots(&self, snaps: Vec<BfdSessionSnapshot>) {
+        *self.snapshots.lock().expect("bfd snapshots lock poisoned") = snaps;
+    }
+
+    /// Lists all active BFD sessions for RPC / CLI display.
+    pub fn list_sessions(&self) -> Vec<BfdSessionSnapshot> {
+        self.snapshots
+            .lock()
+            .expect("bfd snapshots lock poisoned")
+            .clone()
     }
 }
 
@@ -197,6 +289,7 @@ struct RunningProto {
     table: String,
     referenced_tables: Vec<String>,
     config_fingerprint: String,
+    core_fingerprint: String,
     cancel: CancellationToken,
     cmd_tx: mpsc::Sender<ProtoCmd>,
     handle: JoinHandle<()>,
@@ -254,6 +347,10 @@ impl IrisDaemon {
         self.roa_table.clone()
     }
 
+    pub fn interner_len(&self) -> usize {
+        self.interner.live_count()
+    }
+
     pub async fn create_table(
         &self,
         name: impl Into<String>,
@@ -264,9 +361,17 @@ impl IrisDaemon {
             return Err(CoreError::DuplicateTable(name));
         }
         let handle = spawn_routing_table(name.clone(), family, Arc::clone(&self.interner));
-        self.tables.insert(name.clone(), handle.clone()).await?;
+        if let Err(err) = self.tables.insert(name.clone(), handle.clone()).await {
+            // Avoid leaking an orphaned RoutingTableActor on concurrent duplicate creation
+            handle.shutdown().await;
+            return Err(err);
+        }
         info!(table = %name, %family, "created routing table");
         Ok(handle)
+    }
+
+    pub async fn list_interfaces(&self) -> Result<Vec<InterfaceInfo>, CoreError> {
+        Ok(self.kernel.list_interfaces().await?)
     }
 
     pub async fn ensure_table(
@@ -320,11 +425,21 @@ impl IrisDaemon {
             .await
     }
 
-    /// Spawns a protocol and records a config fingerprint for diff-based hot-reconfigure.
+    /// Spawns a protocol and records config fingerprints for diff-based hot-reconfigure & hitless reload.
     pub async fn spawn_protocol_with_fingerprint(
         &self,
         proto: Box<dyn Protocol>,
         config_fingerprint: String,
+    ) -> Result<(), CoreError> {
+        self.spawn_protocol_with_fingerprints(proto, config_fingerprint, String::new())
+            .await
+    }
+
+    pub async fn spawn_protocol_with_fingerprints(
+        &self,
+        proto: Box<dyn Protocol>,
+        config_fingerprint: String,
+        core_fingerprint: String,
     ) -> Result<(), CoreError> {
         let name = proto.name().to_string();
         let class = proto.proto_class();
@@ -374,6 +489,7 @@ impl IrisDaemon {
                 table: table_name,
                 referenced_tables,
                 config_fingerprint,
+                core_fingerprint,
                 cancel: proto_cancel,
                 cmd_tx,
                 handle,
@@ -399,7 +515,7 @@ impl IrisDaemon {
         Ok(())
     }
 
-    /// Sends a soft `Reload` signal to a running protocol instance.
+    /// Sends a soft `Reload` signal to a running protocol instance and propagates errors.
     pub async fn reload_protocol(&self, name: &str) -> Result<(), CoreError> {
         let tx = {
             let guard = self.protocols.lock().await;
@@ -409,9 +525,49 @@ impl IrisDaemon {
                 .ok_or_else(|| CoreError::ProtocolNotFound(name.to_string()))?
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        let _ = tx.send(ProtoCmd::Reload(reply_tx)).await;
-        let _ = reply_rx.await;
-        Ok(())
+        tx.send(ProtoCmd::Reload(reply_tx))
+            .await
+            .map_err(|_| CoreError::ReloadFailed(name.to_string(), "protocol task stopped".into()))?;
+        match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(msg))) => Err(CoreError::ReloadFailed(name.to_string(), msg)),
+            Ok(Err(_)) => Err(CoreError::ReloadFailed(
+                name.to_string(),
+                "protocol dropped reload reply".into(),
+            )),
+            Err(_) => Err(CoreError::ReloadFailed(
+                name.to_string(),
+                "reload timed out".into(),
+            )),
+        }
+    }
+
+    /// Returns a map of currently running protocol names to their `(full_fp, core_fp)` fingerprints.
+    pub async fn protocol_fingerprint_pairs(&self) -> BTreeMap<String, (String, String)> {
+        self.protocols
+            .lock()
+            .await
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    (v.config_fingerprint.clone(), v.core_fingerprint.clone()),
+                )
+            })
+            .collect()
+    }
+
+    /// Updates stored fingerprints for a running protocol after a hitless filter reload.
+    pub async fn update_protocol_fingerprints(
+        &self,
+        name: &str,
+        full_fp: String,
+        core_fp: String,
+    ) {
+        if let Some(p) = self.protocols.lock().await.get_mut(name) {
+            p.config_fingerprint = full_fp;
+            p.core_fingerprint = core_fp;
+        }
     }
 
     /// Returns a map of currently running protocol names to their config fingerprints.
@@ -447,12 +603,14 @@ impl IrisDaemon {
         let mut statuses = Vec::with_capacity(entries.len());
         for (name, class, table, tx) in entries {
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tx.send(ProtoCmd::GetStatus(reply_tx)).await.is_ok() {
-                if let Ok(status) = reply_rx.await {
+            if tokio::time::timeout(Duration::from_secs(2), tx.send(ProtoCmd::GetStatus(reply_tx)))
+                .await
+                .is_ok_and(|r| r.is_ok())
+                && let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), reply_rx).await
+                {
                     statuses.push(status);
                     continue;
                 }
-            }
             statuses.push(ProtoStatus {
                 name,
                 class,
@@ -554,5 +712,81 @@ impl IrisDaemon {
         for table in self.tables.drain_all().await {
             table.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_sys::memory::MemoryKernelBackend;
+
+    struct FailingReloadProto;
+
+    #[async_trait]
+    impl Protocol for FailingReloadProto {
+        fn name(&self) -> &str {
+            "fail_proto"
+        }
+        fn proto_class(&self) -> ProtoClass {
+            ProtoClass::Static
+        }
+        fn table_name(&self) -> &str {
+            "master4"
+        }
+        fn channel_config(&self) -> ChannelConfig {
+            ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("fail_proto")
+            }
+        }
+        async fn run(
+            self: Box<Self>,
+            ctx: ProtocolContext,
+            mut cmd_rx: mpsc::Receiver<ProtoCmd>,
+        ) -> anyhow::Result<()> {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    ProtoCmd::GetStatus(tx) => {
+                        let _ = tx.send(ProtoStatus {
+                            name: "fail_proto".into(),
+                            class: ProtoClass::Static,
+                            table: "master4".into(),
+                            state: ProtoState::Up,
+                            info: "ok".into(),
+                            since: SystemTime::now(),
+                        });
+                    }
+                    ProtoCmd::Reload(tx) => {
+                        let _ = tx.send(Err("simulated reload failure".into()));
+                    }
+                    ProtoCmd::Shutdown => break,
+                }
+            }
+            let _ = ctx.channel.detach().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn reload_protocol_propagates_error_and_table_in_use_protected() {
+        let daemon = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        daemon.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        daemon
+            .spawn_protocol(Box::new(FailingReloadProto))
+            .await
+            .unwrap();
+
+        let err = daemon.reload_protocol("fail_proto").await.unwrap_err();
+        assert!(matches!(err, CoreError::ReloadFailed(_, _)));
+
+        let rm_err = daemon.remove_table("master4").await.unwrap_err();
+        assert!(matches!(rm_err, CoreError::TableInUse(_, _)));
+
+        daemon.stop_protocol("fail_proto").await.unwrap();
+        assert!(daemon.remove_table("master4").await.unwrap());
+        daemon.shutdown().await;
     }
 }

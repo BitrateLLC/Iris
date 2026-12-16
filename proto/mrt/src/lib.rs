@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_proto_bgp::packet::{
-    AFI_IPV6, BgpOrigin, PathAttribute, SAFI_UNICAST, UpdateMessage, encode_message,
+    ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, BgpOrigin, PathAttribute, UpdateMessage,
+    encode_message,
 };
 use iris_rib::{ChannelConfig, PrefixRoutes};
 use iris_types::{
@@ -152,7 +153,7 @@ pub fn encode_table_dump_v2(
     dump
 }
 
-/// Extracts raw RFC 4271 Path Attributes bytes for MRT RIB entry embedding.
+/// Extracts raw RFC 4271 + RFC 6396 §4.3.4 Path Attributes bytes for MRT RIB entry embedding.
 fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Vec<u8> {
     let origin = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpOrigin) {
         Some(ExtAttrValue::U32(1)) => BgpOrigin::Egp,
@@ -165,26 +166,33 @@ fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Vec<u8> {
         _ => Vec::new(),
     };
     attrs.push(PathAttribute::AsPath(as_path));
-    match route.prefix {
-        NetAddr::V4(_) => {
-            if let RouteDest::Unicast(ref nhs) = route.attrs.dest {
-                if let Some(IpAddr::V4(gw)) = nhs.first().and_then(|n| n.gateway) {
-                    attrs.push(PathAttribute::NextHop(gw));
-                }
-            }
+
+    // Prefer original BGP NEXT_HOP ext attr over recursively resolved IGP gateway
+    let bgp_nh: Option<IpAddr> = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHop) {
+        Some(ExtAttrValue::Ip(ip)) => Some(*ip),
+        Some(ExtAttrValue::Ipv4(v4)) => Some(IpAddr::V4(*v4)),
+        _ => match &route.attrs.dest {
+            RouteDest::Unicast(nhs) => nhs.first().and_then(|n| n.gateway),
+            _ => None,
+        },
+    };
+    match (route.prefix, bgp_nh) {
+        (NetAddr::V4(_), Some(IpAddr::V4(gw))) => {
+            attrs.push(PathAttribute::NextHop(gw));
         }
-        NetAddr::V6(_) => {
-            if let RouteDest::Unicast(ref nhs) = route.attrs.dest {
-                if let Some(gw @ IpAddr::V6(_)) = nhs.first().and_then(|n| n.gateway) {
-                    attrs.push(PathAttribute::MpReachNlri {
-                        afi: AFI_IPV6,
-                        safi: SAFI_UNICAST,
-                        nexthop: gw,
-                        nlri: Vec::new(),
-                    });
-                }
-            }
+        (NetAddr::V6(_), Some(IpAddr::V6(v6))) => {
+            // RFC 6396 §4.3.4: Inside RIB_IPV6_UNICAST, MP_REACH_NLRI (type 14) MUST be
+            // abbreviated to ONLY `[nh_len (16), nexthop (16 bytes)]` (no AFI/SAFI/Reserved/NLRI).
+            let mut abbr = Vec::with_capacity(17);
+            abbr.push(16u8);
+            abbr.extend_from_slice(&v6.octets());
+            attrs.push(PathAttribute::Unknown {
+                flags: ATTR_FLAG_OPTIONAL,
+                type_code: ATTR_MP_REACH_NLRI,
+                data: abbr,
+            });
         }
+        _ => {}
     }
     if let Some(ExtAttrValue::U32(lp)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpLocalPref) {
         attrs.push(PathAttribute::LocalPref(*lp));
@@ -204,23 +212,44 @@ fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Vec<u8> {
     }
     if let Some(ExtAttrValue::Communities(comms)) =
         route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity)
-    {
-        if !comms.is_empty() {
+        && !comms.is_empty() {
             attrs.push(PathAttribute::Communities(comms.clone()));
         }
-    }
+    if let Some(ExtAttrValue::ExtCommunities(ecomms)) =
+        route.attrs.ext_attrs.get(&ExtAttrKey::BgpExtCommunity)
+        && !ecomms.is_empty() {
+            attrs.push(PathAttribute::ExtCommunities(ecomms.clone()));
+        }
     if let Some(ExtAttrValue::LargeCommunities(lcomms)) =
         route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity)
-    {
-        if !lcomms.is_empty() {
+        && !lcomms.is_empty() {
             attrs.push(PathAttribute::LargeCommunities(lcomms.clone()));
+        }
+    if let Some(ExtAttrValue::Ipv4(oid)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpOriginatorId) {
+        attrs.push(PathAttribute::OriginatorId(*oid));
+    }
+    if let Some(ExtAttrValue::Ipv4List(cl)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpClusterList)
+        && !cl.is_empty() {
+            attrs.push(PathAttribute::ClusterList(cl.clone()));
+        }
+    if let Some(ExtAttrValue::RawAttrs(raw)) =
+        route.attrs.ext_attrs.get(&ExtAttrKey::BgpUnknownTransitive)
+    {
+        for (flags, type_code, data) in raw {
+            attrs.push(PathAttribute::Unknown {
+                flags: *flags,
+                type_code: *type_code,
+                data: data.clone(),
+            });
         }
     }
     // Reuse BGP UPDATE encoder to get exact RFC 4271 attribute wire bytes
     let dummy_upd = iris_proto_bgp::BgpMessage::Update(UpdateMessage {
         withdrawn_routes: Vec::new(),
+        withdrawn_path_ids: Vec::new(),
         attributes: attrs,
         nlri: Vec::new(),
+        nlri_path_ids: Vec::new(),
     });
     if let Ok(frame) = encode_message(&dummy_upd, true) {
         // BGP header (19) + withdrawn_len (2) + attr_len (2) = 23
@@ -254,11 +283,10 @@ impl MrtProtocol {
         };
         let routes = table.query_routes(None).await?;
         let bytes = encode_table_dump_v2(ctx.router_id, &self.cfg.table, &routes);
-        if let Some(parent) = self.cfg.filename.parent() {
-            if !parent.as_os_str().is_empty() {
+        if let Some(parent) = self.cfg.filename.parent()
+            && !parent.as_os_str().is_empty() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
-        }
         // Atomic write: write to temporary sibling file, then rename into place
         let tmp_name = format!(
             "{}.tmp",
@@ -400,6 +428,27 @@ mod tests {
         assert_eq!(
             u16::from_be_bytes([bytes[second_off + 6], bytes[second_off + 7]]),
             MRT_SUBTYPE_RIB_IPV4_UNICAST
+        );
+    }
+
+    #[test]
+    fn encodes_rfc6396_abbreviated_ipv6_mp_reach_nlri() {
+        let pfx = NetAddr::from_str("2001:db8:1::/48").unwrap();
+        let nh: IpAddr = "2001:db8::1".parse().unwrap();
+        let mut attrs = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
+        attrs
+            .ext_attrs
+            .insert(ExtAttrKey::BgpNextHop, ExtAttrValue::Ip(nh));
+        let rt = RouteEntry::new(pfx, RouteSourceId::new("bgp6", 0), Arc::new(attrs));
+
+        let raw = serialize_route_bgp_attrs(&rt);
+        // Locate optional MP_REACH_NLRI (0x80, 14, len=17, nh_len=16, <16-byte IPv6>)
+        let mut expected_mp = vec![ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, 17, 16];
+        let IpAddr::V6(v6) = nh else { unreachable!() };
+        expected_mp.extend_from_slice(&v6.octets());
+        assert!(
+            raw.windows(expected_mp.len()).any(|w| w == expected_mp.as_slice()),
+            "expected RFC 6396 §4.3.4 abbreviated MP_REACH_NLRI in MRT attrs"
         );
     }
 }

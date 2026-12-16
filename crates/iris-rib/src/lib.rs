@@ -216,4 +216,217 @@ mod tests {
 
         table.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn lpm_skips_filtered_only_more_specific_and_family_mismatch_safe() {
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+
+        // Cover route 10.0.0.0/8 (valid)
+        let cover_ch = table
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("cover")
+            })
+            .await
+            .unwrap();
+        let cover_pfx = NetAddr::from_str("10.0.0.0/8").unwrap();
+        cover_ch
+            .update(RouteEntry::new(
+                cover_pfx,
+                RouteSourceId::new("cover", 0),
+                interner.intern(RouteAttrs::new(
+                    100,
+                    RouteSource::Static,
+                    RouteDest::Blackhole,
+                )),
+            ))
+            .await
+            .unwrap();
+
+        // More-specific 10.1.0.0/16 rejected by filter with keep_filtered = true
+        let filt_ch = table
+            .attach_channel(ChannelConfig {
+                in_filter: Arc::new(iris_filter::RejectAllFilter),
+                keep_filtered: true,
+                export_enabled: false,
+                ..ChannelConfig::new("filtered_src")
+            })
+            .await
+            .unwrap();
+        filt_ch
+            .update(RouteEntry::new(
+                NetAddr::from_str("10.1.0.0/16").unwrap(),
+                RouteSourceId::new("filtered_src", 0),
+                interner.intern(RouteAttrs::new(
+                    200,
+                    RouteSource::Bgp,
+                    RouteDest::Blackhole,
+                )),
+            ))
+            .await
+            .unwrap();
+
+        // LPM for 10.1.2.3 must fall back to 10.0.0.0/8 instead of returning None!
+        let hit = table
+            .lookup_lpm("10.1.2.3".parse().unwrap())
+            .await
+            .unwrap()
+            .expect("must fall back over filtered-only /16");
+        assert_eq!(hit.prefix, cover_pfx);
+
+        // Querying an IPv6 prefix on an IPv4 table must safely return empty
+        let wrong_family = table
+            .query_routes(Some(NetAddr::from_str("2001:db8::/32").unwrap()))
+            .await
+            .unwrap();
+        assert!(wrong_family.is_empty());
+
+        table.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hitless_channel_filter_reload_updates_exports_and_imports_in_place() {
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+
+        let in_ch = table
+            .attach_channel(ChannelConfig {
+                keep_filtered: true,
+                export_enabled: false,
+                ..ChannelConfig::new("bgp1")
+            })
+            .await
+            .unwrap();
+        let mut out_ch = table
+            .attach_channel(ChannelConfig {
+                out_filter: Arc::new(iris_filter::RejectAllFilter),
+                ..ChannelConfig::new("bgp_out")
+            })
+            .await
+            .unwrap();
+
+        // Drain initial empty feed
+        assert!(matches!(out_ch.recv_event().await, Some(RouteEvent::FeedBegin)));
+        assert!(matches!(out_ch.recv_event().await, Some(RouteEvent::FeedEnd)));
+
+        let pfx = NetAddr::from_str("198.51.100.0/24").unwrap();
+        in_ch
+            .update(RouteEntry::new(
+                pfx,
+                RouteSourceId::new("bgp1", 0),
+                interner.intern(RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole)),
+            ))
+            .await
+            .unwrap();
+
+        // Swap out_filter from RejectAll -> AcceptAll hitlessly -> route immediately exported!
+        assert!(
+            table
+                .update_channel_filters("bgp_out", None, Some(Arc::new(iris_filter::AcceptAllFilter)))
+                .await
+                .unwrap()
+        );
+        match out_ch.recv_event().await {
+            Some(RouteEvent::RouteChanged {
+                prefix,
+                new: Some(r),
+                ..
+            }) => {
+                assert_eq!(prefix, pfx);
+                assert_eq!(r.source.proto_name, "bgp1");
+            }
+            other => panic!("expected hitless export after out_filter swap, got {other:?}"),
+        }
+
+        // Swap in_filter on bgp1 to RejectAll -> route marked filtered & withdrawn from bgp_out!
+        assert!(
+            table
+                .update_channel_filters("bgp1", Some(Arc::new(iris_filter::RejectAllFilter)), None)
+                .await
+                .unwrap()
+        );
+        match out_ch.recv_event().await {
+            Some(RouteEvent::RouteChanged {
+                prefix, new: None, ..
+            }) => assert_eq!(prefix, pfx),
+            other => panic!("expected hitless withdrawal after in_filter reject, got {other:?}"),
+        }
+
+        // Swap in_filter back to AcceptAll -> kept filtered route immediately reinstated!
+        assert!(
+            table
+                .update_channel_filters("bgp1", Some(Arc::new(iris_filter::AcceptAllFilter)), None)
+                .await
+                .unwrap()
+        );
+        match out_ch.recv_event().await {
+            Some(RouteEvent::RouteChanged {
+                prefix,
+                new: Some(_),
+                ..
+            }) => assert_eq!(prefix, pfx),
+            other => panic!("expected hitless reinstatement, got {other:?}"),
+        }
+
+        table.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rib_handles_10k_prefixes_interning_lpm_and_clean_flush() {
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let ch = table
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("bgp_full")
+            })
+            .await
+            .unwrap();
+
+        let shared_attrs = interner.intern(RouteAttrs::new(
+            100,
+            RouteSource::Bgp,
+            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+        ));
+
+        // Insert 10,000 unique /24 prefixes sharing 1 interned RouteAttrs allocation
+        for i in 0..10_000u32 {
+            let b1 = 10 + ((i >> 16) & 0xFF) as u8;
+            let b2 = ((i >> 8) & 0xFF) as u8;
+            let b3 = (i & 0xFF) as u8;
+            let net = NetAddr::V4(
+                ipnet::Ipv4Net::new(std::net::Ipv4Addr::new(b1, b2, b3, 0), 24).unwrap(),
+            );
+            ch.update(RouteEntry::new(
+                net,
+                RouteSourceId::new("bgp_full", 0),
+                Arc::clone(&shared_attrs),
+            ))
+            .await
+            .unwrap();
+        }
+
+        let stats = table.stats().await.unwrap();
+        assert_eq!(stats.prefix_count, 10_000);
+        assert_eq!(stats.route_count, 10_000);
+        assert_eq!(
+            stats.interned_attrs, 1,
+            "all 10,000 routes must share a single interned RouteAttrs allocation"
+        );
+
+        let hit = table
+            .lookup_lpm("10.39.15.42".parse().unwrap())
+            .await
+            .unwrap()
+            .expect("LPM must hit /24 in 10k trie");
+        assert_eq!(hit.prefix, NetAddr::from_str("10.39.15.0/24").unwrap());
+
+        ch.detach().await.unwrap();
+        let after = table.stats().await.unwrap();
+        assert_eq!(after.prefix_count, 0);
+        assert_eq!(after.route_count, 0);
+
+        table.shutdown().await;
+    }
 }

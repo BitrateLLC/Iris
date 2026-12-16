@@ -14,10 +14,11 @@ use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_rib::ChannelConfig;
 use iris_types::{ProtoClass, RoaRecord};
 use tokio::net::TcpStream;
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::pdu::{RtrPdu, read_pdu, write_pdu};
+use crate::pdu::{RtrError, RtrPdu, read_pdu, write_pdu};
 
 #[derive(Debug, Clone)]
 pub struct RpkiConfig {
@@ -39,6 +40,13 @@ impl RpkiProtocol {
     pub fn new(cfg: RpkiConfig) -> Self {
         Self { cfg }
     }
+}
+
+/// Reads one PDU, handing the read half back with it. Reading is not cancel-safe, so the
+/// returned future must be kept across `select!` iterations until it completes.
+async fn read_owned(mut reader: OwnedReadHalf) -> (OwnedReadHalf, Result<RtrPdu, RtrError>) {
+    let res = read_pdu(&mut reader).await;
+    (reader, res)
 }
 
 #[async_trait]
@@ -114,8 +122,8 @@ impl Protocol for RpkiProtocol {
             };
 
             // RFC 8210 §6: expire cached VRPs from this source if expire_interval elapsed
-            if let Some(dl) = expire_deadline {
-                if tokio::time::Instant::now() >= dl {
+            if let Some(dl) = expire_deadline
+                && tokio::time::Instant::now() >= dl {
                     warn!(
                         protocol = %self.cfg.name,
                         expire_secs,
@@ -126,7 +134,6 @@ impl Protocol for RpkiProtocol {
                     serial = None;
                     expire_deadline = None;
                 }
-            }
 
             // Connect to remote RTR cache server
             let stream = tokio::select! {
@@ -164,7 +171,7 @@ impl Protocol for RpkiProtocol {
             };
 
             info!(protocol = %self.cfg.name, %remote, version = rtr_version, "connected to RPKI-RTR server");
-            let (mut reader, mut writer) = stream.into_split();
+            let (reader, mut writer) = stream.into_split();
 
             // Send initial ResetQuery (or SerialQuery if we have a prior serial)
             let query = match serial {
@@ -189,7 +196,12 @@ impl Protocol for RpkiProtocol {
             } else {
                 None
             };
+            let mut pending_deltas: Vec<(bool, RoaRecord)> = Vec::new();
+            let mut sync_in_flight = true;
             let mut downgraded_version = false;
+            // In-flight read, kept across iterations so partially read PDUs are not lost.
+            let reading = read_owned(reader);
+            tokio::pin!(reading);
 
             loop {
                 let expire_fut = async {
@@ -208,26 +220,34 @@ impl Protocol for RpkiProtocol {
                         expire_deadline = None;
                     }
                     _ = refresh_interval.tick() => {
-                        let q = match serial {
-                            Some((sid, ser)) => RtrPdu::SerialQuery {
-                                version: rtr_version,
-                                session_id: sid,
-                                serial: ser,
-                            },
-                            None => RtrPdu::ResetQuery { version: rtr_version },
-                        };
-                        if write_pdu(&mut writer, &q).await.is_err() {
-                            break;
+                        if !sync_in_flight {
+                            let q = match serial {
+                                Some((sid, ser)) => RtrPdu::SerialQuery {
+                                    version: rtr_version,
+                                    session_id: sid,
+                                    serial: ser,
+                                },
+                                None => {
+                                    full_reset_buf = Some(self.cfg.static_roas.clone());
+                                    RtrPdu::ResetQuery { version: rtr_version }
+                                }
+                            };
+                            sync_in_flight = true;
+                            if write_pdu(&mut writer, &q).await.is_err() {
+                                break;
+                            }
                         }
                     }
-                    res = read_pdu(&mut reader) => {
+                    (reader, res) = &mut reading => {
+                        reading.set(read_owned(reader));
                         match res {
                             Ok(RtrPdu::CacheResponse { session_id, .. }) => {
-                                if let Some((prev_sid, _)) = serial {
-                                    if prev_sid != session_id {
+                                sync_in_flight = true;
+                                pending_deltas.clear();
+                                if let Some((prev_sid, _)) = serial
+                                    && prev_sid != session_id {
                                         full_reset_buf = Some(self.cfg.static_roas.clone());
                                     }
-                                }
                                 state_str = format!("Syncing (v{rtr_version}, session {session_id})");
                             }
                             Ok(RtrPdu::Ipv4Prefix { announce, record, .. })
@@ -236,11 +256,13 @@ impl Protocol for RpkiProtocol {
                                     if announce {
                                         buf.push(record);
                                     }
-                                } else if announce {
-                                    ctx.roa_table.insert_for_source(&source_name, record);
                                 } else {
-                                    ctx.roa_table.remove_for_source(&source_name, &record);
+                                    // Buffer incremental updates and commit atomically on EndOfData
+                                    pending_deltas.push((announce, record));
                                 }
+                            }
+                            Ok(RtrPdu::RouterKey { .. }) => {
+                                // RFC 8210 BGPsec Router Key PDU: accepted and ignored cleanly
                             }
                             Ok(RtrPdu::EndOfData {
                                 session_id,
@@ -250,8 +272,17 @@ impl Protocol for RpkiProtocol {
                                 expire_interval: srv_expire,
                                 ..
                             }) => {
+                                sync_in_flight = false;
                                 if let Some(buf) = full_reset_buf.take() {
                                     ctx.roa_table.replace_source(&source_name, buf);
+                                } else if !pending_deltas.is_empty() {
+                                    for (announce, record) in pending_deltas.drain(..) {
+                                        if announce {
+                                            ctx.roa_table.insert_for_source(&source_name, record);
+                                        } else {
+                                            ctx.roa_table.remove_for_source(&source_name, &record);
+                                        }
+                                    }
                                 }
                                 serial = Some((session_id, new_serial));
                                 // Honor RFC 8210 v1 server-negotiated timers; RTR v0 sends None
@@ -286,23 +317,39 @@ impl Protocol for RpkiProtocol {
                                     "RPKI-RTR sync complete"
                                 );
                             }
-                            Ok(RtrPdu::SerialNotify { .. }) => {
-                                if let Some((sid, ser)) = serial {
-                                    let _ = write_pdu(&mut writer, &RtrPdu::SerialQuery {
-                                        version: rtr_version,
-                                        session_id: sid,
-                                        serial: ser,
-                                    }).await;
-                                }
+                            Ok(RtrPdu::SerialNotify {
+                                session_id: notify_sid,
+                                serial: notify_ser,
+                                ..
+                            }) => {
+                                if !sync_in_flight
+                                    && let Some((sid, ser)) = serial
+                                        && (sid != notify_sid || ser != notify_ser) {
+                                            sync_in_flight = true;
+                                            let _ = write_pdu(&mut writer, &RtrPdu::SerialQuery {
+                                                version: rtr_version,
+                                                session_id: sid,
+                                                serial: ser,
+                                            }).await;
+                                        }
                             }
                             Ok(RtrPdu::CacheReset { .. }) => {
                                 serial = None;
+                                pending_deltas.clear();
                                 full_reset_buf = Some(self.cfg.static_roas.clone());
+                                sync_in_flight = true;
                                 if write_pdu(&mut writer, &RtrPdu::ResetQuery { version: rtr_version }).await.is_err() {
                                     break;
                                 }
                             }
                             Ok(RtrPdu::ErrorReport { error_code, text, .. }) => {
+                                sync_in_flight = false;
+                                // RFC 8210 §10: Error Code 2 = No Data Available (cache still warming up, non-fatal)
+                                if error_code == 2 {
+                                    info!(protocol = %self.cfg.name, %text, "RPKI-RTR cache has no data yet; retrying later");
+                                    state_str = format!("Waiting (no data: {text})");
+                                    continue;
+                                }
                                 // RFC 8210 §7: Error Code 4 = Unsupported Protocol Version -> downgrade v1 -> v0
                                 if error_code == 4 && rtr_version > 0 {
                                     warn!(
@@ -367,55 +414,20 @@ impl Protocol for RpkiProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pdu::encode_pdu;
     use iris_core::IrisDaemon;
     use iris_sys::memory::MemoryKernelBackend;
     use iris_types::{AddrFamily, NetAddr, RoaStatus};
     use std::net::Ipv4Addr;
     use std::str::FromStr;
     use std::sync::Arc;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn rpki_client_syncs_vrps_from_rtr_server_and_validates_roa() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
-        // Mock RTR v1 server task
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _req = read_pdu(&mut sock).await.unwrap();
-            write_pdu(&mut sock, &RtrPdu::CacheResponse { version: 1, session_id: 7 })
-                .await
-                .unwrap();
-            write_pdu(
-                &mut sock,
-                &RtrPdu::Ipv4Prefix {
-                    version: 1,
-                    announce: true,
-                    record: RoaRecord {
-                        prefix: NetAddr::from_str("198.51.100.0/24").unwrap(),
-                        max_len: 24,
-                        asn: 65010,
-                    },
-                },
-            )
-            .await
-            .unwrap();
-            write_pdu(
-                &mut sock,
-                &RtrPdu::EndOfData {
-                    version: 1,
-                    session_id: 7,
-                    serial: 42,
-                    refresh_interval: Some(300),
-                    retry_interval: Some(60),
-                    expire_interval: Some(600),
-                },
-            )
-            .await
-            .unwrap();
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        });
 
         let daemon = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), Arc::new(MemoryKernelBackend::new()));
         daemon.create_table("master4", AddrFamily::Ipv4).await.unwrap();
@@ -429,6 +441,41 @@ mod tests {
             static_roas: Vec::new(),
         });
         daemon.spawn_protocol(Box::new(rpki)).await.unwrap();
+
+        // Mock RTR v1 server
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _req = read_pdu(&mut sock).await.unwrap();
+        write_pdu(&mut sock, &RtrPdu::CacheResponse { version: 1, session_id: 7 })
+            .await
+            .unwrap();
+        let prefix = encode_pdu(&RtrPdu::Ipv4Prefix {
+            version: 1,
+            announce: true,
+            record: RoaRecord {
+                prefix: NetAddr::from_str("198.51.100.0/24").unwrap(),
+                max_len: 24,
+                asn: 65010,
+            },
+        });
+        // A status query handled while a PDU is only partially received must not desync the stream
+        let (head, tail) = prefix.split_at(12);
+        sock.write_all(head).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(daemon.list_protocols().await[0].info.contains("Syncing"));
+        sock.write_all(tail).await.unwrap();
+        write_pdu(
+            &mut sock,
+            &RtrPdu::EndOfData {
+                version: 1,
+                session_id: 7,
+                serial: 42,
+                refresh_interval: Some(300),
+                retry_interval: Some(60),
+                expire_interval: Some(600),
+            },
+        )
+        .await
+        .unwrap();
 
         tokio::time::sleep(Duration::from_millis(150)).await;
         let roa = daemon.roa_table();

@@ -123,13 +123,23 @@ impl<T> PrefixTrie<T> {
 
     /// Longest Prefix Match for an IP address in O(W) steps.
     pub fn longest_prefix_match(&self, ip: IpAddr) -> Option<(NetAddr, &T)> {
+        self.longest_prefix_match_matching(ip, |_| true)
+    }
+
+    /// Longest Prefix Match skipping nodes that do not satisfy `predicate`
+    /// (e.g. skipping prefixes whose only stored routes are `filtered`).
+    pub fn longest_prefix_match_matching<F>(&self, ip: IpAddr, mut predicate: F) -> Option<(NetAddr, &T)>
+    where
+        F: FnMut(&T) -> bool,
+    {
         let (bits, width, is_v4) = ip_to_bits(ip);
         let mut node = &self.root;
         let mut best: Option<(u8, &T)> = None;
 
-        if let Some(ref val) = node.value {
-            best = Some((0, val));
-        }
+        if let Some(ref val) = node.value
+            && predicate(val) {
+                best = Some((0, val));
+            }
 
         for depth in 0..width {
             let bit = bit_at(bits, depth, width);
@@ -137,9 +147,10 @@ impl<T> PrefixTrie<T> {
                 break;
             };
             node = next;
-            if let Some(ref val) = node.value {
-                best = Some((depth + 1, val));
-            }
+            if let Some(ref val) = node.value
+                && predicate(val) {
+                    best = Some((depth + 1, val));
+                }
         }
 
         best.map(|(plen, val)| (bits_to_net(bits, plen, is_v4), val))

@@ -24,7 +24,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, info};
 
 use crate::packet::{
-    AE_IPV4, AE_IPV6, BABEL_INFINITY, BabelTlv, decode_packet, encode_packet,
+    AE_IPV4, AE_IPV6, BABEL_INFINITY, BABEL_SAFE_MTU, BabelTlv, decode_packet, encode_packet,
+    encode_packets_chunked,
 };
 
 #[derive(Debug, Clone)]
@@ -195,7 +196,9 @@ impl BabelProtocol {
         u64::from_be_bytes([0, 0, 0, 0, oct[0], oct[1], oct[2], oct[3]])
     }
 
-    /// Builds a per-peer Babel UPDATE packet honoring split-horizon (omitting routes learned from `peer_ep`).
+    /// Builds MTU-safe per-peer Babel UPDATE packet chunks honoring split-horizon
+    /// (omitting routes learned from `peer_ep`).
+    #[allow(clippy::too_many_arguments)]
     fn build_updates_for_peer(
         &self,
         ae: u8,
@@ -206,7 +209,7 @@ impl BabelProtocol {
         filter_prefix: Option<NetAddr>,
         local_exports: &HashMap<NetAddr, RouteEntry>,
         learned: &HashMap<NetAddr, LearnedBabelRoute>,
-    ) -> Option<Vec<u8>> {
+    ) -> Vec<Vec<u8>> {
         let mut tlvs = Vec::new();
         let mut emitted_my_rid = false;
 
@@ -214,11 +217,10 @@ impl BabelProtocol {
             if route.source.proto_name == self.cfg.name || prefix.family() != self.cfg.family {
                 continue;
             }
-            if let Some(target) = filter_prefix {
-                if *prefix != target {
+            if let Some(target) = filter_prefix
+                && *prefix != target {
                     continue;
                 }
-            }
             if !emitted_my_rid {
                 tlvs.push(BabelTlv::RouterId(my_rid));
                 emitted_my_rid = true;
@@ -240,11 +242,10 @@ impl BabelProtocol {
             if r.peer_endpoint == peer_ep {
                 continue;
             }
-            if let Some(target) = filter_prefix {
-                if r.prefix != target {
+            if let Some(target) = filter_prefix
+                && r.prefix != target {
                     continue;
                 }
-            }
             tlvs.push(BabelTlv::RouterId(r.router_id));
             tlvs.push(BabelTlv::Update {
                 ae,
@@ -259,9 +260,9 @@ impl BabelProtocol {
         }
 
         if tlvs.is_empty() {
-            None
+            Vec::new()
         } else {
-            Some(encode_packet(&tlvs))
+            encode_packets_chunked(&tlvs, BABEL_SAFE_MTU)
         }
     }
 
@@ -408,12 +409,14 @@ impl Protocol for BabelProtocol {
 
         let mut local_exports: HashMap<NetAddr, RouteEntry> = HashMap::new();
         let mut feasibility: HashMap<(NetAddr, u64), FeasibilityDist> = HashMap::new();
+        let mut feasibility_touched: HashMap<(NetAddr, u64), Instant> = HashMap::new();
         let mut candidates: HashMap<(NetAddr, SocketAddr), LearnedBabelRoute> = HashMap::new();
         let mut learned: HashMap<NetAddr, LearnedBabelRoute> = HashMap::new();
 
         let hello_dur = Duration::from_secs(u64::from(self.cfg.hello_interval_secs.max(1)));
         let update_dur = Duration::from_secs(u64::from(self.cfg.update_interval_secs.max(2)));
         let hold_dur = update_dur * 3 + Duration::from_secs(2);
+        let source_gc_dur = Duration::from_secs(180);
 
         let mut hello_tick = tokio::time::interval(hello_dur);
         let mut update_tick = tokio::time::interval(update_dur);
@@ -423,6 +426,14 @@ impl Protocol for BabelProtocol {
             AddrFamily::Ipv4 => AE_IPV4,
             AddrFamily::Ipv6 => AE_IPV6,
         };
+
+        // RFC 8966 §3.8.1.1: solicit a full route table dump from peers immediately on startup
+        if !self.cfg.peers.is_empty() {
+            let req = encode_packet(&[BabelTlv::RouteRequest { prefix: None }]);
+            for peer in &self.cfg.peers {
+                let _ = socket.send_to(&req, peer.endpoint).await;
+            }
+        }
 
         loop {
             tokio::select! {
@@ -440,9 +451,11 @@ impl Protocol for BabelProtocol {
                             prefix: *prefix,
                         });
                     }
-                    let pkt = encode_packet(&tlvs);
+                    let pkts = encode_packets_chunked(&tlvs, BABEL_SAFE_MTU);
                     for peer in &self.cfg.peers {
-                        let _ = socket.send_to(&pkt, peer.endpoint).await;
+                        for pkt in &pkts {
+                            let _ = socket.send_to(pkt, peer.endpoint).await;
+                        }
                     }
                     break;
                 }
@@ -527,10 +540,22 @@ impl Protocol for BabelProtocol {
                         .await;
                     }
 
-                    my_seqno = my_seqno.wrapping_add(1);
+                    // RFC 8966 §3.7.3: garbage-collect stale feasibility entries once no candidate remains
+                    feasibility_touched.retain(|key, touched| {
+                        let keep = now.duration_since(*touched) < source_gc_dur
+                            || candidates
+                                .values()
+                                .any(|c| c.prefix == key.0 && c.router_id == key.1);
+                        if !keep {
+                            feasibility.remove(key);
+                        }
+                        keep
+                    });
+
+                    // RFC 8966 §3.7.2: do NOT increment my_seqno on periodic updates (only on SeqnoRequest)
                     let interval_cs = self.cfg.update_interval_secs.saturating_mul(100);
                     for peer in &self.cfg.peers {
-                        if let Some(pkt) = self.build_updates_for_peer(
+                        for pkt in self.build_updates_for_peer(
                             ae,
                             my_rid,
                             my_seqno,
@@ -549,7 +574,27 @@ impl Protocol for BabelProtocol {
                     if let RouteEvent::RouteChanged { prefix, new, .. } = ev {
                         match new {
                             Some(route) => {
+                                let is_babel_self = route.source.proto_name == self.cfg.name;
                                 local_exports.insert(prefix, route);
+                                if !is_babel_self && prefix.family() == self.cfg.family {
+                                    // RFC 8966 §3.7.2: send triggered update on new/changed route
+                                    let interval_cs =
+                                        self.cfg.update_interval_secs.saturating_mul(100);
+                                    for peer in &self.cfg.peers {
+                                        for pkt in self.build_updates_for_peer(
+                                            ae,
+                                            my_rid,
+                                            my_seqno,
+                                            interval_cs,
+                                            peer.endpoint,
+                                            Some(prefix),
+                                            &local_exports,
+                                            &learned,
+                                        ) {
+                                            let _ = socket.send_to(&pkt, peer.endpoint).await;
+                                        }
+                                    }
+                                }
                             }
                             None => {
                                 local_exports.remove(&prefix);
@@ -610,8 +655,27 @@ impl Protocol for BabelProtocol {
                                 }
                                 BabelTlv::RouterId(rid) => cur_rid = Some(rid),
                                 BabelTlv::NextHop(nh) => cur_nh = nh,
+                                BabelTlv::WildcardRetraction { .. } => {
+                                    let retracted: Vec<NetAddr> = candidates
+                                        .keys()
+                                        .filter_map(|(pfx, ep)| if *ep == src { Some(*pfx) } else { None })
+                                        .collect();
+                                    candidates.retain(|_, c| c.peer_endpoint != src);
+                                    for pfx in retracted {
+                                        self.reselect_prefix(
+                                            &ctx,
+                                            &socket,
+                                            pfx,
+                                            &candidates,
+                                            &mut learned,
+                                            &mut feasibility,
+                                        )
+                                        .await;
+                                    }
+                                }
                                 BabelTlv::Update {
                                     flags,
+                                    interval_cs,
                                     seqno,
                                     metric,
                                     prefix,
@@ -666,6 +730,15 @@ impl Protocol for BabelProtocol {
                                     let fd = feasibility.get(&(prefix, rid)).copied();
                                     let feasible = is_feasible(fd, seqno, metric, same_peer);
 
+                                    // RFC 8966 §3.5.3: route expiry is ~3.5x advertised update interval
+                                    let rx_hold = if interval_cs > 0 {
+                                        Duration::from_millis(
+                                            u64::from(interval_cs).saturating_mul(35).max(1_500),
+                                        )
+                                    } else {
+                                        hold_dur
+                                    };
+                                    feasibility_touched.insert((prefix, rid), Instant::now());
                                     candidates.insert(
                                         (prefix, src),
                                         LearnedBabelRoute {
@@ -677,7 +750,7 @@ impl Protocol for BabelProtocol {
                                             nexthop: cur_nh,
                                             interface: iface.clone(),
                                             peer_endpoint: src,
-                                            expires_at: Instant::now() + hold_dur,
+                                            expires_at: Instant::now() + rx_hold,
                                         },
                                     );
 
@@ -696,7 +769,7 @@ impl Protocol for BabelProtocol {
                                 }
                                 BabelTlv::RouteRequest { prefix } => {
                                     let interval_cs = self.cfg.update_interval_secs.saturating_mul(100);
-                                    if let Some(pkt) = self.build_updates_for_peer(
+                                    for pkt in self.build_updates_for_peer(
                                         ae,
                                         my_rid,
                                         my_seqno,
@@ -715,14 +788,15 @@ impl Protocol for BabelProtocol {
                                     router_id,
                                     prefix,
                                 } => {
-                                    // If request targets our own router_id, bump seqno and re-advertise
+                                    // RFC 8966 §3.8.1.2: if request targets our own router_id, advance
+                                    // seqno to satisfy the requested seqno and re-advertise.
                                     if router_id == my_rid && local_exports.contains_key(&prefix) {
                                         let diff = seqno.wrapping_sub(my_seqno) as i16;
-                                        if diff >= 0 {
-                                            my_seqno = seqno.wrapping_add(1);
+                                        if diff > 0 {
+                                            my_seqno = seqno;
                                         }
                                         let interval_cs = self.cfg.update_interval_secs.saturating_mul(100);
-                                        if let Some(pkt) = self.build_updates_for_peer(
+                                        for pkt in self.build_updates_for_peer(
                                             ae,
                                             my_rid,
                                             my_seqno,
@@ -736,8 +810,8 @@ impl Protocol for BabelProtocol {
                                         }
                                     } else if hop_count > 1 {
                                         // RFC 8966 §3.8.1.2: forward SeqnoRequest toward selected/candidate peer
-                                        if let Some(cand) = learned.get(&prefix) {
-                                            if cand.peer_endpoint != src {
+                                        if let Some(cand) = learned.get(&prefix)
+                                            && cand.peer_endpoint != src {
                                                 let fwd = encode_packet(&[BabelTlv::SeqnoRequest {
                                                     seqno,
                                                     hop_count: hop_count - 1,
@@ -746,7 +820,6 @@ impl Protocol for BabelProtocol {
                                                 }]);
                                                 let _ = socket.send_to(&fwd, cand.peer_endpoint).await;
                                             }
-                                        }
                                     }
                                 }
                             }
@@ -879,5 +952,75 @@ mod tests {
 
         d1.shutdown().await;
         d2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wildcard_retraction_withdraws_all_routes_from_peer() {
+        let fake_peer = StdUdp::bind("127.0.0.1:0").unwrap();
+        let peer_ep = fake_peer.local_addr().unwrap();
+        let babel_ep = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+
+        let d = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
+        let t = d.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+
+        let b = BabelProtocol::new(BabelConfig {
+            name: "babel_wc".into(),
+            table: "master4".into(),
+            family: AddrFamily::Ipv4,
+            bind_addr: babel_ep,
+            hello_interval_secs: 5,
+            update_interval_secs: 5,
+            preference: 130,
+            peers: vec![BabelPeerConfig {
+                endpoint: peer_ep,
+                gateway: "10.0.12.1".parse().unwrap(),
+                interface: Some("eth0".into()),
+                rxcost: 96,
+            }],
+            in_filter: Arc::new(AcceptAllFilter),
+            out_filter: Arc::new(AcceptAllFilter),
+        });
+        d.spawn_protocol(Box::new(b)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let pfx1 = NetAddr::from_str("10.99.1.0/24").unwrap();
+        let pfx2 = NetAddr::from_str("10.99.2.0/24").unwrap();
+        let adv = encode_packet(&[
+            BabelTlv::RouterId(0x1111_2222_3333_4444),
+            BabelTlv::Update {
+                ae: AE_IPV4,
+                flags: 0,
+                plen: 24,
+                omitted: 0,
+                interval_cs: 500,
+                seqno: 1,
+                metric: 0,
+                prefix: pfx1,
+            },
+            BabelTlv::Update {
+                ae: AE_IPV4,
+                flags: 0,
+                plen: 24,
+                omitted: 0,
+                interval_cs: 500,
+                seqno: 1,
+                metric: 0,
+                prefix: pfx2,
+            },
+        ]);
+        fake_peer.send_to(&adv, babel_ep).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(t.query_routes(None).await.unwrap().len(), 2);
+
+        // Single RFC 8966 wildcard retraction clears both routes
+        let retract = encode_packet(&[BabelTlv::WildcardRetraction {
+            interval_cs: 500,
+            seqno: 2,
+        }]);
+        fake_peer.send_to(&retract, babel_ep).unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(t.query_routes(None).await.unwrap().is_empty());
+
+        d.shutdown().await;
     }
 }

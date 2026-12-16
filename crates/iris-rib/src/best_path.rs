@@ -5,8 +5,15 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
 use iris_types::{
-    ExtAttrKey, ExtAttrValue, RouteEntry, RouteSource, as_path_first_as, as_path_len,
+    AsPathSegment, ExtAttrKey, ExtAttrValue, RouteEntry, RouteSource, as_path_len,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum FirstAsKey {
+    Empty,
+    LeadingAsSet,
+    Asn(u32),
+}
 
 /// Strictly transitive pairwise route comparison (never violates strict weak ordering).
 ///
@@ -108,8 +115,42 @@ fn compare_best_path_ordered(a: &RouteEntry, b: &RouteEntry, compare_med: bool) 
             Ordering::Equal => {}
             ord => return ord,
         }
+
+        // 6i. Lower neighbor peer IP address wins (RFC 4271 §9.1.2.2(g))
+        match (a.attrs.from, b.attrs.from) {
+            (Some(fa), Some(fb)) => match fa.cmp(&fb) {
+                Ordering::Equal => {}
+                ord => return ord,
+            },
+            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return Ordering::Greater,
+            (None, None) => {}
+        }
+    } else if a.attrs.source == RouteSource::Ospf {
+        // RFC 2328 OSPF route precedence: IntraArea(1) < InterArea(2) < Ext1(3) < Ext2(4)
+        let rt_a = ext_u32(a, &ExtAttrKey::OspfRouteType).unwrap_or(1);
+        let rt_b = ext_u32(b, &ExtAttrKey::OspfRouteType).unwrap_or(1);
+        match rt_a.cmp(&rt_b) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
+        // For Ext2 (4), compare metric2 first, then metric1
+        if rt_a == 4 {
+            let m2_a = ext_u32(a, &ExtAttrKey::OspfMetric2).unwrap_or(u32::MAX);
+            let m2_b = ext_u32(b, &ExtAttrKey::OspfMetric2).unwrap_or(u32::MAX);
+            match m2_a.cmp(&m2_b) {
+                Ordering::Equal => {}
+                ord => return ord,
+            }
+        }
+        let m1_a = ext_u32(a, &ExtAttrKey::OspfMetric1).or(a.attrs.igp_metric);
+        let m1_b = ext_u32(b, &ExtAttrKey::OspfMetric1).or(b.attrs.igp_metric);
+        match compare_igp_metric(m1_a, m1_b) {
+            Ordering::Equal => {}
+            ord => return ord,
+        }
     } else {
-        // Non-BGP (same preference & source): lower IGP metric wins
+        // Non-BGP/OSPF (same preference & source): lower IGP metric wins
         match compare_igp_metric(a.attrs.igp_metric, b.attrs.igp_metric) {
             Ordering::Equal => {}
             ord => return ord,
@@ -144,7 +185,7 @@ pub fn sort_prefix_routes<T>(list: &mut [T], entry_of: impl Fn(&T) -> &RouteEntr
     }
 
     // Step 1: For each (is_valid, stale, preference, is_reachable, first_as) BGP bucket, find the intra-AS winner
-    type GroupKey = (bool, bool, u16, bool, Option<u32>);
+    type GroupKey = (bool, bool, u16, bool, FirstAsKey);
     let mut best_in_group: HashMap<GroupKey, usize> = HashMap::new();
     for (idx, item) in list.iter().enumerate() {
         let entry = entry_of(item);
@@ -321,10 +362,17 @@ fn ext_as_path_len(route: &RouteEntry) -> usize {
     }
 }
 
-fn ext_first_as(route: &RouteEntry) -> Option<u32> {
+fn ext_first_as(route: &RouteEntry) -> FirstAsKey {
     match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-        Some(ExtAttrValue::AsPath(segs)) => as_path_first_as(segs),
-        _ => None,
+        Some(ExtAttrValue::AsPath(segs)) => match segs.first() {
+            Some(AsPathSegment::AsSequence(v)) => match v.first().copied() {
+                Some(asn) => FirstAsKey::Asn(asn),
+                None => FirstAsKey::Empty,
+            },
+            Some(AsPathSegment::AsSet(_)) => FirstAsKey::LeadingAsSet,
+            None => FirstAsKey::Empty,
+        },
+        _ => FirstAsKey::Empty,
     }
 }
 

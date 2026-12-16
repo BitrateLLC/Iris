@@ -17,6 +17,7 @@ pub const PDU_IPV4_PREFIX: u8 = 4;
 pub const PDU_IPV6_PREFIX: u8 = 6;
 pub const PDU_END_OF_DATA: u8 = 7;
 pub const PDU_CACHE_RESET: u8 = 8;
+pub const PDU_ROUTER_KEY: u8 = 9;
 pub const PDU_ERROR_REPORT: u8 = 10;
 
 #[derive(Debug, Error)]
@@ -69,6 +70,14 @@ pub enum RtrPdu {
     },
     CacheReset {
         version: u8,
+    },
+    /// RFC 8210 §5.10 BGPsec Router Key PDU (Type 9).
+    RouterKey {
+        version: u8,
+        announce: bool,
+        ski: [u8; 20],
+        asn: u32,
+        spki: Vec<u8>,
     },
     ErrorReport {
         version: u8,
@@ -181,6 +190,23 @@ pub fn encode_pdu(pdu: &RtrPdu) -> Vec<u8> {
             out.extend_from_slice(&0u16.to_be_bytes());
             out.extend_from_slice(&8u32.to_be_bytes());
         }
+        RtrPdu::RouterKey {
+            version,
+            announce,
+            ski,
+            asn,
+            spki,
+        } => {
+            let total_len = (8 + 20 + 4 + spki.len()) as u32;
+            out.push(*version);
+            out.push(PDU_ROUTER_KEY);
+            out.push(u8::from(*announce));
+            out.push(0);
+            out.extend_from_slice(&total_len.to_be_bytes());
+            out.extend_from_slice(ski);
+            out.extend_from_slice(&asn.to_be_bytes());
+            out.extend_from_slice(spki);
+        }
         RtrPdu::ErrorReport {
             version,
             error_code,
@@ -215,7 +241,7 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, Rt
     let session_or_code = u16::from_be_bytes([header[2], header[3]]);
     let total_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
 
-    if total_len < 8 || total_len > 65536 {
+    if !(8..=65536).contains(&total_len) {
         return Err(RtrError::InvalidLength(total_len));
     }
 
@@ -250,14 +276,20 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, Rt
             let net = Ipv4Net::new(ip, plen)
                 .map_err(|e| RtrError::Malformed(e.to_string()))?
                 .trunc();
+            let record = RoaRecord {
+                prefix: NetAddr::V4(net),
+                max_len,
+                asn,
+            };
+            if !record.has_valid_bounds() {
+                return Err(RtrError::Malformed(format!(
+                    "invalid IPv4 VRP max_len {max_len} for /{plen}"
+                )));
+            }
             Ok(RtrPdu::Ipv4Prefix {
                 version,
                 announce,
-                record: RoaRecord {
-                    prefix: NetAddr::V4(net),
-                    max_len,
-                    asn,
-                },
+                record,
             })
         }
         PDU_IPV6_PREFIX if body.len() == 24 => {
@@ -271,14 +303,20 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, Rt
             let net = Ipv6Net::new(ip, plen)
                 .map_err(|e| RtrError::Malformed(e.to_string()))?
                 .trunc();
+            let record = RoaRecord {
+                prefix: NetAddr::V6(net),
+                max_len,
+                asn,
+            };
+            if !record.has_valid_bounds() {
+                return Err(RtrError::Malformed(format!(
+                    "invalid IPv6 VRP max_len {max_len} for /{plen}"
+                )));
+            }
             Ok(RtrPdu::Ipv6Prefix {
                 version,
                 announce,
-                record: RoaRecord {
-                    prefix: NetAddr::V6(net),
-                    max_len,
-                    asn,
-                },
+                record,
             })
         }
         PDU_END_OF_DATA if body.len() >= 4 => {
@@ -302,6 +340,20 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, Rt
             })
         }
         PDU_CACHE_RESET => Ok(RtrPdu::CacheReset { version }),
+        PDU_ROUTER_KEY if body.len() >= 24 => {
+            let announce = (header[2] & 1) != 0;
+            let mut ski = [0u8; 20];
+            ski.copy_from_slice(&body[0..20]);
+            let asn = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
+            let spki = body[24..].to_vec();
+            Ok(RtrPdu::RouterKey {
+                version,
+                announce,
+                ski,
+                asn,
+                spki,
+            })
+        }
         PDU_ERROR_REPORT => {
             // RFC 8210 §5.10 layout after 8-byte header:
             //   [0..4]                       encap_len (u32)
@@ -363,5 +415,23 @@ mod tests {
         let mut cursor = std::io::Cursor::new(bytes);
         let decoded = read_pdu(&mut cursor).await.unwrap();
         assert_eq!(pdu, decoded);
+
+        // RFC 8210 Router Key (Type 9) roundtrip
+        let rk = RtrPdu::RouterKey {
+            version: 1,
+            announce: true,
+            ski: [0xAB; 20],
+            asn: 65001,
+            spki: vec![0x30, 0x59, 0x30, 0x13],
+        };
+        let rk_bytes = encode_pdu(&rk);
+        let mut rk_cur = std::io::Cursor::new(rk_bytes);
+        assert_eq!(read_pdu(&mut rk_cur).await.unwrap(), rk);
+
+        // Reject invalid max_len < prefix_len
+        let mut bad = encode_pdu(&pdu);
+        bad[10] = 16; // max_len=16 < plen=24
+        let mut bad_cur = std::io::Cursor::new(bad);
+        assert!(read_pdu(&mut bad_cur).await.is_err());
     }
 }

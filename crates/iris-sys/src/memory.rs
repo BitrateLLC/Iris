@@ -7,12 +7,14 @@ use async_trait::async_trait;
 use iris_types::{AddrFamily, InterfaceInfo, NetAddr};
 use tracing::debug;
 
-use crate::{KernelBackend, KernelRoute, SysError};
+use crate::{KernelBackend, KernelRoute, RTPROT_IRIS, SysError};
+
+type RouteKey = (u32, NetAddr, u8, Option<u32>);
 
 #[derive(Debug, Default)]
 pub struct MemoryKernelBackend {
     interfaces: Mutex<Vec<InterfaceInfo>>,
-    routes: Mutex<BTreeMap<(u32, NetAddr), KernelRoute>>,
+    routes: Mutex<BTreeMap<RouteKey, KernelRoute>>,
 }
 
 impl MemoryKernelBackend {
@@ -66,10 +68,14 @@ impl KernelBackend for MemoryKernelBackend {
             prefix = %route.prefix,
             dest = %route.dest,
             protocol = route.protocol,
+            metric = ?route.metric,
             "[memory-kernel] replace route"
         );
         let mut guard = self.routes.lock().expect("memory backend lock poisoned");
-        guard.insert((route.table_id, route.prefix.trunc()), route.clone());
+        guard.insert(
+            (route.table_id, route.prefix.trunc(), route.protocol, route.metric),
+            route.clone(),
+        );
         Ok(())
     }
 
@@ -77,11 +83,18 @@ impl KernelBackend for MemoryKernelBackend {
         &self,
         table_id: u32,
         prefix: NetAddr,
-        _metric: Option<u32>,
+        metric: Option<u32>,
     ) -> Result<(), SysError> {
-        debug!(table_id, %prefix, "[memory-kernel] delete route");
+        debug!(table_id, %prefix, ?metric, "[memory-kernel] delete route");
+        let pfx = prefix.trunc();
         let mut guard = self.routes.lock().expect("memory backend lock poisoned");
-        guard.remove(&(table_id, prefix.trunc()));
+        if metric.is_some() {
+            guard.remove(&(table_id, pfx, RTPROT_IRIS, metric));
+        } else {
+            guard.retain(|&(tid, p, proto, _), _| {
+                !(tid == table_id && p == pfx && proto == RTPROT_IRIS)
+            });
+        }
         Ok(())
     }
 }
