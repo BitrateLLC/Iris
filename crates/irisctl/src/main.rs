@@ -116,8 +116,24 @@ enum ShowTarget {
     },
 }
 
+#[cfg(unix)]
+fn reset_sigpipe() {
+    // P2-7: Restore default SIGPIPE behavior so `irisctl show route | head` exits cleanly
+    // instead of panicking on BrokenPipe!
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(unix)]
+    reset_sigpipe();
     let cli = Cli::parse();
 
     let Some(command) = cli.command else {

@@ -61,14 +61,23 @@ struct Reconfigurator {
     /// Config-derived control socket (None when overridden via `-s/--socket` CLI flag).
     active_control_socket: Option<String>,
     active_config: Mutex<IrisConfig>,
+    /// CFG-12: Protocols administratively disabled via `irisctl disable <name>`; persists across `configure`.
+    admin_disabled: Mutex<HashSet<String>>,
 }
 
 impl Reconfigurator {
     async fn apply_from_path(&self, path: &Path) -> Result<String> {
         let mut active = self.active_config.lock().await;
+        let disabled = self.admin_disabled.lock().await.clone();
         let cfg = IrisConfig::from_file(path)
             .with_context(|| format!("failed loading config from {}", path.display()))?;
-        let summary = apply_config(&self.daemon, &cfg, self.active_control_socket.as_deref()).await?;
+        let summary = apply_config(
+            &self.daemon,
+            &cfg,
+            self.active_control_socket.as_deref(),
+            &disabled,
+        )
+        .await?;
         *active = cfg;
         Ok(summary)
     }
@@ -92,6 +101,7 @@ impl ReconfigureHandler for Reconfigurator {
             .iter()
             .find(|p| p.name() == name)
             .ok_or_else(|| format!("protocol '{name}' not found in active config"))?;
+        self.admin_disabled.lock().await.remove(name);
         let running = self.daemon.protocol_fingerprints().await;
         if running.contains_key(name) {
             return Ok(format!("protocol '{name}' is already enabled"));
@@ -113,6 +123,7 @@ impl ReconfigureHandler for Reconfigurator {
         if !active.protocols.iter().any(|p| p.name() == name) {
             return Err(format!("protocol '{name}' not found in active config"));
         }
+        self.admin_disabled.lock().await.insert(name.to_string());
         match self.daemon.stop_protocol(name).await {
             Ok(()) => Ok(format!("disabled protocol '{name}'")),
             Err(iris_core::CoreError::ProtocolNotFound(_)) => {
@@ -129,6 +140,7 @@ impl ReconfigureHandler for Reconfigurator {
             .iter()
             .find(|p| p.name() == name)
             .ok_or_else(|| format!("protocol '{name}' not found in active config"))?;
+        self.admin_disabled.lock().await.remove(name);
         let fp = active.protocol_fingerprint(proto_cfg);
         let core_fp = active.protocol_core_fingerprint(proto_cfg);
         let proto = build_protocol(&self.daemon, &active, proto_cfg)
@@ -152,6 +164,7 @@ async fn apply_config(
     daemon: &IrisDaemon,
     cfg: &IrisConfig,
     active_control_socket: Option<&str>,
+    admin_disabled: &HashSet<String>,
 ) -> Result<String> {
     // Phase 1: Validate immutable global & table properties before mutating daemon state
     if cfg.router_id != daemon.router_id() {
@@ -199,7 +212,7 @@ async fn apply_config(
     let current = daemon.protocol_fingerprint_pairs().await;
     let mut desired_map: BTreeMap<String, (&ProtocolConfig, String, String)> = BTreeMap::new();
     for p in &cfg.protocols {
-        if p.is_disabled() {
+        if p.is_disabled() || admin_disabled.contains(p.name()) {
             continue;
         }
         let fp = cfg.protocol_fingerprint(p);
@@ -220,6 +233,9 @@ async fn apply_config(
         peer_table: Option<String>,
         in_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
         out_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
+        secondary_table: Option<String>,
+        secondary_in_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
+        secondary_out_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
         trigger_proto_reload: bool,
         new_fp: String,
         new_core_fp: String,
@@ -238,6 +254,9 @@ async fn apply_config(
             Some((_, old_core_fp)) if !old_core_fp.is_empty() && old_core_fp == new_core_fp => {
                 // Only filter definitions changed -> stage hitless channel filter swap (no session flap!)
                 let roa = Some(daemon.roa_table());
+                let mut sec_tbl = None;
+                let mut sec_in = None;
+                let mut sec_out = None;
                 let (in_f, out_f, peer_tbl, trigger_reload) = match proto_cfg {
                     ProtocolConfig::Static(s) => (
                         Some(cfg.build_filter(s.import_filter.as_deref(), roa)?),
@@ -253,42 +272,54 @@ async fn apply_config(
                     ),
                     ProtocolConfig::Pipe(p) => (
                         Some(cfg.build_filter(p.import_filter.as_deref(), roa.clone())?),
-                        Some(cfg.build_filter(p.export_filter.as_deref(), roa)?),
+                        Some(cfg.build_export_filter(p.export_filter.as_deref(), roa)?),
                         Some(p.peer_table.clone()),
                         false,
                     ),
-                    ProtocolConfig::Bgp(b) => (
-                        Some(cfg.build_filter(b.import_filter.as_deref(), roa.clone())?),
-                        Some(cfg.build_filter(b.export_filter.as_deref(), roa)?),
-                        None,
-                        !b.keep_filtered,
-                    ),
+                    ProtocolConfig::Bgp(b) => {
+                        if let Some(ref st) = b.secondary_table {
+                            sec_tbl = Some(st.clone());
+                            sec_in = Some(
+                                cfg.build_filter(b.secondary_import_filter.as_deref(), roa.clone())?,
+                            );
+                            sec_out = Some(cfg.build_export_filter(
+                                b.secondary_export_filter.as_deref(),
+                                roa.clone(),
+                            )?);
+                        }
+                        (
+                            Some(cfg.build_filter(b.import_filter.as_deref(), roa.clone())?),
+                            Some(cfg.build_export_filter(b.export_filter.as_deref(), roa)?),
+                            None,
+                            !b.keep_filtered || b.secondary_keep_filtered == Some(false),
+                        )
+                    }
                     ProtocolConfig::Ospf(o) => (
                         Some(cfg.build_filter(o.import_filter.as_deref(), roa.clone())?),
                         match o.export_filter.as_deref() {
-                            Some(f) => Some(cfg.build_filter(Some(f), roa)?),
+                            Some(f) => Some(cfg.build_export_filter(Some(f), roa)?),
                             None => None,
                         },
                         None,
-                        false,
+                        true,
                     ),
                     ProtocolConfig::Aggregator(a) => (
                         Some(cfg.build_filter(a.import_filter.as_deref(), roa.clone())?),
-                        Some(cfg.build_filter(a.export_filter.as_deref(), roa)?),
+                        Some(cfg.build_export_filter(a.export_filter.as_deref(), roa)?),
                         None,
                         false,
                     ),
                     ProtocolConfig::Babel(b) => (
                         Some(cfg.build_filter(b.import_filter.as_deref(), roa.clone())?),
-                        Some(cfg.build_filter(b.export_filter.as_deref(), roa)?),
+                        Some(cfg.build_export_filter(b.export_filter.as_deref(), roa)?),
                         None,
-                        false,
+                        true,
                     ),
                     ProtocolConfig::Kernel(k) => (
                         Some(cfg.build_filter(k.import_filter.as_deref(), roa.clone())?),
-                        Some(cfg.build_filter(k.export_filter.as_deref(), roa)?),
+                        Some(cfg.build_export_filter(k.export_filter.as_deref(), roa)?),
                         None,
-                        false,
+                        k.learn,
                     ),
                     _ => (None, None, None, false),
                 };
@@ -298,6 +329,9 @@ async fn apply_config(
                     peer_table: peer_tbl,
                     in_filter: in_f,
                     out_filter: out_f,
+                    secondary_table: sec_tbl,
+                    secondary_in_filter: sec_in,
+                    secondary_out_filter: sec_out,
                     trigger_proto_reload: trigger_reload,
                     new_fp: new_fp.clone(),
                     new_core_fp: new_core_fp.clone(),
@@ -369,6 +403,18 @@ async fn apply_config(
             let _ = tbl
                 .update_channel_filters(&item.name, item.in_filter, item.out_filter)
                 .await;
+            // CFG-1: Also swap secondary IPv6/IPv4 dual-stack BGP channel filters in-place
+            if let Some(ref sec_tbl_name) = item.secondary_table
+                && let Some(sec_tbl) = daemon.get_table(sec_tbl_name).await
+            {
+                let _ = sec_tbl
+                    .update_channel_filters(
+                        format!("{}:sec", item.name),
+                        item.secondary_in_filter,
+                        item.secondary_out_filter,
+                    )
+                    .await;
+            }
         }
         daemon
             .update_protocol_fingerprints(&item.name, item.new_fp, item.new_core_fp)
@@ -438,13 +484,17 @@ async fn build_protocol(
                     preference: r.preference,
                 });
             }
-            Ok(Box::new(StaticProtocol::new(
-                s.name.clone(),
-                s.table.clone(),
-                s.preference,
-                in_filter,
-                specs,
-            )))
+            Ok(Box::new(
+                StaticProtocol::new(
+                    s.name.clone(),
+                    s.table.clone(),
+                    s.preference,
+                    in_filter,
+                    specs,
+                )
+                .with_keep_filtered(s.keep_filtered)
+                .with_import_limit(s.import_limit),
+            ))
         }
         ProtocolConfig::Direct(d) => {
             let table = daemon
@@ -465,7 +515,7 @@ async fn build_protocol(
         }
         ProtocolConfig::Pipe(p) => {
             let in_filter = cfg.build_filter(p.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_filter(p.export_filter.as_deref(), roa)?;
+            let out_filter = cfg.build_export_filter(p.export_filter.as_deref(), roa)?;
             Ok(Box::new(
                 PipeProtocol::new(
                     p.name.clone(),
@@ -483,7 +533,7 @@ async fn build_protocol(
                 .await
                 .with_context(|| format!("unknown table '{}'", b.table))?;
             let in_filter = cfg.build_filter(b.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_filter(b.export_filter.as_deref(), roa.clone())?;
+            let out_filter = cfg.build_export_filter(b.export_filter.as_deref(), roa.clone())?;
             let (secondary_family, secondary_in_filter, secondary_out_filter) =
                 if let Some(ref sec_name) = b.secondary_table {
                     let sec_tbl = daemon
@@ -491,7 +541,8 @@ async fn build_protocol(
                         .await
                         .with_context(|| format!("unknown secondary table '{sec_name}'"))?;
                     let sec_in = cfg.build_filter(b.secondary_import_filter.as_deref(), roa.clone())?;
-                    let sec_out = cfg.build_filter(b.secondary_export_filter.as_deref(), roa)?;
+                    let sec_out =
+                        cfg.build_export_filter(b.secondary_export_filter.as_deref(), roa)?;
                     (Some(sec_tbl.family()), Some(sec_in), Some(sec_out))
                 } else {
                     (None, None, None)
@@ -510,6 +561,9 @@ async fn build_protocol(
                 hold_time: b.hold_time,
                 preference: b.preference,
                 next_hop_self: b.next_hop_self,
+                next_hop_keep: b.next_hop_keep,
+                rs_client: b.rs_client,
+                enforce_first_as: b.enforce_first_as,
                 igp_table: b.igp_table.clone(),
                 rr_client: b.rr_client,
                 rr_cluster_id: b.rr_cluster_id,
@@ -526,6 +580,7 @@ async fn build_protocol(
                 local_role: b.local_role,
                 allow_local_as: b.allow_local_as,
                 graceful_shutdown: b.graceful_shutdown,
+                graceful_shutdown_auto_lp: b.graceful_shutdown_auto_lp,
                 peer_range: b
                     .peer_range
                     .as_deref()
@@ -534,6 +589,14 @@ async fn build_protocol(
                 secondary_table: b.secondary_table.clone(),
                 secondary_family,
                 secondary_local_addr: b.secondary_local_addr,
+                secondary_igp_table: b.secondary_igp_table.clone(),
+                secondary_preference: b.secondary_preference,
+                secondary_next_hop_self: b.secondary_next_hop_self,
+                secondary_next_hop_keep: b.secondary_next_hop_keep,
+                secondary_add_path_rx: b.secondary_add_path_rx,
+                secondary_add_path_tx: b.secondary_add_path_tx,
+                secondary_keep_filtered: b.secondary_keep_filtered,
+                secondary_import_limit: b.secondary_import_limit,
                 secondary_in_filter,
                 secondary_out_filter,
                 import_limit: b.import_limit,
@@ -693,12 +756,21 @@ async fn build_protocol(
                 static_roas,
             })))
         }
-        ProtocolConfig::Mrt(m) => Ok(Box::new(MrtProtocol::new(MrtConfig {
-            name: m.name.clone(),
-            table: m.table.clone(),
-            filename: PathBuf::from(&m.filename),
-            period_secs: m.period_secs,
-        }))),
+        ProtocolConfig::Mrt(m) => {
+            let inferred_as = m.local_as.or_else(|| {
+                cfg.protocols.iter().find_map(|p| match p {
+                    ProtocolConfig::Bgp(b) => Some(b.local_as),
+                    _ => None,
+                })
+            });
+            Ok(Box::new(MrtProtocol::new(MrtConfig {
+                name: m.name.clone(),
+                table: m.table.clone(),
+                filename: PathBuf::from(&m.filename),
+                period_secs: m.period_secs,
+                local_as: inferred_as,
+            })))
+        }
         ProtocolConfig::Bmp(b) => Ok(Box::new(BmpProtocol::new(BmpConfig {
             name: b.name.clone(),
             table: b.table.clone(),
@@ -708,7 +780,7 @@ async fn build_protocol(
         }))),
         ProtocolConfig::Aggregator(a) => {
             let in_filter = cfg.build_filter(a.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_filter(a.export_filter.as_deref(), roa)?;
+            let out_filter = cfg.build_export_filter(a.export_filter.as_deref(), roa)?;
             let mut summaries = Vec::with_capacity(a.summaries.len());
             for s in &a.summaries {
                 summaries.push(AggregateRule {
@@ -735,7 +807,7 @@ async fn build_protocol(
                 .await
                 .with_context(|| format!("unknown table '{}'", b.table))?;
             let in_filter = cfg.build_filter(b.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_filter(b.export_filter.as_deref(), roa)?;
+            let out_filter = cfg.build_export_filter(b.export_filter.as_deref(), roa)?;
             let peers = b
                 .peers
                 .iter()
@@ -765,19 +837,23 @@ async fn build_protocol(
                 .await
                 .with_context(|| format!("unknown table '{}'", k.table))?;
             let in_filter = cfg.build_filter(k.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_filter(k.export_filter.as_deref(), roa)?;
-            Ok(Box::new(KernelProtocol::new(
-                k.name.clone(),
-                k.table.clone(),
-                table.family(),
-                k.kernel_table,
-                k.preference,
-                k.learn,
-                k.persist,
-                k.ecmp_limit,
-                in_filter,
-                out_filter,
-            )))
+            let out_filter = cfg.build_export_filter(k.export_filter.as_deref(), roa)?;
+            Ok(Box::new(
+                KernelProtocol::new(
+                    k.name.clone(),
+                    k.table.clone(),
+                    table.family(),
+                    k.kernel_table,
+                    k.preference,
+                    k.learn,
+                    k.persist,
+                    k.ecmp_limit,
+                    in_filter,
+                    out_filter,
+                )
+                .with_metric(k.metric)
+                .with_scan_time_secs(k.scan_time_secs),
+            ))
         }
     }
 }
@@ -800,11 +876,6 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let kernel: Arc<dyn KernelBackend> = create_kernel_backend(cli.dry_run)?;
-    let daemon = Arc::new(IrisDaemon::new(cfg.router_id, kernel));
-
-    apply_config(&daemon, &cfg, None).await?;
-
     let (socket_path, active_control_socket) = match cli.socket {
         Some(cli_sock) => (cli_sock, None),
         None => (
@@ -812,18 +883,39 @@ async fn main() -> Result<()> {
             Some(cfg.control_socket.clone()),
         ),
     };
+
+    // REV-14 / P2-5: Bind control socket BEFORE starting protocols or touching kernel routes,
+    // so a duplicate irisd instance fails immediately without interfering with the running daemon!
+    let rpc_listener = iris_rpc::bind_unix_socket(&socket_path)
+        .await
+        .with_context(|| format!("failed binding control socket {}", socket_path.display()))?;
+
+    let kernel: Arc<dyn KernelBackend> = create_kernel_backend(cli.dry_run)?;
+    let daemon = Arc::new(IrisDaemon::new(cfg.router_id, kernel));
+
+    let empty_disabled = HashSet::new();
+    if let Err(err) = apply_config(&daemon, &cfg, None, &empty_disabled).await {
+        drop(rpc_listener);
+        let _ = std::fs::remove_file(&socket_path);
+        return Err(err);
+    }
+
     let reconf = Arc::new(Reconfigurator {
         daemon: Arc::clone(&daemon),
         default_config_path: cli.config.clone(),
         active_control_socket,
         active_config: Mutex::new(cfg.clone()),
+        admin_disabled: Mutex::new(HashSet::new()),
     });
 
     let rpc_daemon = Arc::clone(&daemon);
     let rpc_reconf: Arc<dyn ReconfigureHandler> = reconf.clone();
     let rpc_socket = socket_path.clone();
     let rpc_handle = tokio::spawn(async move {
-        if let Err(err) = iris_rpc::serve_unix(rpc_daemon, Some(rpc_reconf), &rpc_socket).await {
+        if let Err(err) =
+            iris_rpc::serve_unix_listener(rpc_daemon, Some(rpc_reconf), rpc_listener, &rpc_socket)
+                .await
+        {
             error!(socket = %rpc_socket.display(), error = %err, "control socket server exited");
         }
     });
@@ -887,10 +979,14 @@ async fn run_signal_loop(
                 }
                 _ = sighup.recv() => {
                     info!("received SIGHUP, reloading configuration");
-                    let path = reconf.default_config_path.clone();
-                    if let Err(err) = reconf.apply_from_path(&path).await {
-                        error!(error = %err, "SIGHUP hot-reconfigure failed, keeping active config");
-                    }
+                    // P0-5: Spawn reload off the signal loop so SIGTERM/SIGINT stays responsive
+                    let reconf_bg = Arc::clone(&reconf);
+                    tokio::spawn(async move {
+                        let path = reconf_bg.default_config_path.clone();
+                        if let Err(err) = reconf_bg.apply_from_path(&path).await {
+                            error!(error = %err, "SIGHUP hot-reconfigure failed, keeping active config");
+                        }
+                    });
                 }
             }
         }
@@ -972,13 +1068,17 @@ protocol kernel kernel4 {{
             cfg.router_id,
             Arc::new(MemoryKernelBackend::new()),
         ));
-        apply_config(&daemon, &cfg, None).await.unwrap();
+        let empty_disabled = HashSet::new();
+        apply_config(&daemon, &cfg, None, &empty_disabled)
+            .await
+            .unwrap();
 
         let reconf = Arc::new(Reconfigurator {
             daemon: Arc::clone(&daemon),
             default_config_path: conf_path.clone(),
             active_control_socket: Some(sock_path.to_string_lossy().into_owned()),
             active_config: Mutex::new(cfg.clone()),
+            admin_disabled: Mutex::new(HashSet::new()),
         });
         let rpc_d = Arc::clone(&daemon);
         let rpc_r: Arc<dyn ReconfigureHandler> = reconf.clone();

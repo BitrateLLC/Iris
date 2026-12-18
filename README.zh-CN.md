@@ -21,18 +21,18 @@ Iris 既能直接读取 BIRD2 原生配置文件（`bird.conf`，支持 `define`
 | **核心** | `crates/iris-rpc` | `sysdep/unix/io.c` | 基于 Unix socket 的 JSON RPC 协议（`irisd` <-> `irisctl`） |
 | **可执行程序** | `crates/irisd` | `bird` | 路由守护进程（`-c`、`-s`、`-p/--parse-only`、`--dry-run`、`SIGHUP` 热重载） |
 | **可执行程序** | `crates/irisctl` | `birdc` | 控制客户端与交互式 `iris>` REPL |
-| **协议** | `proto/bgp` | `proto/bgp/` | BGP-4 / MP-BGP（单会话承载 IPv4 + IPv6 双栈）、4 字节 ASN（RFC 6793）、Route Refresh / 增强型 RR（RFC 2918 / 7313）、Add-Path（RFC 7911）、扩展下一跳（RFC 8950）、BGP 角色与 OTC（RFC 9234）、优雅关闭（RFC 8326）、关闭原因通告（RFC 8203 / 9003）、GTSM（RFC 5082）、`allow local as`、被动 `neighbor range`、`Treat-as-Withdraw`（RFC 7606）、动态 BFD |
-| **协议** | `proto/ospf` | `proto/ospf/` | OSPFv2（RFC 2328）与 OSPFv3（RFC 5340）：Hello/DBD/LSR/LSU/LSAck 状态机、非抢占式 DR/BDR 选举、支持 ECMP 的 Dijkstra SPF、Type-1/2/3/4/5 LSA、ABR 汇总与 Stub 区域（含 `default cost` 和 Hello E-bit 检查）、明文认证与内置 RFC 1321 MD5 认证（带防重放）、动态 BFD |
-| **协议** | `proto/bfd` | `proto/bfd/` | BFD（RFC 5880 / 5881）：异步模式状态机、严格的报文校验、GTSM（TTL/Hop Limit 为 255）、可由 BGP 和 OSPF 动态请求会话 |
-| **协议** | `proto/babel` | `proto/babel/` | Babel（RFC 8966）：可行距离、通配撤销、按 MTU 分块、触发更新、启动时请求路由 |
-| **协议** | `proto/rpki` | `proto/rpki/` | RPKI-to-Router v0/v1（RFC 6810 / 8210）：IPv4/IPv6 VRP 与 Router Key PDU、增量更新原子生效、`roa_check` |
-| **协议** | `proto/kernel` | `sysdep/linux/netlink.c` | 与 Linux 内核 FIB 双向同步（`learn`、`persist`、`ecmp_limit`、IPv6 metric 协调） |
-| **协议** | `proto/static` | `proto/static/` | IPv4/IPv6 静态路由（`via`、`blackhole`、`unreachable`、`prohibit`、ECMP） |
-| **协议** | `proto/direct` | `proto/direct/` | 直连接口的子网路由 |
+| **协议** | `proto/bgp` | `proto/bgp/` | BGP-4 / MP-BGP（单会话承载 IPv4 + IPv6 双栈）、4 字节 ASN（RFC 6793）、Route Refresh / 增强型 RR（RFC 2918 / 7313）、Add-Path（RFC 7911）、扩展下一跳（RFC 8950）、BGP 角色与 OTC（RFC 9234）、优雅关闭（RFC 8326，支持出口打标及可选开关 `graceful_shutdown_auto_lp`）、关闭原因通告（RFC 8203 / 9003）、收发双向 GTSM（RFC 5082）、`rs client`、`next hop keep`、`allow local as`、被动 `neighbor range`、`Treat-as-Withdraw`（RFC 7606）、动态 BFD |
+| **协议** | `proto/ospf` | `proto/ospf/` | OSPFv2（RFC 2328，当前为单接口模型；多接口/多区域规划中）：Hello/DBD/LSR/LSU/LSAck 状态机、非抢占式 DR/BDR 选举、支持 ECMP 的 Dijkstra SPF、Type-1/2/3/4/5 LSA、ABR 汇总与 Stub 区域、明文与 MD5 认证、动态 BFD。*（OSPFv3 当前基于 UDP 传输，属实验性实现，暂不支持原生 IPv6 proto 89 互通）* |
+| **协议** | `proto/bfd` | `proto/bfd/` | BFD（RFC 5880 / 5881）：IPv4/IPv6 双栈异步状态机、严格的报文与会话号校验、收发双向 GTSM（TTL/Hop Limit 255）、RFC 5881 高端口发送、支持 BGP 和 OSPF 动态请求会话 |
+| **协议** | `proto/babel` | `proto/babel/` | Babel（RFC 8966）：可行距离、IHU 双向可达性验证、通配撤销、按 MTU 分块、触发更新、启动时请求路由 |
+| **协议** | `proto/rpki` | `proto/rpki/` | RPKI-to-Router v0/v1（RFC 6810 / 8210）：IPv4/IPv6 VRP 与 Router Key PDU、增量更新原子生效、O(前缀长度) 索引化 `roa_check` |
+| **协议** | `proto/kernel` | `sysdep/linux/netlink.c` | 与 Linux 内核 FIB 双向同步（独立协议号 `RTPROT_IRIS=199`、BIRD 默认 metric `32`、RFC 8950 `RTA_VIA`、`learn`、`persist`、`ecmp_limit`、接口与路由事件实时同步） |
+| **协议** | `proto/static` | `proto/static/` | IPv4/IPv6 静态路由（`via`、`blackhole`、`unreachable`、`prohibit`、ECMP、网关与接口可达性跟踪） |
+| **协议** | `proto/direct` | `proto/direct/` | 直连接口的子网路由（支持 `lo` 非回环地址与点对点对端地址） |
 | **协议** | `proto/pipe` | `proto/pipe/` | 路由表之间的路由传递（`transparent` 与 `opaque` 模式、双向过滤） |
-| **协议** | `proto/aggregator` | `proto/aggregator/` | 超网聚合与汇总路由生成 |
-| **协议** | `proto/mrt` | `proto/mrt/` | MRT Table Dump v2（RFC 6396）快照 |
-| **协议** | `proto/bmp` | `proto/bmp/` | 通过 BGP 监控协议（BMP，RFC 7854）导出遥测数据 |
+| **协议** | `proto/aggregator` | *（Iris 扩展）* | 增量式超网路由汇总与 `AS_SET` 生成*（与 BIRD2 按属性合并同前缀的 `aggregator` 语义不同）* |
+| **协议** | `proto/mrt` | `proto/mrt/` | MRT Table Dump v2（RFC 6396）快照（支持 `%Y/%m/%d/%H/%M/%S/%N` 文件名模板） |
+| **协议** | `proto/bmp` | `proto/bmp/` | BGP 监控协议（RFC 7854）BGP 路由遥测导出（带读写连接超时保护） |
 
 ---
 

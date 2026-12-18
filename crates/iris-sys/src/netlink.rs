@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::RwLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
@@ -12,7 +13,7 @@ use netlink_packet_route::address::AddressAttribute;
 use netlink_packet_route::link::{LinkAttribute, LinkFlag};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteFlag, RouteMessage, RouteNextHop, RouteNextHopFlag,
-    RouteProtocol, RouteScope, RouteType,
+    RouteProtocol, RouteScope, RouteType, RouteVia,
 };
 use netlink_packet_core::NetlinkPayload;
 use netlink_packet_route::RouteNetlinkMessage;
@@ -27,7 +28,18 @@ use crate::{KernelBackend, KernelRoute, RTPROT_IRIS, SysError};
 
 pub struct LinuxNetlinkBackend {
     handle: Handle,
+    /// REV-27: Linux RTNETLINK allows only one in-flight `NLM_F_DUMP` per socket; serialize
+    /// all dump queries across concurrent protocol tasks so callers never hit `-EBUSY`.
+    dump_lock: tokio::sync::Mutex<()>,
     ifindex_cache: RwLock<HashMap<String, u32>>,
+}
+
+fn is_transient_netlink_err(err: &str) -> bool {
+    err.contains("Device or resource busy")
+        || err.contains("EBUSY")
+        || err.contains("Interrupted")
+        || err.contains("os error 16")
+        || err.contains("os error 4")
 }
 
 impl LinuxNetlinkBackend {
@@ -38,19 +50,14 @@ impl LinuxNetlinkBackend {
         tokio::spawn(connection);
         Ok(Self {
             handle,
+            dump_lock: tokio::sync::Mutex::new(()),
             ifindex_cache: RwLock::new(HashMap::new()),
         })
     }
 
+    /// Resolves an interface name to its live kernel `ifindex` without stale caching (KRT-9).
     async fn resolve_ifindex(&self, name: &str) -> Result<u32, SysError> {
-        if let Some(&idx) = self
-            .ifindex_cache
-            .read()
-            .expect("ifindex cache poisoned")
-            .get(name)
-        {
-            return Ok(idx);
-        }
+        let _guard = self.dump_lock.lock().await;
         let mut links = self
             .handle
             .link()
@@ -69,11 +76,16 @@ impl LinuxNetlinkBackend {
                 .insert(name.to_string(), idx);
             Ok(idx)
         } else {
+            self.ifindex_cache
+                .write()
+                .expect("ifindex cache poisoned")
+                .remove(name);
             Err(SysError::InterfaceNotFound(name.to_string()))
         }
     }
 
-    async fn ifindex_name_map(&self) -> Result<HashMap<u32, String>, SysError> {
+    /// Caller must hold `self.dump_lock`.
+    async fn ifindex_name_map_locked(&self) -> Result<HashMap<u32, String>, SysError> {
         let mut map = HashMap::new();
         let mut rev = HashMap::new();
         let mut links = self.handle.link().get().execute();
@@ -92,6 +104,111 @@ impl LinuxNetlinkBackend {
         }
         *self.ifindex_cache.write().expect("ifindex cache poisoned") = rev;
         Ok(map)
+    }
+
+    async fn list_interfaces_once(&self) -> Result<Vec<InterfaceInfo>, SysError> {
+        let mut by_idx: HashMap<u32, InterfaceInfo> = HashMap::new();
+        let mut links = self.handle.link().get().execute();
+        while let Some(link) = links
+            .try_next()
+            .await
+            .map_err(|e| SysError::Netlink(e.to_string()))?
+        {
+            let index = link.header.index;
+            let up = link.header.flags.contains(&LinkFlag::Up);
+            let mut name = format!("if{index}");
+            let mut mtu = 1500;
+            for attr in link.attributes {
+                match attr {
+                    LinkAttribute::IfName(n) => name = n,
+                    LinkAttribute::Mtu(m) => mtu = m,
+                    _ => {}
+                }
+            }
+            by_idx.insert(
+                index,
+                InterfaceInfo {
+                    index,
+                    name,
+                    up,
+                    mtu,
+                    addrs: Vec::new(),
+                    peer_addrs: Vec::new(),
+                },
+            );
+        }
+
+        let mut addrs = self.handle.address().get().execute();
+        while let Some(addr_msg) = addrs
+            .try_next()
+            .await
+            .map_err(|e| SysError::Netlink(e.to_string()))?
+        {
+            let prefix_len = addr_msg.header.prefix_len;
+            let ifidx = addr_msg.header.index;
+            // DEV-4 / BIRD2 `sysdep/linux/netlink.c:1264`:
+            // On point-to-point interfaces (`10.1.1.1 peer 10.1.1.2/32`), IFA_LOCAL is the local IP
+            // and IFA_ADDRESS is the remote peer IP. For host-length prefixes (/32 or /128), BIRD
+            // imports the peer address (`IFA_ADDRESS`), falling back to `IFA_LOCAL` when absent.
+            let mut local_ip: Option<IpAddr> = None;
+            let mut addr_ip: Option<IpAddr> = None;
+            for attr in addr_msg.attributes {
+                match attr {
+                    AddressAttribute::Local(ip) => local_ip = Some(ip),
+                    AddressAttribute::Address(ip) => addr_ip = Some(ip),
+                    _ => {}
+                }
+            }
+            let (effective_ip, is_p2p_peer) = match (local_ip, addr_ip) {
+                (Some(loc), Some(peer))
+                    if loc != peer
+                        && ((loc.is_ipv4() && prefix_len == 32)
+                            || (loc.is_ipv6() && prefix_len == 128)) =>
+                {
+                    (Some(peer), true)
+                }
+                _ => (local_ip.or(addr_ip), false),
+            };
+            if let Some(ip) = effective_ip {
+                let net = match ip {
+                    IpAddr::V4(v4) => Ipv4Net::new(v4, prefix_len).ok().map(NetAddr::V4),
+                    IpAddr::V6(v6) => Ipv6Net::new(v6, prefix_len).ok().map(NetAddr::V6),
+                };
+                if let (Some(iface), Some(net)) = (by_idx.get_mut(&ifidx), net) {
+                    iface.addrs.push(net);
+                    if is_p2p_peer {
+                        iface.peer_addrs.push(net);
+                    }
+                }
+            }
+        }
+
+        Ok(by_idx.into_values().collect())
+    }
+
+    async fn list_routes_once(
+        &self,
+        family: AddrFamily,
+        table_id: u32,
+    ) -> Result<Vec<KernelRoute>, SysError> {
+        let ifnames = self.ifindex_name_map_locked().await?;
+        let ip_ver = match family {
+            AddrFamily::Ipv4 => IpVersion::V4,
+            AddrFamily::Ipv6 => IpVersion::V6,
+        };
+
+        let mut routes = Vec::new();
+        let mut stream = self.handle.route().get(ip_ver).execute();
+        while let Some(msg) = stream
+            .try_next()
+            .await
+            .map_err(|e| SysError::Netlink(e.to_string()))?
+        {
+            if let Some(parsed) = parse_route_message(&msg, family, table_id, &ifnames) {
+                routes.push(parsed);
+            }
+        }
+        Ok(routes)
     }
 
     fn subscribe_groups(
@@ -144,67 +261,22 @@ impl LinuxNetlinkBackend {
 #[async_trait]
 impl KernelBackend for LinuxNetlinkBackend {
     async fn list_interfaces(&self) -> Result<Vec<InterfaceInfo>, SysError> {
-        let mut by_idx: HashMap<u32, InterfaceInfo> = HashMap::new();
-        let mut links = self.handle.link().get().execute();
-        while let Some(link) = links
-            .try_next()
-            .await
-            .map_err(|e| SysError::Netlink(e.to_string()))?
-        {
-            let index = link.header.index;
-            let up = link.header.flags.contains(&LinkFlag::Up);
-            let mut name = format!("if{index}");
-            let mut mtu = 1500;
-            for attr in link.attributes {
-                match attr {
-                    LinkAttribute::IfName(n) => name = n,
-                    LinkAttribute::Mtu(m) => mtu = m,
-                    _ => {}
+        for attempt in 0..4u32 {
+            let res = {
+                let _guard = self.dump_lock.lock().await;
+                self.list_interfaces_once().await
+            };
+            match res {
+                Ok(v) => return Ok(v),
+                Err(SysError::Netlink(ref msg))
+                    if attempt < 3 && is_transient_netlink_err(msg) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(15 * u64::from(attempt + 1))).await;
                 }
-            }
-            by_idx.insert(
-                index,
-                InterfaceInfo {
-                    index,
-                    name,
-                    up,
-                    mtu,
-                    addrs: Vec::new(),
-                },
-            );
-        }
-
-        let mut addrs = self.handle.address().get().execute();
-        while let Some(addr_msg) = addrs
-            .try_next()
-            .await
-            .map_err(|e| SysError::Netlink(e.to_string()))?
-        {
-            let prefix_len = addr_msg.header.prefix_len;
-            let ifidx = addr_msg.header.index;
-            // On Linux P2P interfaces (WireGuard, PPP, GRE), IFA_LOCAL is the local IP while
-            // IFA_ADDRESS is the remote peer IP. Prefer IFA_LOCAL when present.
-            let mut local_ip: Option<IpAddr> = None;
-            let mut addr_ip: Option<IpAddr> = None;
-            for attr in addr_msg.attributes {
-                match attr {
-                    AddressAttribute::Local(ip) => local_ip = Some(ip),
-                    AddressAttribute::Address(ip) => addr_ip = Some(ip),
-                    _ => {}
-                }
-            }
-            if let Some(ip) = local_ip.or(addr_ip) {
-                let net = match ip {
-                    IpAddr::V4(v4) => Ipv4Net::new(v4, prefix_len).ok().map(NetAddr::V4),
-                    IpAddr::V6(v6) => Ipv6Net::new(v6, prefix_len).ok().map(NetAddr::V6),
-                };
-                if let (Some(iface), Some(net)) = (by_idx.get_mut(&ifidx), net) {
-                    iface.addrs.push(net);
-                }
+                Err(e) => return Err(e),
             }
         }
-
-        Ok(by_idx.into_values().collect())
+        unreachable!()
     }
 
     async fn list_routes(
@@ -212,24 +284,22 @@ impl KernelBackend for LinuxNetlinkBackend {
         family: AddrFamily,
         table_id: u32,
     ) -> Result<Vec<KernelRoute>, SysError> {
-        let ifnames = self.ifindex_name_map().await?;
-        let ip_ver = match family {
-            AddrFamily::Ipv4 => IpVersion::V4,
-            AddrFamily::Ipv6 => IpVersion::V6,
-        };
-
-        let mut routes = Vec::new();
-        let mut stream = self.handle.route().get(ip_ver).execute();
-        while let Some(msg) = stream
-            .try_next()
-            .await
-            .map_err(|e| SysError::Netlink(e.to_string()))?
-        {
-            if let Some(parsed) = parse_route_message(&msg, family, table_id, &ifnames) {
-                routes.push(parsed);
+        for attempt in 0..4u32 {
+            let res = {
+                let _guard = self.dump_lock.lock().await;
+                self.list_routes_once(family, table_id).await
+            };
+            match res {
+                Ok(v) => return Ok(v),
+                Err(SysError::Netlink(ref msg))
+                    if attempt < 3 && is_transient_netlink_err(msg) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(15 * u64::from(attempt + 1))).await;
+                }
+                Err(e) => return Err(e),
             }
         }
-        Ok(routes)
+        unreachable!()
     }
 
     async fn replace_route(&self, route: &KernelRoute) -> Result<(), SysError> {
@@ -269,9 +339,13 @@ impl KernelBackend for LinuxNetlinkBackend {
                                     }
                                 }
                                 Some(IpAddr::V6(gw)) => {
-                                    return Err(SysError::UnsupportedDest(format!(
-                                        "IPv6 gateway {gw} on IPv4 route requires RTA_VIA"
-                                    )));
+                                    // KRT-5: RFC 8950 IPv4 route over IPv6 nexthop via Linux RTA_VIA
+                                    req.message_mut()
+                                        .attributes
+                                        .push(RouteAttribute::Via(RouteVia::Inet6(gw)));
+                                    if nh.onlink {
+                                        req.message_mut().header.flags.push(RouteFlag::Onlink);
+                                    }
                                 }
                                 None if nh.interface.is_some() => {
                                     // Device-only route requires RT_SCOPE_LINK on Linux
@@ -304,9 +378,8 @@ impl KernelBackend for LinuxNetlinkBackend {
                                             .push(RouteAttribute::Gateway(RouteAddress::Inet(gw)));
                                     }
                                     Some(IpAddr::V6(gw)) => {
-                                        return Err(SysError::UnsupportedDest(format!(
-                                            "IPv6 gateway {gw} on IPv4 ECMP route requires RTA_VIA"
-                                        )));
+                                        rnh.attributes
+                                            .push(RouteAttribute::Via(RouteVia::Inet6(gw)));
                                     }
                                     None => {}
                                 }
@@ -488,6 +561,10 @@ fn parse_route_message(
     expected_table: u32,
     ifnames: &HashMap<u32, String>,
 ) -> Option<KernelRoute> {
+    // KRT-10: Skip policy/TOS or source-specific routes so they are never misimported as normal routes
+    if msg.header.tos != 0 || msg.header.source_prefix_length != 0 {
+        return None;
+    }
     let mut table_id = u32::from(msg.header.table);
     let mut dst_ip: Option<IpAddr> = None;
     let mut gateway: Option<IpAddr> = None;
@@ -502,6 +579,8 @@ fn parse_route_message(
             RouteAttribute::Destination(RouteAddress::Inet6(v6)) => dst_ip = Some(IpAddr::V6(*v6)),
             RouteAttribute::Gateway(RouteAddress::Inet(v4)) => gateway = Some(IpAddr::V4(*v4)),
             RouteAttribute::Gateway(RouteAddress::Inet6(v6)) => gateway = Some(IpAddr::V6(*v6)),
+            RouteAttribute::Via(RouteVia::Inet(v4)) => gateway = Some(IpAddr::V4(*v4)),
+            RouteAttribute::Via(RouteVia::Inet6(v6)) => gateway = Some(IpAddr::V6(*v6)),
             RouteAttribute::Oif(idx) => oif = Some(*idx),
             RouteAttribute::Priority(p) => metric = Some(*p),
             RouteAttribute::MultiPath(hops) => {
@@ -513,6 +592,12 @@ fn parse_route_message(
                                 hop_gw = Some(IpAddr::V4(*v4));
                             }
                             RouteAttribute::Gateway(RouteAddress::Inet6(v6)) => {
+                                hop_gw = Some(IpAddr::V6(*v6));
+                            }
+                            RouteAttribute::Via(RouteVia::Inet(v4)) => {
+                                hop_gw = Some(IpAddr::V4(*v4));
+                            }
+                            RouteAttribute::Via(RouteVia::Inet6(v6)) => {
                                 hop_gw = Some(IpAddr::V6(*v6));
                             }
                             _ => {}

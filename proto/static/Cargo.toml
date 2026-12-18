@@ -13,3 +13,6 @@ async-trait.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+iris-sys.workspace = true

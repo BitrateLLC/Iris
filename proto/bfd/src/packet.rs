@@ -20,6 +20,8 @@ pub enum BfdCodecError {
     UnsupportedMultipoint,
     #[error("my_discriminator must be non-zero")]
     ZeroMyDiscriminator,
+    #[error("BFD authentication (A flag) is not supported (BFD-6)")]
+    UnsupportedAuth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +126,10 @@ impl BfdControlPacket {
             || usize::from(length) > buf.len()
         {
             return Err(BfdCodecError::InvalidLength(length));
+        }
+        if auth_present {
+            // BFD-6 / RFC 5880 §6.8.6: Reject authenticated packets when auth is not configured/supported
+            return Err(BfdCodecError::UnsupportedAuth);
         }
         let my_discriminator = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
         if my_discriminator == 0 {

@@ -14,22 +14,42 @@ use async_trait::async_trait;
 use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_filter::RouteFilter;
 use iris_rib::{ChannelConfig, ExportMode, RouteEvent};
-use iris_sys::{KernelRoute, RTPROT_IRIS};
+use iris_sys::{KRT_DEFAULT_METRIC, KernelRoute, RTPROT_IRIS};
 use iris_types::{
-    AddrFamily, NetAddr, ProtoClass, RouteAttrs, RouteEntry, RouteSource, RouteSourceId,
+    AddrFamily, NetAddr, ProtoClass, RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-const DEFAULT_SCAN_SECS: u64 = 30;
+const DEFAULT_SCAN_SECS: u64 = 20;
 /// Linux kernel default IPv6 user route priority (`IP6_RT_PRIO_USER = 1024`) when RTA_PRIORITY is unset.
 const IPV6_DEFAULT_METRIC: u32 = 1024;
 /// Linux `RTPROT_KERNEL` (2) connected routes managed by `direct`, never learned as foreign kernel routes.
 const RTPROT_KERNEL: u8 = 2;
 
+/// KRT-1: Linux omits `RTA_PRIORITY` when IPv4 metric is 0, and defaults IPv6 metric to 1024.
 fn metrics_match(family: AddrFamily, actual: Option<u32>, expected: Option<u32>) -> bool {
-    actual == expected
-        || (family == AddrFamily::Ipv6 && expected.is_none() && actual == Some(IPV6_DEFAULT_METRIC))
+    let norm = |m: Option<u32>| match (family, m) {
+        (AddrFamily::Ipv4, None) => 0,
+        (AddrFamily::Ipv6, None) => IPV6_DEFAULT_METRIC,
+        (_, Some(v)) => v,
+    };
+    norm(actual) == norm(expected)
+}
+
+/// KRT-2: When comparing expected static/BGP nexthops against kernel readback, Linux automatically
+/// resolves `oif` even when the route was installed with only `gateway` (`interface: None`).
+fn dests_match(actual: &RouteDest, expected: &RouteDest) -> bool {
+    match (actual, expected) {
+        (RouteDest::Unicast(a), RouteDest::Unicast(e)) if a.len() == e.len() => {
+            a.iter().zip(e.iter()).all(|(ah, eh)| {
+                ah.gateway == eh.gateway
+                    && ah.weight == eh.weight
+                    && (eh.interface.is_none() || ah.interface == eh.interface)
+            })
+        }
+        _ => actual == expected,
+    }
 }
 
 fn needs_delete_before_replace(prefix: NetAddr, prev: &KernelRoute, next: &KernelRoute) -> bool {
@@ -58,6 +78,8 @@ pub struct KernelProtocol {
     family: AddrFamily,
     kernel_table: u32,
     preference: u16,
+    metric: u32,
+    scan_time_secs: u64,
     learn: bool,
     persist: bool,
     ecmp_limit: Option<usize>,
@@ -85,12 +107,24 @@ impl KernelProtocol {
             family,
             kernel_table,
             preference,
+            metric: KRT_DEFAULT_METRIC,
+            scan_time_secs: DEFAULT_SCAN_SECS,
             learn,
             persist,
             ecmp_limit,
             in_filter,
             out_filter,
         }
+    }
+
+    pub fn with_metric(mut self, metric: u32) -> Self {
+        self.metric = metric;
+        self
+    }
+
+    pub fn with_scan_time_secs(mut self, secs: u64) -> Self {
+        self.scan_time_secs = secs.max(1);
+        self
     }
 
     /// Scans the OS routing table: imports foreign routes (when `learn = true`), reconciles
@@ -144,7 +178,7 @@ impl KernelProtocol {
                     let mut stale_to_delete = Vec::new();
                     for actual in actuals {
                         if !exact_match
-                            && actual.dest == expected.dest
+                            && dests_match(&actual.dest, &expected.dest)
                             && metrics_match(pfx.family(), actual.metric, expected.metric)
                         {
                             exact_match = true;
@@ -240,15 +274,22 @@ impl Protocol for KernelProtocol {
             }
         }
 
-        let mut scan_tick = tokio::time::interval(Duration::from_secs(DEFAULT_SCAN_SECS));
+        let mut scan_tick = tokio::time::interval(Duration::from_secs(self.scan_time_secs));
         scan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         scan_tick.tick().await;
 
         let mut rt_events = ctx.kernel.subscribe_route_events();
+        let mut if_events = ctx.kernel.subscribe_interface_events();
 
         loop {
             let nl_fut = async {
                 match rt_events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending::<Option<()>>().await,
+                }
+            };
+            let if_fut = async {
+                match if_events.as_mut() {
                     Some(rx) => rx.recv().await,
                     None => std::future::pending::<Option<()>>().await,
                 }
@@ -265,11 +306,21 @@ impl Protocol for KernelProtocol {
                         if let Some(ref mut rx) = rt_events {
                             while rx.try_recv().is_ok() {}
                         }
-                        if self.learn {
-                            let _ = self.scan_and_reconcile(&ctx, &installed, initial_feed_done).await;
-                        }
+                        // KRT-8: Always reconcile on kernel route events (even with learn=false)
+                        // so routes flushed by an interface flap are re-installed immediately.
+                        let _ = self.scan_and_reconcile(&ctx, &installed, initial_feed_done).await;
                     } else {
                         rt_events = None;
+                    }
+                }
+                ev = if_fut => {
+                    if ev.is_some() {
+                        if let Some(ref mut rx) = if_events {
+                            while rx.try_recv().is_ok() {}
+                        }
+                        let _ = self.scan_and_reconcile(&ctx, &installed, initial_feed_done).await;
+                    } else {
+                        if_events = None;
                     }
                 }
                 _ = scan_tick.tick() => {
@@ -295,8 +346,11 @@ impl Protocol for KernelProtocol {
                         }
                         RouteEvent::RouteChanged { prefix, new, .. } => {
                             match new {
-                                Some(route) if route.attrs.source == RouteSource::Kernel => {
-                                    // Optimal route reverted to a learned kernel route: remove our RTPROT_IRIS copy!
+                                // KRT-7: Only suppress exporting routes learned by THIS kernel
+                                // protocol instance (`bird/sysdep/unix/krt.c:942`), allowing
+                                // cross-table export between distinct kernel protocols.
+                                Some(route) if route.source.proto_name == self.name => {
+                                    // Optimal route reverted to our own learned kernel route: remove our RTPROT_IRIS copy!
                                     if let Some(prev) = installed.remove(&prefix)
                                         && let Err(err) = ctx
                                             .kernel
@@ -307,12 +361,15 @@ impl Protocol for KernelProtocol {
                                         }
                                 }
                                 Some(route) => {
+                                    // P0-1 / KRT-6: Use fixed configured kernel metric (default 32,
+                                    // matching BIRD2) so Iris routes never overwrite `proto kernel`
+                                    // metric-0 connected routes and never flap on IGP cost changes.
                                     let kroute = KernelRoute {
                                         table_id: self.kernel_table,
                                         prefix,
                                         dest: route.attrs.dest.clone(),
                                         protocol: RTPROT_IRIS,
-                                        metric: route.attrs.igp_metric,
+                                        metric: Some(self.metric),
                                     };
                                     // Linux treats (prefix, priority) as distinct keys: delete old route if metric
                                     // or IPv6 route type / ECMP shape changed.
@@ -323,14 +380,13 @@ impl Protocol for KernelProtocol {
                                                 .delete_route(self.kernel_table, prefix, prev.metric)
                                                 .await;
                                         }
-                                    match ctx.kernel.replace_route(&kroute).await {
-                                        Ok(()) => {
-                                            installed.insert(prefix, kroute);
-                                        }
-                                        Err(err) => {
-                                            warn!(protocol = %self.name, %prefix, error = %err, "failed installing route into kernel");
-                                        }
+                                    // KRT-4: Track desired state even if initial netlink call fails
+                                    // transiently so periodic/event reconciliation installs the latest
+                                    // route instead of reverting to an older cached entry.
+                                    if let Err(err) = ctx.kernel.replace_route(&kroute).await {
+                                        warn!(protocol = %self.name, %prefix, error = %err, "failed installing route into kernel (will retry on reconcile)");
                                     }
+                                    installed.insert(prefix, kroute);
                                 }
                                 None => {
                                     if let Some(prev) = installed.remove(&prefix)

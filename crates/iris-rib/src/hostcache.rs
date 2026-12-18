@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use iris_types::{NetAddr, Nexthop, RouteDest, RouteEntry, RouteSource};
+use iris_types::{ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, RouteDest, RouteEntry, RouteSource};
 use serde::{Deserialize, Serialize};
 
 use crate::trie::PrefixTrie;
@@ -31,6 +31,10 @@ pub struct HostEntry {
 #[derive(Debug, Default)]
 pub struct HostCache {
     entries: HashMap<IpAddr, HostEntry>,
+    /// RIB-5: Secondary index from visited host IPs (`/32` or `/128`) -> affected cache keys.
+    ip_index: PrefixTrie<Vec<IpAddr>>,
+    /// RIB-5: Secondary index from resolved prefixes -> affected cache keys.
+    prefix_index: HashMap<NetAddr, Vec<IpAddr>>,
 }
 
 impl HostCache {
@@ -46,17 +50,82 @@ impl HostCache {
         self.entries.is_empty()
     }
 
-    /// Invalidates every cached entry whose multi-hop resolution chain could be affected by `changed`.
-    pub fn invalidate_prefix(&mut self, changed: NetAddr) {
-        self.entries.retain(|_, entry| {
-            let covers_any_ip = entry.visited_ips.iter().any(|ip| changed.contains_ip(*ip));
-            let matches_any_prefix = entry.resolving_prefixes.contains(&changed);
-            !covers_any_ip && !matches_any_prefix
-        });
+    fn host_net(ip: IpAddr) -> NetAddr {
+        match ip {
+            IpAddr::V4(v4) => NetAddr::V4(ipnet::Ipv4Net::new(v4, 32).expect("valid /32")),
+            IpAddr::V6(v6) => NetAddr::V6(ipnet::Ipv6Net::new(v6, 128).expect("valid /128")),
+        }
+    }
+
+    fn index_entry(&mut self, target: IpAddr, entry: &HostEntry) {
+        for &ip in &entry.visited_ips {
+            let bucket = self.ip_index.entry_or_default(Self::host_net(ip));
+            if !bucket.contains(&target) {
+                bucket.push(target);
+            }
+        }
+        for &pfx in &entry.resolving_prefixes {
+            let bucket = self.prefix_index.entry(pfx).or_default();
+            if !bucket.contains(&target) {
+                bucket.push(target);
+            }
+        }
+    }
+
+    fn remove_entry_indices(&mut self, target: IpAddr, entry: &HostEntry) {
+        for &ip in &entry.visited_ips {
+            let hnet = Self::host_net(ip);
+            let remove_node = if let Some(bucket) = self.ip_index.get_mut(&hnet) {
+                bucket.retain(|&t| t != target);
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_node {
+                self.ip_index.remove(&hnet);
+            }
+        }
+        for &pfx in &entry.resolving_prefixes {
+            let remove_key = if let Some(bucket) = self.prefix_index.get_mut(&pfx) {
+                bucket.retain(|&t| t != target);
+                bucket.is_empty()
+            } else {
+                false
+            };
+            if remove_key {
+                self.prefix_index.remove(&pfx);
+            }
+        }
+    }
+
+    /// Invalidates only cached entries whose multi-hop resolution chain could be affected by `changed` (RIB-5).
+    /// Returns `true` if at least one cached host entry was invalidated (used by BGP NHU, REV-4).
+    pub fn invalidate_prefix(&mut self, changed: NetAddr) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let changed = changed.trunc();
+        let mut to_invalidate: Vec<IpAddr> = Vec::new();
+        if let Some(targets) = self.prefix_index.get(&changed) {
+            to_invalidate.extend(targets.iter().copied());
+        }
+        for (_, targets) in self.ip_index.iter_in_prefix(changed) {
+            to_invalidate.extend(targets.iter().copied());
+        }
+        let mut invalidated = false;
+        for target in to_invalidate {
+            if let Some(entry) = self.entries.remove(&target) {
+                self.remove_entry_indices(target, &entry);
+                invalidated = true;
+            }
+        }
+        invalidated
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.ip_index = PrefixTrie::new();
+        self.prefix_index.clear();
     }
 
     /// Resolves `target` recursively against `trie`, caching and returning the result.
@@ -86,6 +155,7 @@ impl HostCache {
             return cached.clone();
         }
         let resolved = resolve_recursive_generic(target, trie, &extract_best);
+        self.index_entry(target, &resolved);
         self.entries.insert(target, resolved.clone());
         resolved
     }
@@ -178,6 +248,29 @@ fn resolve_branch<T, E>(
         return;
     };
 
+    // RIB-3 + REV-4 / BIRD2:
+    // - Never resolve through a route that is ITSELF recursive (e.g. iBGP or recursive multihop BGP),
+    //   and never chain BGP -> BGP at depth > 0.
+    // - DO allow resolving a multihop BGP next-hop through a non-recursive direct eBGP route
+    //   (e.g. eBGP learning remote loopback /32, then running multihop BGP over it — REV-4)!
+    // - Always reject our own local interface address (`Direct` with `from == Some(cur_ip)`).
+    if best.attrs.source == RouteSource::Bgp {
+        let is_direct_ebgp = depth == 0
+            && best.attrs.igp_metric.is_none()
+            && matches!(
+                best.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
+                Some(ExtAttrValue::Bool(true))
+            );
+        if !is_direct_ebgp {
+            path_visited.remove(&cur_ip);
+            return;
+        }
+    }
+    if best.attrs.source == RouteSource::Direct && best.attrs.from == Some(cur_ip) {
+        path_visited.remove(&cur_ip);
+        return;
+    }
+
     let next_metric = acc_metric.saturating_add(best.attrs.igp_metric.unwrap_or(0));
 
     match &best.attrs.dest {
@@ -210,6 +303,10 @@ fn resolve_branch<T, E>(
 
                 // Case 3: Indirect gateway -> recurse (preserving IGP ECMP across all `nhs`)
                 if let Some(next_gw) = nh.gateway {
+                    let before_len = out_nhs.len();
+                    let had_route = trie
+                        .longest_prefix_match_matching(next_gw, |b| extract_best(b).is_some())
+                        .is_some();
                     resolve_branch(
                         next_gw,
                         depth + 1,
@@ -223,6 +320,20 @@ fn resolve_branch<T, E>(
                         best_metric,
                         special_dest,
                     );
+                    // REV-4: A non-recursive direct eBGP route's gateway is already on a directly
+                    // connected link; if `protocol direct` isn't populating the link subnet into
+                    // the RIB, fall back to the direct eBGP gateway itself.
+                    if out_nhs.len() == before_len
+                        && !had_route
+                        && best.attrs.source == RouteSource::Bgp
+                        && best.attrs.igp_metric.is_none()
+                        && matches!(
+                            best.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
+                            Some(ExtAttrValue::Bool(true))
+                        )
+                    {
+                        record_resolved_hop(nh.clone(), next_metric, out_nhs, best_metric);
+                    }
                 }
             }
         }

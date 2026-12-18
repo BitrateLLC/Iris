@@ -776,16 +776,19 @@ fn decode_lsu(body: &[u8]) -> Result<Vec<Lsa>, OspfCodecError> {
             return Err(OspfCodecError::Malformed("LSU LSA body truncated".into()));
         }
         let full_lsa_slice = &body[pos..pos + lsa_len];
-        if !lsa_verify_fletcher16(full_lsa_slice) {
-            return Err(OspfCodecError::Malformed("LSA Fletcher-16 checksum invalid".into()));
-        }
         let lsa_body_slice = &body[pos + LSA_HEADER_LEN..pos + lsa_len];
         pos += lsa_len;
+
+        // OSPF-10 / RFC 2328: Skip an individual LSA with bad checksum or malformed body
+        // instead of discarding the entire LSU packet!
+        if !lsa_verify_fletcher16(full_lsa_slice) {
+            continue;
+        }
 
         match hdr.lsa_type {
             LSA_TYPE_ROUTER => {
                 if lsa_body_slice.len() < 4 {
-                    return Err(OspfCodecError::Malformed("Router-LSA too short".into()));
+                    continue;
                 }
                 let flags = lsa_body_slice[0];
                 let num_links = usize::from(u16::from_be_bytes([
@@ -794,9 +797,11 @@ fn decode_lsu(body: &[u8]) -> Result<Vec<Lsa>, OspfCodecError> {
                 ]));
                 let mut lpos = 4;
                 let mut links = Vec::with_capacity(num_links);
+                let mut bad_link = false;
                 for _ in 0..num_links {
                     if lpos + 12 > lsa_body_slice.len() {
-                        return Err(OspfCodecError::Malformed("Router-LSA link truncated".into()));
+                        bad_link = true;
+                        break;
                     }
                     let link_id = Ipv4Addr::new(
                         lsa_body_slice[lpos],
@@ -822,6 +827,9 @@ fn decode_lsu(body: &[u8]) -> Result<Vec<Lsa>, OspfCodecError> {
                         metric,
                     });
                 }
+                if bad_link {
+                    continue;
+                }
                 lsas.push(Lsa {
                     header: hdr,
                     body: LsaBody::Router { flags, links },
@@ -829,7 +837,7 @@ fn decode_lsu(body: &[u8]) -> Result<Vec<Lsa>, OspfCodecError> {
             }
             LSA_TYPE_NETWORK => {
                 if lsa_body_slice.len() < 4 || !(lsa_body_slice.len() - 4).is_multiple_of(4) {
-                    return Err(OspfCodecError::Malformed("Network-LSA invalid len".into()));
+                    continue;
                 }
                 let mask = Ipv4Addr::new(
                     lsa_body_slice[0],
@@ -851,7 +859,7 @@ fn decode_lsu(body: &[u8]) -> Result<Vec<Lsa>, OspfCodecError> {
             }
             LSA_TYPE_SUMMARY_NET | LSA_TYPE_SUMMARY_ASBR => {
                 if lsa_body_slice.len() < 8 {
-                    return Err(OspfCodecError::Malformed("Summary-LSA too short".into()));
+                    continue;
                 }
                 let network_mask = Ipv4Addr::new(
                     lsa_body_slice[0],
@@ -875,7 +883,7 @@ fn decode_lsu(body: &[u8]) -> Result<Vec<Lsa>, OspfCodecError> {
             }
             LSA_TYPE_AS_EXTERNAL => {
                 if lsa_body_slice.len() < 16 {
-                    return Err(OspfCodecError::Malformed("AS-External-LSA too short".into()));
+                    continue;
                 }
                 let network_mask = Ipv4Addr::new(
                     lsa_body_slice[0],

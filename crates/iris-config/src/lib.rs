@@ -9,9 +9,11 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use ipnet::{Ipv4Net, Ipv6Net};
-use iris_filter::{AcceptAllFilter, DslFilter, FilterAction, FilterRule, RouteFilter, RuleFilter};
+use iris_filter::{
+    AcceptAllFilter, DslFilter, FilterAction, FilterRule, RejectAllFilter, RouteFilter, RuleFilter,
+};
 use iris_rib::ChannelLimit;
-use iris_sys::RT_TABLE_MAIN;
+use iris_sys::{KRT_DEFAULT_METRIC, RT_TABLE_MAIN};
 use iris_types::{AddrFamily, BgpRole, NetAddr, Nexthop, RoaRecord, RoaTable, RouteDest, RouteSource};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -77,7 +79,8 @@ pub struct FilterConfig {
 }
 
 fn default_filter_action() -> FilterAction {
-    FilterAction::Accept
+    // P2-19: Match BIRD2 default action (reject when no rule matches)
+    FilterAction::Reject
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +244,9 @@ pub struct StaticProtoConfig {
     pub disabled: bool,
     #[serde(default = "default_static_pref")]
     pub preference: u16,
+    #[serde(default)]
+    pub keep_filtered: bool,
+    pub import_limit: Option<ChannelLimit>,
     pub import_filter: Option<String>,
     #[serde(default)]
     pub routes: Vec<StaticRouteConfig>,
@@ -251,10 +257,27 @@ fn default_static_pref() -> u16 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StaticNexthopConfig {
+    pub nexthop: Option<IpAddr>,
+    pub interface: Option<String>,
+    #[serde(default = "default_weight")]
+    pub weight: u8,
+    #[serde(default)]
+    pub onlink: bool,
+}
+
+fn default_weight() -> u8 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StaticRouteConfig {
     pub prefix: String,
     pub nexthop: Option<IpAddr>,
     pub interface: Option<String>,
+    /// Optional ECMP/rich nexthop list (`via A via B dev "eth0" onlink weight 2`, CFG-4).
+    #[serde(default)]
+    pub nexthops: Vec<StaticNexthopConfig>,
     /// Optional special destination: `blackhole`, `unreachable`, `prohibit`.
     pub dest: Option<String>,
     pub preference: Option<u16>,
@@ -265,6 +288,21 @@ impl StaticRouteConfig {
         let prefix = NetAddr::from_str(&self.prefix).map_err(|e| {
             ConfigError::Validation(format!("invalid static prefix '{}': {e}", self.prefix))
         })?;
+        // CFG-15: Reject non-zero host bits (e.g. `10.0.0.1/24`), matching BIRD2
+        let has_host_bits = if let Ok(v4) = Ipv4Net::from_str(&self.prefix) {
+            v4.addr() != v4.network()
+        } else if let Ok(v6) = Ipv6Net::from_str(&self.prefix) {
+            v6.addr() != v6.network()
+        } else {
+            false
+        };
+        if has_host_bits {
+            return Err(ConfigError::Validation(format!(
+                "static prefix '{}' has non-zero host bits (did you mean '{}'?)",
+                self.prefix,
+                prefix.trunc()
+            )));
+        }
 
         let dest = match self.dest.as_deref() {
             Some("blackhole") => RouteDest::Blackhole,
@@ -277,18 +315,37 @@ impl StaticRouteConfig {
                 )));
             }
             None => {
-                if self.nexthop.is_none() && self.interface.is_none() {
-                    return Err(ConfigError::Validation(format!(
-                        "static route {} must specify nexthop, interface, or dest",
-                        self.prefix
-                    )));
+                if !self.nexthops.is_empty() {
+                    let mut nhs = Vec::with_capacity(self.nexthops.len());
+                    for nh in &self.nexthops {
+                        if nh.nexthop.is_none() && nh.interface.is_none() {
+                            return Err(ConfigError::Validation(format!(
+                                "static route {} nexthop must specify gateway or interface",
+                                self.prefix
+                            )));
+                        }
+                        nhs.push(Nexthop {
+                            gateway: nh.nexthop,
+                            interface: nh.interface.clone(),
+                            weight: nh.weight.max(1),
+                            onlink: nh.onlink,
+                        });
+                    }
+                    RouteDest::Unicast(nhs)
+                } else {
+                    if self.nexthop.is_none() && self.interface.is_none() {
+                        return Err(ConfigError::Validation(format!(
+                            "static route {} must specify nexthop, interface, or dest",
+                            self.prefix
+                        )));
+                    }
+                    RouteDest::Unicast(vec![Nexthop {
+                        gateway: self.nexthop,
+                        interface: self.interface.clone(),
+                        weight: 1,
+                        onlink: false,
+                    }])
                 }
-                RouteDest::Unicast(vec![Nexthop {
-                    gateway: self.nexthop,
-                    interface: self.interface.clone(),
-                    weight: 1,
-                    onlink: false,
-                }])
             }
         };
 
@@ -322,7 +379,9 @@ fn default_scan_interval_secs() -> u64 {
 }
 
 fn default_direct_exclude() -> Vec<String> {
-    vec!["lo".to_string()]
+    // DEV-3: Do NOT exclude `lo` by default; BIRD2 imports non-127/8 loopback addresses on `lo`
+    // while `iris-proto-direct` skips `127.0.0.0/8` and `::1/128`.
+    Vec::new()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +419,15 @@ pub struct BgpProtoConfig {
     pub preference: u16,
     #[serde(default)]
     pub next_hop_self: bool,
+    /// Keep original NEXT_HOP on export (BIRD2 `next hop keep`).
+    #[serde(default)]
+    pub next_hop_keep: bool,
+    /// Route Server client mode (BIRD2 `rs client`, implies `next_hop_keep`, no own AS prepend).
+    #[serde(default)]
+    pub rs_client: bool,
+    /// Enforce first AS in eBGP AS_PATH matches peer AS (BIRD2 `enforce first as`, default false — BGP-1).
+    #[serde(default)]
+    pub enforce_first_as: bool,
     pub igp_table: Option<String>,
     #[serde(default)]
     pub rr_client: bool,
@@ -390,11 +458,22 @@ pub struct BgpProtoConfig {
     /// RFC 8326 Graceful Shutdown: tag exported routes with `(65535, 0)`.
     #[serde(default)]
     pub graceful_shutdown: bool,
+    /// Opt-in automatic `LOCAL_PREF = 0` on ingress when `(65535, 0)` is received (default false, matching BIRD2 — BGP-18).
+    #[serde(default)]
+    pub graceful_shutdown_auto_lp: bool,
     /// Optional CIDR range for dynamic passive BGP peering (`neighbor range <prefix>`).
     pub peer_range: Option<String>,
     /// Optional secondary routing table for dual-stack single-session MP-BGP (e.g. `master6`).
     pub secondary_table: Option<String>,
     pub secondary_local_addr: Option<IpAddr>,
+    pub secondary_igp_table: Option<String>,
+    pub secondary_preference: Option<u16>,
+    pub secondary_next_hop_self: Option<bool>,
+    pub secondary_next_hop_keep: Option<bool>,
+    pub secondary_add_path_rx: Option<bool>,
+    pub secondary_add_path_tx: Option<bool>,
+    pub secondary_keep_filtered: Option<bool>,
+    pub secondary_import_limit: Option<ChannelLimit>,
     pub secondary_import_filter: Option<String>,
     pub secondary_export_filter: Option<String>,
     pub import_limit: Option<ChannelLimit>,
@@ -482,6 +561,8 @@ pub struct OspfProtoConfig {
     pub preference: u16,
     #[serde(default = "default_ospf_priority")]
     pub router_priority: u8,
+    #[serde(default = "default_ospf_cost")]
+    pub interface_cost: u16,
     #[serde(default)]
     pub broadcast: bool,
     /// Optional explicit broadcast subnet mask (e.g. `255.255.254.0`); if omitted, allows any non-zero mask.
@@ -623,6 +704,9 @@ pub struct MrtProtoConfig {
     pub filename: String,
     #[serde(default = "default_mrt_period")]
     pub period_secs: u64,
+    /// Optional local ASN reported for iBGP peers in MRT PEER_INDEX_TABLE (REV-19).
+    #[serde(default)]
+    pub local_as: Option<u32>,
 }
 
 fn default_mrt_period() -> u64 {
@@ -737,6 +821,12 @@ pub struct KernelProtoConfig {
     pub kernel_table: u32,
     #[serde(default = "default_kernel_pref")]
     pub preference: u16,
+    /// Fixed Linux route metric (`RTA_PRIORITY`), defaulting to 32 like BIRD2 (P0-1 / KRT-6).
+    #[serde(default = "default_kernel_metric")]
+    pub metric: u32,
+    /// Periodic kernel table scan interval in seconds (`scan time`).
+    #[serde(default = "default_kernel_scan_time")]
+    pub scan_time_secs: u64,
     #[serde(default)]
     pub learn: bool,
     /// Keep Iris routes in the Linux kernel when shutting down.
@@ -746,6 +836,14 @@ pub struct KernelProtoConfig {
     pub ecmp_limit: Option<usize>,
     pub import_filter: Option<String>,
     pub export_filter: Option<String>,
+}
+
+fn default_kernel_metric() -> u32 {
+    KRT_DEFAULT_METRIC
+}
+
+fn default_kernel_scan_time() -> u64 {
+    20
 }
 
 fn default_kernel_table() -> u32 {
@@ -830,6 +928,7 @@ impl IrisConfig {
         }
 
         let mut proto_names = HashSet::new();
+        let mut kernel_tables_used: HashSet<(AddrFamily, u32)> = HashSet::new();
         for p in &self.protocols {
             if !proto_names.insert(p.name()) {
                 return Err(ConfigError::Validation(format!(
@@ -891,6 +990,36 @@ impl IrisConfig {
                             bgp.name
                         )));
                     }
+                    // P0-2 / BIRD2 `proto/bgp/bgp.c:3002,3009`: eBGP requires explicit import & export policies
+                    let is_ebgp = bgp.peer_as != 0 && bgp.local_as != bgp.peer_as;
+                    if is_ebgp {
+                        if bgp.import_filter.is_none() {
+                            return Err(ConfigError::Validation(format!(
+                                "bgp '{}' (eBGP) requires explicit import policy (P0-2)",
+                                bgp.name
+                            )));
+                        }
+                        if bgp.export_filter.is_none() {
+                            return Err(ConfigError::Validation(format!(
+                                "bgp '{}' (eBGP) requires explicit export policy (P0-2)",
+                                bgp.name
+                            )));
+                        }
+                        if bgp.secondary_table.is_some() {
+                            if bgp.secondary_import_filter.is_none() {
+                                return Err(ConfigError::Validation(format!(
+                                    "bgp '{}' (eBGP) secondary channel requires explicit import policy",
+                                    bgp.name
+                                )));
+                            }
+                            if bgp.secondary_export_filter.is_none() {
+                                return Err(ConfigError::Validation(format!(
+                                    "bgp '{}' (eBGP) secondary channel requires explicit export policy",
+                                    bgp.name
+                                )));
+                            }
+                        }
+                    }
                     if let Some(ref rng) = bgp.peer_range {
                         NetAddr::from_str(rng).map_err(|e| {
                             ConfigError::Validation(format!(
@@ -923,6 +1052,20 @@ impl IrisConfig {
                                 "bgp '{}' secondary_table '{sec_tbl}' must have opposite address family from '{}'",
                                 bgp.name, bgp.table
                             )));
+                        }
+                        if let Some(ref sec_igp) = bgp.secondary_igp_table {
+                            let Some(&igp_fam) = table_families.get(sec_igp.as_str()) else {
+                                return Err(ConfigError::Validation(format!(
+                                    "bgp '{}' references unknown secondary_igp_table '{sec_igp}'",
+                                    bgp.name
+                                )));
+                            };
+                            if igp_fam != sec_fam {
+                                return Err(ConfigError::Validation(format!(
+                                    "bgp '{}' secondary_igp_table '{sec_igp}' ({igp_fam}) mismatches secondary_table '{sec_tbl}' ({sec_fam})",
+                                    bgp.name
+                                )));
+                            }
                         }
                     }
                     if let Some(ref igp) = bgp.igp_table {
@@ -968,6 +1111,12 @@ impl IrisConfig {
                         return Err(ConfigError::Validation(format!(
                             "ospf '{}' dead_interval_secs ({}) must exceed hello_interval_secs ({})",
                             ospf.name, ospf.dead_interval_secs, ospf.hello_interval_secs
+                        )));
+                    }
+                    if ospf.version == 3 && ospf.bind_addr.is_none() {
+                        return Err(ConfigError::Validation(format!(
+                            "ospf '{}' (OSPFv3) requires explicit bind_addr (UDP transport) (CFG-14)",
+                            ospf.name
                         )));
                     }
                     if ospf.bind_addr.is_none() && ospf.raw_local_ip.is_none() {
@@ -1032,12 +1181,20 @@ impl IrisConfig {
                         r.to_record()?;
                     }
                 }
+                ProtocolConfig::Kernel(k) => {
+                    // CFG-15: Reject two kernel protocols syncing the same (family, kernel_table)
+                    if !kernel_tables_used.insert((table_fam, k.kernel_table)) {
+                        return Err(ConfigError::Validation(format!(
+                            "duplicate kernel protocol '{}' for ({table_fam}, kernel table {})",
+                            k.name, k.kernel_table
+                        )));
+                    }
+                }
                 ProtocolConfig::Direct(_)
                 | ProtocolConfig::Bfd(_)
                 | ProtocolConfig::Mrt(_)
                 | ProtocolConfig::Bmp(_)
-                | ProtocolConfig::Babel(_)
-                | ProtocolConfig::Kernel(_) => {}
+                | ProtocolConfig::Babel(_) => {}
             }
         }
 
@@ -1137,14 +1294,19 @@ impl IrisConfig {
         toml::to_string(&stripped).unwrap_or_default()
     }
 
-    /// Compiles a named filter (DSL script or structured rule chain; defaults to `AcceptAllFilter`).
-    pub fn build_filter(
+    /// Compiles a named filter with an explicit fallback when `name` is `None`.
+    pub fn build_filter_with_default(
         &self,
         name: Option<&str>,
         roa_table: Option<RoaTable>,
+        default_accept: bool,
     ) -> Result<Arc<dyn RouteFilter>, ConfigError> {
         let Some(fname) = name else {
-            return Ok(Arc::new(AcceptAllFilter));
+            return Ok(if default_accept {
+                Arc::new(AcceptAllFilter)
+            } else {
+                Arc::new(RejectAllFilter)
+            });
         };
         let cfg = self
             .filters
@@ -1179,6 +1341,24 @@ impl IrisConfig {
             });
         }
         Ok(RuleFilter::new(fname, rules, cfg.default_action).into_arc())
+    }
+
+    /// Compiles an import filter (defaults to `AcceptAllFilter` when unspecified, matching BIRD2).
+    pub fn build_filter(
+        &self,
+        name: Option<&str>,
+        roa_table: Option<RoaTable>,
+    ) -> Result<Arc<dyn RouteFilter>, ConfigError> {
+        self.build_filter_with_default(name, roa_table, true)
+    }
+
+    /// Compiles an export filter (defaults to `RejectAllFilter` when unspecified, matching BIRD2 — P0-2).
+    pub fn build_export_filter(
+        &self,
+        name: Option<&str>,
+        roa_table: Option<RoaTable>,
+    ) -> Result<Arc<dyn RouteFilter>, ConfigError> {
+        self.build_filter_with_default(name, roa_table, false)
     }
 }
 
@@ -1237,6 +1417,7 @@ local_as = 65001
 peer_as = 65002
 peer_addr = "192.0.2.2"
 import_filter = "bgp_in_dsl"
+export_filter = "bgp_in_dsl"
 
 [[protocols]]
 name = "kernel4"

@@ -78,16 +78,33 @@ impl DirectProtocol {
                 if addr.family() != self.family {
                     continue;
                 }
-                // Skip IPv6 link-local (fe80::/10) routes just like BIRD's direct protocol
-                if let iris_types::NetAddr::V6(v6) = addr
-                    && (v6.network().segments()[0] & 0xffc0) == 0xfe80 {
+                // DEV-3 / BIRD2 direct protocol: skip loopback (127.0.0.0/8, ::1/128) and IPv6
+                // link-local (fe80::/10) addresses while importing non-loopback addresses on `lo`.
+                match addr {
+                    iris_types::NetAddr::V4(v4) if v4.network().is_loopback() => continue,
+                    iris_types::NetAddr::V6(v6)
+                        if v6.network().is_loopback()
+                            || (v6.network().segments()[0] & 0xffc0) == 0xfe80 =>
+                    {
                         continue;
                     }
-                let attrs = ctx.interner.intern(RouteAttrs::new(
+                    _ => {}
+                }
+                let mut raw_attrs = RouteAttrs::new(
                     self.preference,
                     RouteSource::Direct,
                     RouteDest::Unicast(vec![Nexthop::dev(iface.name.clone())]),
-                ));
+                );
+                let local_ip = match addr {
+                    iris_types::NetAddr::V4(v4) => std::net::IpAddr::V4(v4.addr()),
+                    iris_types::NetAddr::V6(v6) => std::net::IpAddr::V6(v6.addr()),
+                };
+                // REV-17: Only mark `from = Some(local_ip)` for OUR OWN local interface addresses,
+                // NOT for P2P peer addresses (`iface.peer_addrs`), so HostCache accepts P2P peers as next-hops!
+                if !iface.peer_addrs.contains(&addr) {
+                    raw_attrs.from = Some(local_ip);
+                }
+                let attrs = ctx.interner.intern(raw_attrs);
                 let entry = RouteEntry::new(
                     addr.trunc(),
                     RouteSourceId::new(self.name.clone(), u64::from(iface.index)),
@@ -261,6 +278,7 @@ mod tests {
                 up: true,
                 mtu: 65536,
                 addrs: vec![NetAddr::from_str("127.0.0.1/8").unwrap()],
+                peer_addrs: Vec::new(),
             },
             InterfaceInfo {
                 index: 2,
@@ -271,6 +289,7 @@ mod tests {
                     NetAddr::from_str("10.0.1.5/24").unwrap(),
                     NetAddr::from_str("2001:db8::5/64").unwrap(),
                 ],
+                peer_addrs: Vec::new(),
             },
             InterfaceInfo {
                 index: 3,
@@ -278,6 +297,7 @@ mod tests {
                 up: false,
                 mtu: 1500,
                 addrs: vec![NetAddr::from_str("10.0.2.5/24").unwrap()],
+                peer_addrs: Vec::new(),
             },
         ]));
 

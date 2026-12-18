@@ -535,12 +535,19 @@ impl LsdbV3 {
     pub fn install(&mut self, lsa: Lsa3) -> bool {
         let key = lsa.header.key();
         if lsa.header.age >= LSA_MAX_AGE {
+            // OSPF3-1: Only flush on MaxAge if seq_num >= existing seq_num
+            if let Some(cur) = self.lsas.get(&key)
+                && lsa_seq_cmp(lsa.header.seq_num, cur.header.seq_num) == Ordering::Less
+            {
+                return false;
+            }
             return self.lsas.remove(&key).is_some();
         }
         if let Some(cur) = self.lsas.get(&key)
-            && lsa_seq_cmp(lsa.header.seq_num, cur.header.seq_num) != Ordering::Greater {
-                return false;
-            }
+            && lsa_seq_cmp(lsa.header.seq_num, cur.header.seq_num) != Ordering::Greater
+        {
+            return false;
+        }
         self.lsas.insert(key, lsa);
         true
     }
@@ -603,6 +610,19 @@ pub fn compute_ospfv3_spf(
                         continue;
                     }
                     let next_r = l.neighbor_router_id;
+                    // OSPF3-1 / RFC 5340 §3.8.1: Verify bidirectional reverse link before traversing
+                    let has_reverse = lsdb.lsas.values().any(|rev_lsa| {
+                        rev_lsa.header.lsa_type == LSA3_ROUTER
+                            && rev_lsa.header.advertising_router == next_r
+                            && matches!(
+                                &rev_lsa.body,
+                                Lsa3Body::Router { links: rlinks, .. }
+                                    if rlinks.iter().any(|rl| rl.link_type == LINK3_TYPE_P2P && rl.neighbor_router_id == router)
+                            )
+                    });
+                    if !has_reverse {
+                        continue;
+                    }
                     let next_cost = cost.saturating_add(u32::from(l.metric));
                     let cand_nhs: Vec<Nexthop> = if router == root {
                         match direct_hops.get(&next_r) {
@@ -905,6 +925,51 @@ impl OspfV3Protocol {
     }
 }
 
+/// P0-13: Chunks OSPFv3 LSAs into <= 1200-byte UDP LSU packets so large LSDBs never exceed MTU/UDP limits.
+async fn send_chunked_v3_lsus(
+    socket: &UdpSocket,
+    router_id: Ipv4Addr,
+    area_id: Ipv4Addr,
+    lsas: &[Lsa3],
+    targets: &[SocketAddr],
+) {
+    if lsas.is_empty() || targets.is_empty() {
+        return;
+    }
+    const MAX_CHUNK_BYTES: usize = 1200;
+    let mut batch: Vec<Lsa3> = Vec::new();
+    let mut batch_est_bytes: usize = 20;
+
+    let flush = |chunk: &[Lsa3]| -> Vec<u8> {
+        encode_ospfv3_packet(&OspfV3Packet {
+            router_id,
+            area_id,
+            instance_id: 0,
+            payload: OspfV3Payload::LinkStateUpdate(chunk.to_vec()),
+        })
+    };
+
+    for lsa in lsas {
+        let est = usize::from(lsa.header.length).max(64);
+        if !batch.is_empty() && batch_est_bytes + est > MAX_CHUNK_BYTES {
+            let pkt = flush(&batch);
+            for ep in targets {
+                let _ = socket.send_to(&pkt, ep).await;
+            }
+            batch.clear();
+            batch_est_bytes = 20;
+        }
+        batch.push(lsa.clone());
+        batch_est_bytes += est;
+    }
+    if !batch.is_empty() {
+        let pkt = flush(&batch);
+        for ep in targets {
+            let _ = socket.send_to(&pkt, ep).await;
+        }
+    }
+}
+
 #[async_trait]
 impl Protocol for OspfV3Protocol {
     fn name(&self) -> &str {
@@ -964,6 +1029,7 @@ impl Protocol for OspfV3Protocol {
         let mut seq_num = LSA_INITIAL_SEQ;
         let mut ext_seq_num = LSA_INITIAL_SEQ;
         let mut ext_lsids: HashMap<Ipv6Net, u32> = HashMap::new();
+        let mut active_ext_lsas: HashMap<u32, Lsa3> = HashMap::new();
         let mut next_ext_lsid: u32 = 1;
         let mut installed_routes = 0usize;
 
@@ -974,7 +1040,8 @@ impl Protocol for OspfV3Protocol {
         let hello_dur = Duration::from_secs(u64::from(self.cfg.hello_interval_secs.max(1)));
         let dead_dur = Duration::from_secs(u64::from(self.cfg.dead_interval_secs.max(3)));
         let mut hello_tick = tokio::time::interval(hello_dur);
-        let mut rx_buf = [0u8; 4096];
+        // P0-13: Use full 65535B UDP receive buffer so large LSUs never silently truncate
+        let mut rx_buf = vec![0u8; 65535];
 
         loop {
             tokio::select! {
@@ -991,9 +1058,23 @@ impl Protocol for OspfV3Protocol {
                             full_peers.remove(&rid);
                         }
                         seq_num = lsa_next_seq(seq_num);
-                        for lsa in self.build_self_lsas(ctx.router_id, seq_num, &full_peers) {
-                            lsdb.install(lsa);
+                        let updated_self = self.build_self_lsas(ctx.router_id, seq_num, &full_peers);
+                        for lsa in &updated_self {
+                            lsdb.install(lsa.clone());
                         }
+                        // OSPF3-2: Flood updated Router-LSA to all remaining Full peers on neighbor timeout!
+                        let targets: Vec<SocketAddr> = full_peers
+                            .iter()
+                            .filter_map(|rid| peer_eps.get(rid).copied())
+                            .collect();
+                        send_chunked_v3_lsus(
+                            &socket,
+                            ctx.router_id,
+                            self.cfg.area_id,
+                            &updated_self,
+                            &targets,
+                        )
+                        .await;
                         if let Ok(n) = self.sync_spf(&ctx, &lsdb, &direct_hops).await {
                             installed_routes = n;
                         }
@@ -1030,6 +1111,18 @@ impl Protocol for OspfV3Protocol {
                                     id
                                 });
                                 ext_seq_num = lsa_next_seq(ext_seq_num);
+                                const MAX_OSPF_METRIC: u32 = 0x00FF_FFFE;
+                                let (e_bit, raw_metric) = if let Some(ExtAttrValue::U32(m2)) =
+                                    route.attrs.ext_attrs.get(&ExtAttrKey::OspfMetric2)
+                                {
+                                    (true, *m2)
+                                } else if let Some(ExtAttrValue::U32(m1)) =
+                                    route.attrs.ext_attrs.get(&ExtAttrKey::OspfMetric1)
+                                {
+                                    (false, *m1)
+                                } else {
+                                    (true, route.attrs.igp_metric.unwrap_or(10_000))
+                                };
                                 let lsa = Lsa3 {
                                     header: Lsa3Header {
                                         age: 0,
@@ -1041,18 +1134,20 @@ impl Protocol for OspfV3Protocol {
                                         length: 0,
                                     },
                                     body: Lsa3Body::AsExternal {
-                                        e_bit: true,
-                                        metric: route.attrs.igp_metric.unwrap_or(20),
+                                        e_bit,
+                                        metric: raw_metric.min(MAX_OSPF_METRIC),
                                         prefix: v6net,
                                         prefix_options: 0,
                                     },
                                 }
                                 .with_checksum();
                                 lsdb.install(lsa.clone());
+                                active_ext_lsas.insert(lsid, lsa.clone());
                                 changed_lsa = Some(lsa);
                             }
                             None => {
                                 if let Some(lsid) = ext_lsids.remove(&v6net) {
+                                    active_ext_lsas.remove(&lsid);
                                     ext_seq_num = lsa_next_seq(ext_seq_num);
                                     let maxage = Lsa3 {
                                         header: Lsa3Header {
@@ -1103,34 +1198,97 @@ impl Protocol for OspfV3Protocol {
                         }
                         match pkt.payload {
                             OspfV3Payload::Hello(h) => {
-                                seen_peers.insert(pkt.router_id, Instant::now());
+                                // OSPF3-1: Verify Hello & Dead intervals match before accepting peer
+                                if h.hello_interval != self.cfg.hello_interval_secs
+                                    || h.dead_interval != self.cfg.dead_interval_secs
+                                {
+                                    continue;
+                                }
+                                let is_new_peer = seen_peers.insert(pkt.router_id, Instant::now()).is_none();
                                 peer_eps.insert(pkt.router_id, src);
                                 if let IpAddr::V6(v6) = src.ip() {
                                     direct_hops.entry(pkt.router_id).or_insert((v6, None));
                                 }
-                                if h.neighbors.contains(&ctx.router_id)
-                                    && full_peers.insert(pkt.router_id)
-                                {
+                                let sees_me = h.neighbors.contains(&ctx.router_id);
+                                if is_new_peer && !sees_me {
+                                    let reply_hello = encode_ospfv3_packet(&OspfV3Packet {
+                                        router_id: ctx.router_id,
+                                        area_id: self.cfg.area_id,
+                                        instance_id: 0,
+                                        payload: OspfV3Payload::Hello(OspfV3Hello {
+                                            interface_id: 1,
+                                            priority: 1,
+                                            options: 0x00_0013,
+                                            hello_interval: self.cfg.hello_interval_secs,
+                                            dead_interval: self.cfg.dead_interval_secs,
+                                            dr: Ipv4Addr::UNSPECIFIED,
+                                            bdr: Ipv4Addr::UNSPECIFIED,
+                                            neighbors: seen_peers.keys().copied().collect(),
+                                        }),
+                                    });
+                                    let _ = socket.send_to(&reply_hello, src).await;
+                                }
+                                if !sees_me && full_peers.remove(&pkt.router_id) {
+                                    // P0-12: 1-WayReceived (peer restarted) -> drop peer from full_peers,
+                                    // regenerate & flood Router-LSA, and immediately reply with Hello so
+                                    // the restarted peer re-establishes 2-Way and gets a fresh LSDB dump!
+                                    info!(protocol = %self.cfg.name, peer = %pkt.router_id, "OSPFv3 1-WayReceived (peer restart) -> resetting adjacency");
+                                    seq_num = lsa_next_seq(seq_num);
+                                    let updated_self = self.build_self_lsas(ctx.router_id, seq_num, &full_peers);
+                                    for lsa in &updated_self {
+                                        lsdb.install(lsa.clone());
+                                    }
+                                    let targets: Vec<SocketAddr> = full_peers
+                                        .iter()
+                                        .filter_map(|rid| peer_eps.get(rid).copied())
+                                        .collect();
+                                    send_chunked_v3_lsus(
+                                        &socket,
+                                        ctx.router_id,
+                                        self.cfg.area_id,
+                                        &updated_self,
+                                        &targets,
+                                    )
+                                    .await;
+                                    let reply_hello = encode_ospfv3_packet(&OspfV3Packet {
+                                        router_id: ctx.router_id,
+                                        area_id: self.cfg.area_id,
+                                        instance_id: 0,
+                                        payload: OspfV3Payload::Hello(OspfV3Hello {
+                                            interface_id: 1,
+                                            priority: 1,
+                                            options: 0x00_0013,
+                                            hello_interval: self.cfg.hello_interval_secs,
+                                            dead_interval: self.cfg.dead_interval_secs,
+                                            dr: Ipv4Addr::UNSPECIFIED,
+                                            bdr: Ipv4Addr::UNSPECIFIED,
+                                            neighbors: seen_peers.keys().copied().collect(),
+                                        }),
+                                    });
+                                    let _ = socket.send_to(&reply_hello, src).await;
+                                    if let Ok(n) = self.sync_spf(&ctx, &lsdb, &direct_hops).await {
+                                        installed_routes = n;
+                                    }
+                                } else if sees_me && full_peers.insert(pkt.router_id) {
                                     info!(protocol = %self.cfg.name, peer = %pkt.router_id, "OSPFv3 neighbor reached Full");
                                     seq_num = lsa_next_seq(seq_num);
                                     for lsa in self.build_self_lsas(ctx.router_id, seq_num, &full_peers) {
                                         lsdb.install(lsa);
                                     }
-                                    // Flood full LSDB snapshot to the newly Full neighbor & other Full neighbors
+                                    // P0-13: Flood chunked full LSDB snapshot to all Full neighbors
                                     let all_lsas: Vec<Lsa3> = lsdb.lsas.values().cloned().collect();
-                                    let lsu = encode_ospfv3_packet(&OspfV3Packet {
-                                        router_id: ctx.router_id,
-                                        area_id: self.cfg.area_id,
-                                        instance_id: 0,
-                                        payload: OspfV3Payload::LinkStateUpdate(all_lsas),
-                                    });
-                                    for rid in &full_peers {
-                                        if let Some(ep) = peer_eps.get(rid) {
-                                            let _ = socket.send_to(&lsu, ep).await;
-                                        }
-                                    }
-                                    // The neighbor's LSAs may have arrived before it became Full here;
-                                    // our new link to it makes them reachable without another LSU.
+                                    let targets: Vec<SocketAddr> = full_peers
+                                        .iter()
+                                        .filter_map(|rid| peer_eps.get(rid).copied())
+                                        .collect();
+                                    send_chunked_v3_lsus(
+                                        &socket,
+                                        ctx.router_id,
+                                        self.cfg.area_id,
+                                        &all_lsas,
+                                        &targets,
+                                    )
+                                    .await;
                                     match self.sync_spf(&ctx, &lsdb, &direct_hops).await {
                                         Ok(n) => installed_routes = n,
                                         Err(e) => warn!(protocol = %self.cfg.name, error = %e, "OSPFv3 RIB sync failed"),
@@ -1140,8 +1298,59 @@ impl Protocol for OspfV3Protocol {
                             OspfV3Payload::LinkStateUpdate(lsas) => {
                                 let mut acks = Vec::new();
                                 let mut newly = Vec::new();
+                                let mut self_ext_updates = Vec::new();
+                                let mut reoriginate_self = false;
                                 for lsa in lsas {
                                     acks.push(lsa.header);
+                                    // P0-12 / REV-1 / REV-28: Handle self-originated LSAs:
+                                    // - Only re-originate Router/Intra LSAs on strictly newer seqno (prevent storm).
+                                    // - For AS-External LSAs from a previous run: flush with MaxAge if no longer
+                                    //   originated, or re-originate at higher seqno if still originated with newer/different body!
+                                    if lsa.header.advertising_router == ctx.router_id {
+                                        if lsa.header.lsa_type == LSA3_AS_EXTERNAL {
+                                            if lsa_seq_cmp(lsa.header.seq_num, ext_seq_num)
+                                                == Ordering::Greater
+                                            {
+                                                ext_seq_num = lsa.header.seq_num;
+                                            }
+                                            if let Some(cur) =
+                                                active_ext_lsas.get_mut(&lsa.header.link_state_id)
+                                            {
+                                                let cmp = lsa_seq_cmp(
+                                                    lsa.header.seq_num,
+                                                    cur.header.seq_num,
+                                                );
+                                                if cmp == Ordering::Greater
+                                                    || (cmp == Ordering::Equal
+                                                        && (lsa.header.checksum
+                                                            != cur.header.checksum
+                                                            || lsa.header.age >= LSA_MAX_AGE))
+                                                {
+                                                    ext_seq_num = lsa_next_seq(ext_seq_num);
+                                                    cur.header.age = 0;
+                                                    cur.header.seq_num = ext_seq_num;
+                                                    *cur = cur.clone().with_checksum();
+                                                    lsdb.install(cur.clone());
+                                                    self_ext_updates.push(cur.clone());
+                                                }
+                                            } else if lsa.header.age < LSA_MAX_AGE {
+                                                // No longer originated after restart -> flush with MaxAge!
+                                                ext_seq_num = lsa_next_seq(ext_seq_num);
+                                                let mut flush = lsa.clone();
+                                                flush.header.age = LSA_MAX_AGE;
+                                                flush.header.seq_num = ext_seq_num;
+                                                flush = flush.with_checksum();
+                                                lsdb.install(flush.clone());
+                                                self_ext_updates.push(flush);
+                                            }
+                                        } else if lsa_seq_cmp(lsa.header.seq_num, seq_num)
+                                            == Ordering::Greater
+                                        {
+                                            seq_num = lsa.header.seq_num;
+                                            reoriginate_self = true;
+                                        }
+                                        continue;
+                                    }
                                     if lsdb.install(lsa.clone()) {
                                         newly.push(lsa);
                                     }
@@ -1155,19 +1364,47 @@ impl Protocol for OspfV3Protocol {
                                     });
                                     let _ = socket.send_to(&ack_pkt, src).await;
                                 }
-                                if !newly.is_empty() {
-                                    let fwd = encode_ospfv3_packet(&OspfV3Packet {
-                                        router_id: ctx.router_id,
-                                        area_id: self.cfg.area_id,
-                                        instance_id: 0,
-                                        payload: OspfV3Payload::LinkStateUpdate(newly),
-                                    });
-                                    for rid in &full_peers {
-                                        if *rid != pkt.router_id
-                                            && let Some(ep) = peer_eps.get(rid) {
-                                                let _ = socket.send_to(&fwd, ep).await;
-                                            }
+                                if !self_ext_updates.is_empty() {
+                                    // REV-28: Flood self external flushes/re-originations to ALL full
+                                    // peers INCLUDING the sender holding the stale pre-restart LSA!
+                                    let mut targets: Vec<SocketAddr> = full_peers
+                                        .iter()
+                                        .filter_map(|rid| peer_eps.get(rid).copied())
+                                        .collect();
+                                    if !targets.contains(&src) {
+                                        targets.push(src);
                                     }
+                                    send_chunked_v3_lsus(
+                                        &socket,
+                                        ctx.router_id,
+                                        self.cfg.area_id,
+                                        &self_ext_updates,
+                                        &targets,
+                                    )
+                                    .await;
+                                }
+                                if reoriginate_self {
+                                    seq_num = lsa_next_seq(seq_num);
+                                    let fresh = self.build_self_lsas(ctx.router_id, seq_num, &full_peers);
+                                    for fl in &fresh {
+                                        lsdb.install(fl.clone());
+                                        newly.push(fl.clone());
+                                    }
+                                }
+                                if !newly.is_empty() {
+                                    let targets: Vec<SocketAddr> = full_peers
+                                        .iter()
+                                        .filter(|&&rid| rid != pkt.router_id || reoriginate_self)
+                                        .filter_map(|rid| peer_eps.get(rid).copied())
+                                        .collect();
+                                    send_chunked_v3_lsus(
+                                        &socket,
+                                        ctx.router_id,
+                                        self.cfg.area_id,
+                                        &newly,
+                                        &targets,
+                                    )
+                                    .await;
                                     match self.sync_spf(&ctx, &lsdb, &direct_hops).await {
                                         Ok(n) => {
                                             installed_routes = n;
@@ -1408,5 +1645,169 @@ mod tests {
 
         d1.shutdown().await;
         d2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rev28_ospfv3_restart_flushes_stale_external_and_reoriginates_active_external() {
+        let ep1 = StdUdp::bind("[::1]:0").unwrap().local_addr().unwrap();
+        let peer_sock = UdpSocket::bind("[::1]:0").await.unwrap();
+        let ep2 = peer_sock.local_addr().unwrap();
+        let r1 = Ipv4Addr::new(10, 0, 0, 1);
+        let r2 = Ipv4Addr::new(10, 0, 0, 2);
+
+        let d1 = IrisDaemon::new(r1, Arc::new(MemoryKernelBackend::new()));
+        let t1 = d1.create_table("master6", AddrFamily::Ipv6).await.unwrap();
+        let ch1 = t1
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("static6")
+            })
+            .await
+            .unwrap();
+        // R1 after restart still originates 2001:db8:active::/48 with NEW metric 42 (lsid = 1)
+        let active_pfx = Ipv6Net::from_str("2001:db8:a::/48").unwrap();
+        let mut active_attrs = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+        active_attrs.ext_attrs.insert(
+            ExtAttrKey::OspfMetric2,
+            ExtAttrValue::U32(42),
+        );
+        ch1.update(RouteEntry::new(
+            NetAddr::V6(active_pfx),
+            RouteSourceId::new("static6", 0),
+            Arc::new(active_attrs),
+        ))
+        .await
+        .unwrap();
+
+        let o1 = OspfV3Protocol::new(OspfV3Config {
+            name: "ospf6_rev28".into(),
+            table: "master6".into(),
+            area_id: Ipv4Addr::UNSPECIFIED,
+            bind_addr: ep1,
+            hello_interval_secs: 1,
+            dead_interval_secs: 5,
+            preference: 150,
+            stubs: Vec::new(),
+            peers: vec![OspfV3PeerConfig {
+                peer_router_id: r2,
+                peer_endpoint: ep2,
+                gateway: "fe80::2".parse().unwrap(),
+                interface: Some("eth0".into()),
+                cost: 10,
+            }],
+            in_filter: Arc::new(AcceptAllFilter),
+            export_filter: Some(Arc::new(AcceptAllFilter)),
+        });
+        d1.spawn_protocol(Box::new(o1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // Establish Full adjacency from simulated peer R2
+        let hello = encode_ospfv3_packet(&OspfV3Packet {
+            router_id: r2,
+            area_id: Ipv4Addr::UNSPECIFIED,
+            instance_id: 0,
+            payload: OspfV3Payload::Hello(OspfV3Hello {
+                interface_id: 1,
+                priority: 1,
+                options: 0x00_0013,
+                hello_interval: 1,
+                dead_interval: 5,
+                dr: Ipv4Addr::UNSPECIFIED,
+                bdr: Ipv4Addr::UNSPECIFIED,
+                neighbors: vec![r1],
+            }),
+        });
+        peer_sock.send_to(&hello, ep1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // R2 floods TWO pre-restart self-originated Type-5 LSAs from R1 with high seqno:
+        // 1) lsid=1 (still originated by R1, but R2 holds old metric 999 at higher seqno 0x8000_0010)
+        // 2) lsid=2 (no longer originated by R1 after restart -> must be flushed with MaxAge!)
+        let stale_active = Lsa3 {
+            header: Lsa3Header {
+                age: 20,
+                lsa_type: LSA3_AS_EXTERNAL,
+                link_state_id: 1,
+                advertising_router: r1,
+                seq_num: 0x8000_0010,
+                checksum: 0,
+                length: 0,
+            },
+            body: Lsa3Body::AsExternal {
+                e_bit: true,
+                metric: 999,
+                prefix: active_pfx,
+                prefix_options: 0,
+            },
+        }
+        .with_checksum();
+        let stale_gone = Lsa3 {
+            header: Lsa3Header {
+                age: 20,
+                lsa_type: LSA3_AS_EXTERNAL,
+                link_state_id: 2,
+                advertising_router: r1,
+                seq_num: 0x8000_0011,
+                checksum: 0,
+                length: 0,
+            },
+            body: Lsa3Body::AsExternal {
+                e_bit: true,
+                metric: 100,
+                prefix: Ipv6Net::from_str("2001:db8:dead::/48").unwrap(),
+                prefix_options: 0,
+            },
+        }
+        .with_checksum();
+        let lsu = encode_ospfv3_packet(&OspfV3Packet {
+            router_id: r2,
+            area_id: Ipv4Addr::UNSPECIFIED,
+            instance_id: 0,
+            payload: OspfV3Payload::LinkStateUpdate(vec![stale_active, stale_gone]),
+        });
+        peer_sock.send_to(&lsu, ep1).await.unwrap();
+
+        let mut saw_reoriginated_active = false;
+        let mut saw_flushed_gone = false;
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && !(saw_reoriginated_active && saw_flushed_gone)
+        {
+            if let Ok(Ok((n, _))) =
+                tokio::time::timeout(Duration::from_millis(200), peer_sock.recv_from(&mut buf))
+                    .await
+                && let Ok(pkt) = decode_ospfv3_packet(&buf[..n])
+                && let OspfV3Payload::LinkStateUpdate(lsas) = pkt.payload
+            {
+                for lsa in lsas {
+                    if lsa.header.lsa_type == LSA3_AS_EXTERNAL
+                        && lsa.header.advertising_router == r1
+                    {
+                        if lsa.header.link_state_id == 1
+                            && lsa.header.seq_num > 0x8000_0010
+                            && matches!(lsa.body, Lsa3Body::AsExternal { metric: 42, .. })
+                        {
+                            saw_reoriginated_active = true;
+                        }
+                        if lsa.header.link_state_id == 2
+                            && lsa.header.age >= LSA_MAX_AGE
+                            && lsa.header.seq_num > 0x8000_0011
+                        {
+                            saw_flushed_gone = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_reoriginated_active,
+            "REV-28: active OSPFv3 external LSA must be re-originated at higher seqno with new metric 42"
+        );
+        assert!(
+            saw_flushed_gone,
+            "REV-28: discontinued OSPFv3 external LSA must be flushed with MaxAge back to sender"
+        );
+        d1.shutdown().await;
     }
 }

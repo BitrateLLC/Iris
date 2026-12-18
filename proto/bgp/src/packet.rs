@@ -52,6 +52,8 @@ pub const ADD_PATH_BOTH: u8 = 3;
 pub struct BgpCodecOpts {
     pub use_4byte_asn: bool,
     pub add_path: bool,
+    pub add_path_v4: bool,
+    pub add_path_v6: bool,
 }
 
 impl BgpCodecOpts {
@@ -59,6 +61,25 @@ impl BgpCodecOpts {
         Self {
             use_4byte_asn,
             add_path,
+            add_path_v4: add_path,
+            add_path_v6: add_path,
+        }
+    }
+
+    pub const fn with_per_family(use_4byte_asn: bool, add_path_v4: bool, add_path_v6: bool) -> Self {
+        Self {
+            use_4byte_asn,
+            add_path: add_path_v4 || add_path_v6,
+            add_path_v4,
+            add_path_v6,
+        }
+    }
+
+    pub const fn add_path_for(self, afi: u16) -> bool {
+        match afi {
+            AFI_IPV4 => self.add_path_v4,
+            AFI_IPV6 => self.add_path_v6,
+            _ => self.add_path,
         }
     }
 }
@@ -740,7 +761,7 @@ fn decode_open(body: &[u8]) -> Result<OpenMessage, BgpCodecError> {
 fn encode_update(upd: &UpdateMessage, opts: BgpCodecOpts) -> Vec<u8> {
     let mut withdrawn = Vec::new();
     for (idx, pfx) in upd.withdrawn_routes.iter().enumerate() {
-        if opts.add_path {
+        if opts.add_path_for(AFI_IPV4) {
             let pid = upd.withdrawn_path_ids.get(idx).copied().unwrap_or(0);
             withdrawn.extend_from_slice(&pid.to_be_bytes());
         }
@@ -754,7 +775,7 @@ fn encode_update(upd: &UpdateMessage, opts: BgpCodecOpts) -> Vec<u8> {
 
     let mut nlri = Vec::new();
     for (idx, pfx) in upd.nlri.iter().enumerate() {
-        if opts.add_path {
+        if opts.add_path_for(AFI_IPV4) {
             let pid = upd.nlri_path_ids.get(idx).copied().unwrap_or(0);
             nlri.extend_from_slice(&pid.to_be_bytes());
         }
@@ -779,7 +800,7 @@ fn decode_update(body: &[u8], opts: BgpCodecOpts) -> Result<UpdateMessage, BgpCo
         return Err(BgpCodecError::Malformed("UPDATE withdrawn truncated".into()));
     }
     let (withdrawn_routes, withdrawn_path_ids) =
-        decode_v4_prefixes_opts(&body[2..2 + withdrawn_len], opts.add_path)?;
+        decode_v4_prefixes_opts(&body[2..2 + withdrawn_len], opts.add_path_for(AFI_IPV4))?;
 
     let attr_len_pos = 2 + withdrawn_len;
     let attr_len = usize::from(u16::from_be_bytes([
@@ -793,7 +814,8 @@ fn decode_update(body: &[u8], opts: BgpCodecOpts) -> Result<UpdateMessage, BgpCo
     }
 
     let attributes = decode_path_attrs(&body[attr_start..attr_end], opts)?;
-    let (nlri, nlri_path_ids) = decode_v4_prefixes_opts(&body[attr_end..], opts.add_path)?;
+    let (nlri, nlri_path_ids) =
+        decode_v4_prefixes_opts(&body[attr_end..], opts.add_path_for(AFI_IPV4))?;
 
     Ok(UpdateMessage {
         withdrawn_routes,
@@ -806,31 +828,47 @@ fn decode_update(body: &[u8], opts: BgpCodecOpts) -> Result<UpdateMessage, BgpCo
 
 /// Packs multiple single-prefix `UpdateMessage` announcements sharing identical path attributes
 /// into multi-NLRI BGP UPDATE messages staying safely within `BGP_MAX_MESSAGE_LEN` (4096 bytes).
+/// P2-13: O(n) amortized bucketing by pre-encoded attribute bytes (instead of O(n^2) re-encoding).
 pub fn pack_announce_updates(updates: Vec<UpdateMessage>, opts: BgpCodecOpts) -> Vec<UpdateMessage> {
     let mut packed: Vec<UpdateMessage> = Vec::new();
+    // Map encoded attribute key -> index of the latest non-full bucket in `packed` + its current wire size
+    let mut v4_buckets: std::collections::HashMap<Vec<u8>, (usize, usize)> =
+        std::collections::HashMap::new();
+    type MpBucketKey = (Vec<u8>, u16, u8, IpAddr, Option<std::net::Ipv6Addr>);
+    let mut mp_buckets: std::collections::HashMap<MpBucketKey, (usize, usize)> =
+        std::collections::HashMap::new();
+
     for upd in updates {
         if !upd.withdrawn_routes.is_empty() {
             packed.push(upd);
             continue;
         }
-        // Try merging into an existing packed UPDATE if attributes match and total fits <= 4096B
-        let mut merged = false;
         if !upd.nlri.is_empty() {
-            for bucket in packed.iter_mut().rev().take(16) {
-                if bucket.withdrawn_routes.is_empty()
-                    && !bucket.nlri.is_empty()
-                    && bucket.attributes == upd.attributes
-                {
-                    let mut cand = bucket.clone();
-                    cand.nlri.extend_from_slice(&upd.nlri);
-                    cand.nlri_path_ids.extend_from_slice(&upd.nlri_path_ids);
-                    if encode_message_opts(&BgpMessage::Update(cand.clone()), opts).is_ok() {
-                        *bucket = cand;
-                        merged = true;
-                        break;
-                    }
-                }
+            let mut attr_bytes = Vec::new();
+            for a in &upd.attributes {
+                encode_path_attr(a, opts, &mut attr_bytes);
             }
+            let nlri_extra: usize = upd
+                .nlri
+                .iter()
+                .map(|p| {
+                    (if opts.add_path_for(AFI_IPV4) { 4 } else { 0 })
+                        + 1
+                        + usize::from(p.prefix_len()).div_ceil(8)
+                })
+                .sum();
+            let base_len = BGP_HEADER_LEN + 4 + attr_bytes.len();
+            if let Some(&mut (idx, ref mut cur_len)) = v4_buckets.get_mut(&attr_bytes)
+                && *cur_len + nlri_extra <= BGP_MAX_MESSAGE_LEN
+            {
+                packed[idx].nlri.extend_from_slice(&upd.nlri);
+                packed[idx].nlri_path_ids.extend_from_slice(&upd.nlri_path_ids);
+                *cur_len += nlri_extra;
+                continue;
+            }
+            let idx = packed.len();
+            packed.push(upd);
+            v4_buckets.insert(attr_bytes, (idx, base_len + nlri_extra));
         } else if let Some(mp_idx) = upd
             .attributes
             .iter()
@@ -843,54 +881,129 @@ pub fn pack_announce_updates(updates: Vec<UpdateMessage>, opts: BgpCodecOpts) ->
                 nlri,
                 path_ids,
             } = &upd.attributes[mp_idx]
-            {
-                for bucket in packed.iter_mut().rev().take(16) {
-                    if bucket.withdrawn_routes.is_empty()
-                        && bucket.nlri.is_empty()
-                        && bucket.attributes.len() == upd.attributes.len()
-                    {
-                        let same_other_attrs = bucket
-                            .attributes
-                            .iter()
-                            .enumerate()
-                            .all(|(i, a)| i == mp_idx || a == &upd.attributes[i]);
-                        if !same_other_attrs {
-                            continue;
-                        }
-                        if let Some(PathAttribute::MpReachNlri {
-                            afi: b_afi,
-                            safi: b_safi,
-                            nexthop: b_nh,
-                            nexthop_ll: b_ll,
-                            ..
-                        }) = bucket.attributes.get(mp_idx)
-                            && b_afi == afi
-                                && b_safi == safi
-                                && b_nh == nexthop
-                                && b_ll == nexthop_ll
-                            {
-                                let mut cand = bucket.clone();
-                                if let PathAttribute::MpReachNlri {
-                                    nlri: c_nlri,
-                                    path_ids: c_pids,
-                                    ..
-                                } = &mut cand.attributes[mp_idx]
-                                {
-                                    c_nlri.extend_from_slice(nlri);
-                                    c_pids.extend_from_slice(path_ids);
-                                }
-                                if encode_message_opts(&BgpMessage::Update(cand.clone()), opts)
-                                    .is_ok()
-                                {
-                                    *bucket = cand;
-                                    merged = true;
-                                    break;
-                                }
-                            }
-                    }
+        {
+            let mut other_bytes = Vec::new();
+            for (i, a) in upd.attributes.iter().enumerate() {
+                if i != mp_idx {
+                    encode_path_attr(a, opts, &mut other_bytes);
                 }
             }
-        if !merged {
+            let nh_len = match (nexthop, nexthop_ll) {
+                (IpAddr::V4(_), _) => 4usize,
+                (IpAddr::V6(_), Some(_)) => 32,
+                (IpAddr::V6(_), None) => 16,
+            };
+            let nlri_extra: usize = nlri
+                .iter()
+                .map(|p| {
+                    (if opts.add_path_for(*afi) { 4 } else { 0 })
+                        + 1
+                        + usize::from(p.prefix_len()).div_ceil(8)
+                })
+                .sum();
+            // Conservative upper bound for MP_REACH attribute overhead (4B header + 5B afi/safi/nhlen/res + nh_len)
+            let base_len = BGP_HEADER_LEN + 4 + other_bytes.len() + 4 + 5 + nh_len;
+            let key = (other_bytes, *afi, *safi, *nexthop, *nexthop_ll);
+            if let Some(&mut (idx, ref mut cur_len)) = mp_buckets.get_mut(&key)
+                && *cur_len + nlri_extra <= BGP_MAX_MESSAGE_LEN
+                && let Some(PathAttribute::MpReachNlri {
+                    nlri: b_nlri,
+                    path_ids: b_pids,
+                    ..
+                }) = packed[idx].attributes.get_mut(mp_idx)
+            {
+                b_nlri.extend_from_slice(nlri);
+                b_pids.extend_from_slice(path_ids);
+                *cur_len += nlri_extra;
+                continue;
+            }
+            let idx = packed.len();
+            packed.push(upd);
+            mp_buckets.insert(key, (idx, base_len + nlri_extra));
+        } else {
+            packed.push(upd);
+        }
+    }
+    packed
+}
+
+/// Packs single-prefix BGP withdraw `UpdateMessage`s into RFC 4271 / RFC 4760 <= 4096-byte
+/// `UpdateMessage`s (IPv4 `withdrawn_routes` and MP-BGP `MP_UNREACH_NLRI`, with or without
+/// Add-Path), dramatically reducing PDU count and wire overhead during mass withdrawals (REV-38).
+pub fn pack_withdraw_updates(
+    updates: Vec<UpdateMessage>,
+    opts: BgpCodecOpts,
+) -> Vec<UpdateMessage> {
+    let mut packed: Vec<UpdateMessage> = Vec::new();
+    let mut v4_bucket: Option<(usize, usize)> = None;
+    let mut mp_buckets: std::collections::HashMap<(u16, u8), (usize, usize)> =
+        std::collections::HashMap::new();
+
+    for upd in updates {
+        if !upd.withdrawn_routes.is_empty() && upd.attributes.is_empty() && upd.nlri.is_empty() {
+            let extra: usize = upd
+                .withdrawn_routes
+                .iter()
+                .map(|p| {
+                    (if opts.add_path_for(AFI_IPV4) { 4 } else { 0 })
+                        + 1
+                        + usize::from(p.prefix_len()).div_ceil(8)
+                })
+                .sum();
+            let base_len = BGP_HEADER_LEN + 4;
+            if let Some((idx, ref mut cur_len)) = v4_bucket
+                && *cur_len + extra <= BGP_MAX_MESSAGE_LEN
+            {
+                packed[idx]
+                    .withdrawn_routes
+                    .extend_from_slice(&upd.withdrawn_routes);
+                packed[idx]
+                    .withdrawn_path_ids
+                    .extend_from_slice(&upd.withdrawn_path_ids);
+                *cur_len += extra;
+                continue;
+            }
+            let idx = packed.len();
+            packed.push(upd);
+            v4_bucket = Some((idx, base_len + extra));
+        } else if upd.withdrawn_routes.is_empty()
+            && upd.nlri.is_empty()
+            && upd.attributes.len() == 1
+            && let PathAttribute::MpUnreachNlri {
+                afi,
+                safi,
+                withdrawn,
+                path_ids,
+            } = &upd.attributes[0]
+        {
+            let extra: usize = withdrawn
+                .iter()
+                .map(|p| {
+                    (if opts.add_path_for(*afi) { 4 } else { 0 })
+                        + 1
+                        + usize::from(p.prefix_len()).div_ceil(8)
+                })
+                .sum();
+            // Conservative upper bound: 19B header + 4B len fields + 4B ext attr header + 3B AFI/SAFI
+            let base_len = BGP_HEADER_LEN + 4 + 4 + 3;
+            let key = (*afi, *safi);
+            if let Some(&mut (idx, ref mut cur_len)) = mp_buckets.get_mut(&key)
+                && *cur_len + extra <= BGP_MAX_MESSAGE_LEN
+                && let Some(PathAttribute::MpUnreachNlri {
+                    withdrawn: b_wd,
+                    path_ids: b_pids,
+                    ..
+                }) = packed[idx].attributes.get_mut(0)
+            {
+                b_wd.extend_from_slice(withdrawn);
+                b_pids.extend_from_slice(path_ids);
+                *cur_len += extra;
+                continue;
+            }
+            let idx = packed.len();
+            packed.push(upd);
+            mp_buckets.insert(key, (idx, base_len + extra));
+        } else {
             packed.push(upd);
         }
     }
@@ -1041,7 +1154,7 @@ fn encode_path_attr(attr: &PathAttribute, opts: BgpCodecOpts, out: &mut Vec<u8>)
             }
             v.push(0);
             for (idx, net) in nlri.iter().enumerate() {
-                if opts.add_path {
+                if opts.add_path_for(*afi) {
                     let pid = path_ids.get(idx).copied().unwrap_or(0);
                     v.extend_from_slice(&pid.to_be_bytes());
                 }
@@ -1059,7 +1172,7 @@ fn encode_path_attr(attr: &PathAttribute, opts: BgpCodecOpts, out: &mut Vec<u8>)
             v.extend_from_slice(&afi.to_be_bytes());
             v.push(*safi);
             for (idx, net) in withdrawn.iter().enumerate() {
-                if opts.add_path {
+                if opts.add_path_for(*afi) {
                     let pid = path_ids.get(idx).copied().unwrap_or(0);
                     v.extend_from_slice(&pid.to_be_bytes());
                 }
@@ -1096,28 +1209,45 @@ fn decode_path_attrs(
     let mut pos = 0;
     while pos < buf.len() {
         if pos + 2 > buf.len() {
-            return Err(BgpCodecError::Malformed("attribute header truncated".into()));
+            // BGP-9 / RFC 7606 §4: truncated attribute inside valid attr_len -> treat-as-withdraw
+            attrs.push(PathAttribute::MalformedKnown {
+                type_code: 0,
+                reason: "attribute header truncated".into(),
+            });
+            break;
         }
         let flags = buf[pos];
         let type_code = buf[pos + 1];
         pos += 2;
         let len = if (flags & ATTR_FLAG_EXTENDED_LEN) != 0 {
             if pos + 2 > buf.len() {
-                return Err(BgpCodecError::Malformed("extended attr len truncated".into()));
+                attrs.push(PathAttribute::MalformedKnown {
+                    type_code,
+                    reason: "extended attr len truncated".into(),
+                });
+                break;
             }
             let l = usize::from(u16::from_be_bytes([buf[pos], buf[pos + 1]]));
             pos += 2;
             l
         } else {
             if pos + 1 > buf.len() {
-                return Err(BgpCodecError::Malformed("attr len truncated".into()));
+                attrs.push(PathAttribute::MalformedKnown {
+                    type_code,
+                    reason: "attr len truncated".into(),
+                });
+                break;
             }
             let l = usize::from(buf[pos]);
             pos += 1;
             l
         };
         if pos + len > buf.len() {
-            return Err(BgpCodecError::Malformed("attr payload truncated".into()));
+            attrs.push(PathAttribute::MalformedKnown {
+                type_code,
+                reason: "attr payload truncated".into(),
+            });
+            break;
         }
         let data = &buf[pos..pos + len];
         pos += len;
@@ -1303,8 +1433,8 @@ fn decode_path_attrs(
                     }
                 }
             }
-            ATTR_MP_REACH_NLRI => decode_mp_reach(data, opts.add_path)?,
-            ATTR_MP_UNREACH_NLRI => decode_mp_unreach(data, opts.add_path)?,
+            ATTR_MP_REACH_NLRI => decode_mp_reach(data, opts)?,
+            ATTR_MP_UNREACH_NLRI => decode_mp_unreach(data, opts)?,
             ATTR_OTC => {
                 if data.len() == 4 {
                     PathAttribute::Otc(u32::from_be_bytes([data[0], data[1], data[2], data[3]]))
@@ -1336,6 +1466,10 @@ fn decode_as_path(data: &[u8], use_4byte_asn: bool) -> Result<Vec<AsSegment>, Bg
         }
         let seg_type = data[pos];
         let count = usize::from(data[pos + 1]);
+        if count == 0 {
+            // BGP-9 / RFC 7606: zero-length AS_PATH segment -> treat-as-withdraw
+            return Err(BgpCodecError::Malformed("zero-length AS_PATH segment".into()));
+        }
         pos += 2;
         let bytes_needed = count * asn_width;
         if pos + bytes_needed > data.len() {
@@ -1364,7 +1498,7 @@ fn decode_as_path(data: &[u8], use_4byte_asn: bool) -> Result<Vec<AsSegment>, Bg
     Ok(segments)
 }
 
-fn decode_mp_reach(data: &[u8], add_path: bool) -> Result<PathAttribute, BgpCodecError> {
+fn decode_mp_reach(data: &[u8], opts: BgpCodecOpts) -> Result<PathAttribute, BgpCodecError> {
     if data.len() < 5 {
         return Err(BgpCodecError::Malformed("MP_REACH_NLRI too short".into()));
     }
@@ -1404,7 +1538,8 @@ fn decode_mp_reach(data: &[u8], add_path: bool) -> Result<PathAttribute, BgpCode
         }
     };
     let nlri_start = 4 + nh_len + 1;
-    let (nlri, path_ids) = decode_net_prefixes_opts(afi, &data[nlri_start..], add_path)?;
+    let (nlri, path_ids) =
+        decode_net_prefixes_opts(afi, &data[nlri_start..], opts.add_path_for(afi))?;
     Ok(PathAttribute::MpReachNlri {
         afi,
         safi,
@@ -1415,13 +1550,13 @@ fn decode_mp_reach(data: &[u8], add_path: bool) -> Result<PathAttribute, BgpCode
     })
 }
 
-fn decode_mp_unreach(data: &[u8], add_path: bool) -> Result<PathAttribute, BgpCodecError> {
+fn decode_mp_unreach(data: &[u8], opts: BgpCodecOpts) -> Result<PathAttribute, BgpCodecError> {
     if data.len() < 3 {
         return Err(BgpCodecError::Malformed("MP_UNREACH_NLRI too short".into()));
     }
     let afi = u16::from_be_bytes([data[0], data[1]]);
     let safi = data[2];
-    let (withdrawn, path_ids) = decode_net_prefixes_opts(afi, &data[3..], add_path)?;
+    let (withdrawn, path_ids) = decode_net_prefixes_opts(afi, &data[3..], opts.add_path_for(afi))?;
     Ok(PathAttribute::MpUnreachNlri {
         afi,
         safi,
@@ -1795,5 +1930,94 @@ mod tests {
             total_nlri += u.nlri.len();
         }
         assert_eq!(total_nlri, 1200);
+    }
+
+    #[test]
+    fn rev38_pack_withdraw_updates_packs_ipv4_and_ipv6_within_4096_bytes() {
+        let opts = BgpCodecOpts::new(true, false);
+        // 1. 2,500 IPv4 /24 withdrawals (4B each = 10,000B -> packs into 3 <= 4096B PDUs!)
+        let v4_updates: Vec<UpdateMessage> = (0..2500u32)
+            .map(|i| {
+                let b2 = ((i >> 8) & 0xFF) as u8;
+                let b3 = (i & 0xFF) as u8;
+                UpdateMessage {
+                    withdrawn_routes: vec![Ipv4Net::new(Ipv4Addr::new(10, b2, b3, 0), 24).unwrap()],
+                    withdrawn_path_ids: Vec::new(),
+                    attributes: Vec::new(),
+                    nlri: Vec::new(),
+                    nlri_path_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let packed_v4 = pack_withdraw_updates(v4_updates, opts);
+        assert!(
+            packed_v4.len() <= 3,
+            "REV-38: 2500 IPv4 /24 withdrawals should pack into <= 3 UPDATEs, got {}",
+            packed_v4.len()
+        );
+        let mut recovered_v4 = 0usize;
+        for u in &packed_v4 {
+            let wire = encode_message_opts(&BgpMessage::Update(u.clone()), opts).unwrap();
+            assert!(wire.len() <= BGP_MAX_MESSAGE_LEN);
+            let dec = decode_body_opts(wire[18], &wire[19..], opts).unwrap();
+            let BgpMessage::Update(du) = dec else {
+                panic!("expected Update");
+            };
+            recovered_v4 += du.withdrawn_routes.len();
+        }
+        assert_eq!(recovered_v4, 2500);
+
+        // 2. 1,000 IPv6 /48 Add-Path withdrawals (11B each = 11,000B -> packs into <= 3 PDUs!)
+        let ap_opts = BgpCodecOpts::new(true, true);
+        let v6_updates: Vec<UpdateMessage> = (0..1000u32)
+            .map(|i| {
+                let net = NetAddr::V6(
+                    ipnet::Ipv6Net::new(
+                        std::net::Ipv6Addr::new(0x2001, 0x0db8, i as u16, 0, 0, 0, 0, 0),
+                        48,
+                    )
+                    .unwrap(),
+                );
+                UpdateMessage {
+                    withdrawn_routes: Vec::new(),
+                    withdrawn_path_ids: Vec::new(),
+                    attributes: vec![PathAttribute::MpUnreachNlri {
+                        afi: AFI_IPV6,
+                        safi: SAFI_UNICAST,
+                        withdrawn: vec![net],
+                        path_ids: vec![i + 1],
+                    }],
+                    nlri: Vec::new(),
+                    nlri_path_ids: Vec::new(),
+                }
+            })
+            .collect();
+        let packed_v6 = pack_withdraw_updates(v6_updates, ap_opts);
+        assert!(
+            packed_v6.len() <= 4,
+            "REV-38: 1000 IPv6 /48 Add-Path withdrawals should pack into <= 4 UPDATEs, got {}",
+            packed_v6.len()
+        );
+        let mut recovered_v6 = 0usize;
+        for u in &packed_v6 {
+            let wire = encode_message_opts(&BgpMessage::Update(u.clone()), ap_opts).unwrap();
+            assert!(wire.len() <= BGP_MAX_MESSAGE_LEN);
+            let dec = decode_body_opts(wire[18], &wire[19..], ap_opts).unwrap();
+            let BgpMessage::Update(du) = dec else {
+                panic!("expected Update");
+            };
+            for a in du.attributes {
+                if let PathAttribute::MpUnreachNlri {
+                    withdrawn,
+                    path_ids,
+                    ..
+                } = a
+                {
+                    assert_eq!(withdrawn.len(), path_ids.len());
+                    recovered_v6 += withdrawn.len();
+                }
+            }
+        }
+        assert_eq!(recovered_v6, 1000);
     }
 }

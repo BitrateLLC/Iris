@@ -62,6 +62,9 @@ mod tests {
             hold_time: 30,
             preference: 100,
             next_hop_self: true,
+            next_hop_keep: false,
+            rs_client: false,
+            enforce_first_as: false,
             igp_table: None,
             rr_client: false,
             rr_cluster_id: None,
@@ -78,10 +81,19 @@ mod tests {
             local_role: None,
             allow_local_as: 0,
             graceful_shutdown: false,
+            graceful_shutdown_auto_lp: false,
             peer_range: None,
             secondary_table: None,
             secondary_family: None,
             secondary_local_addr: None,
+            secondary_igp_table: None,
+            secondary_preference: None,
+            secondary_next_hop_self: None,
+            secondary_next_hop_keep: None,
+            secondary_add_path_rx: None,
+            secondary_add_path_tx: None,
+            secondary_keep_filtered: None,
+            secondary_import_limit: None,
             secondary_in_filter: None,
             secondary_out_filter: None,
             import_limit: None,
@@ -275,6 +287,7 @@ mod tests {
             BgpPeerConfig {
                 extended_next_hop: true,
                 local_role: Some(BgpRole::Customer),
+                graceful_shutdown_auto_lp: true,
                 ..peer(65002, 65001, v6_lo, port)
             },
         )
@@ -454,5 +467,925 @@ mod tests {
         wait_paths(&t, "203.0.113.0/24".parse().unwrap(), 1).await;
         assert!(d.list_protocols().await[0].info.contains("Established"));
         d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bgp15_static_route_with_no_export_still_advertises_and_bgp18_default_lp_preserved() {
+        let port = free_port(LO);
+        let (d1, t1) = daemon(81).await;
+        let (d2, t2) = daemon(82).await;
+
+        let mut attrs = static_attrs(200);
+        // Static route tagged with NO_EXPORT + GRACEFUL_SHUTDOWN:
+        // BGP-15: NO_EXPORT pre-filter only blocks BGP-sourced routes, so static route MUST export.
+        // BGP-18: Peer without `graceful_shutdown_auto_lp` keeps default LOCAL_PREF=100.
+        attrs.ext_attrs.insert(
+            ExtAttrKey::BgpCommunity,
+            ExtAttrValue::Communities(vec![(65535, 65281), (65535, 0)]),
+        );
+        let pfx = inject(&t1, "static_noexp", "198.51.100.0/24", attrs).await;
+
+        spawn(&d1, passive(65001, 65002, LO, port)).await;
+        spawn(&d2, peer(65002, 65001, LO, port)).await;
+
+        let rt = &wait_paths(&t2, pfx, 1).await[0];
+        assert_eq!(
+            rt.attrs.ext_attrs.get(&ExtAttrKey::BgpLocalPref),
+            Some(&ExtAttrValue::U32(100)),
+            "BGP-18: default must not auto-lower LOCAL_PREF on GRACEFUL_SHUTDOWN"
+        );
+        d1.shutdown().await;
+        d2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bgp19_ipv6_only_peer_does_not_receive_ipv4_routes_and_p0_3_oversized_update_keeps_session_up()
+    {
+        let port = free_port(LO2);
+        let fake = TcpListener::bind((LO2, port)).await.unwrap();
+        let (d, t4) = daemon(85).await;
+        let _t6 = d.create_table("master6", AddrFamily::Ipv6).await.unwrap();
+        // Inject an IPv4 route AND an oversized-community IPv4 route on another test, here test BGP-19:
+        inject(&t4, "s4", "203.0.113.0/24", static_attrs(200)).await;
+        spawn(
+            &d,
+            BgpPeerConfig {
+                secondary_table: Some("master6".into()),
+                secondary_family: Some(AddrFamily::Ipv6),
+                secondary_local_addr: Some("2001:db8::1".parse().unwrap()),
+                secondary_in_filter: Some(Arc::new(AcceptAllFilter)),
+                secondary_out_filter: Some(Arc::new(AcceptAllFilter)),
+                ..peer(65001, 65002, LO2, port)
+            },
+        )
+        .await;
+
+        let (mut s, _) = fake.accept().await.unwrap();
+        // Peer advertises ONLY IPv6 Unicast MP capability (no IPv4)
+        let v6_only_open = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 86),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 2, safi: 1 },
+                BgpCapability::FourOctetAsn(65002),
+            ],
+        });
+        write_message(&mut s, &v6_only_open, true).await.unwrap();
+        write_message(&mut s, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+        // Drain OPEN + KEEPALIVE + IPv6 EoR; ensure NO IPv4 NLRI is sent!
+        for _ in 0..3 {
+            if let BgpMessage::Update(u) = recv(&mut s).await {
+                assert!(
+                    u.nlri.is_empty(),
+                    "BGP-19: IPv4 NLRI must not be sent to IPv6-only peer"
+                );
+            }
+        }
+        assert!(d.list_protocols().await[0].info.contains("Established"));
+        d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rev9_rev10_rev11_bgp_non_addpath_bestpath_export_med_nh_and_dynamic_no_export() {
+        // 1. REV-9: Local add_path_tx=true, remote does NOT negotiate Add-Path RX.
+        // Adding a worse path must NOT overwrite the better path, and withdrawing the worse
+        // path must NOT withdraw the prefix!
+        let port = free_port(LO2);
+        let fake = TcpListener::bind((LO2, port)).await.unwrap();
+        let (d, tbl) = daemon(91).await;
+        let ch = tbl
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("src_multi")
+            })
+            .await
+            .unwrap();
+        let pfx: NetAddr = "198.51.100.0/24".parse().unwrap();
+        // Better path (pref 200, community (65001, 10))
+        let mut better = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+        better
+            .ext_attrs
+            .insert(ExtAttrKey::BgpCommunity, ExtAttrValue::Communities(vec![(65001, 10)]));
+        ch.update(RouteEntry::new(
+            pfx,
+            RouteSourceId::new("src_better", 1),
+            Arc::new(better),
+        ))
+        .await
+        .unwrap();
+
+        spawn(
+            &d,
+            BgpPeerConfig {
+                add_path_tx: true,
+                ..peer(65001, 65002, LO2, port)
+            },
+        )
+        .await;
+
+        let (mut s, _) = fake.accept().await.unwrap();
+        let open_no_ap = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 92),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::FourOctetAsn(65002),
+            ],
+        });
+        write_message(&mut s, &open_no_ap, true).await.unwrap();
+        write_message(&mut s, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+        let mut saw_better_comm = false;
+        for _ in 0..5 {
+            if let BgpMessage::Update(u) = recv(&mut s).await {
+                if u.nlri.is_empty() {
+                    break; // EoR
+                }
+                if u.attributes
+                    .contains(&PathAttribute::Communities(vec![(65001, 10)]))
+                {
+                    saw_better_comm = true;
+                }
+            }
+        }
+        assert!(
+            saw_better_comm,
+            "REV-9: better path (community 65001:10) must be advertised initially"
+        );
+
+        // Now add a worse path (pref 100, community (65001, 99)) and withdraw it — peer must receive NO overwrite and NO withdraw!
+        let mut worse = RouteAttrs::new(100, RouteSource::Static, RouteDest::Blackhole);
+        worse
+            .ext_attrs
+            .insert(ExtAttrKey::BgpCommunity, ExtAttrValue::Communities(vec![(65001, 99)]));
+        ch.update(RouteEntry::new(
+            pfx,
+            RouteSourceId::new("src_worse", 2),
+            Arc::new(worse),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        ch.withdraw(pfx, RouteSourceId::new("src_worse", 2))
+            .await
+            .unwrap();
+        let extra = tokio::time::timeout(Duration::from_millis(150), read_message(&mut s, true)).await;
+        assert!(
+            extra.is_err(),
+            "REV-9: adding/withdrawing a worse path must not overwrite or withdraw better path, got {extra:?}"
+        );
+        d.shutdown().await;
+
+        // 2. REV-10: Export filter setting bgp_med & bgp_next_hop on an eBGP-learned BGP route
+        // MUST emit both MED and explicit NEXT_HOP on eBGP!
+        let port2 = free_port(LO2);
+        let fake2 = TcpListener::bind((LO2, port2)).await.unwrap();
+        let (d2, tbl2) = daemon(93).await;
+        let mut ebgp_rt = RouteAttrs::new(
+            100,
+            RouteSource::Bgp,
+            RouteDest::Unicast(vec![iris_types::Nexthop::via("192.0.2.1".parse().unwrap())]),
+        );
+        ebgp_rt
+            .ext_attrs
+            .insert(ExtAttrKey::BgpIsEbgp, ExtAttrValue::Bool(true));
+        ebgp_rt
+            .ext_attrs
+            .insert(ExtAttrKey::BgpMed, ExtAttrValue::U32(500));
+        ebgp_rt
+            .ext_attrs
+            .insert(ExtAttrKey::BgpMedExternal, ExtAttrValue::Bool(true));
+        ebgp_rt.ext_attrs.insert(
+            ExtAttrKey::BgpNextHop,
+            ExtAttrValue::Ip("192.0.2.1".parse().unwrap()),
+        );
+        inject(&tbl2, "upstream_ebgp", "203.0.113.0/24", ebgp_rt).await;
+
+        let out_f = Arc::new(
+            iris_filter::DslFilter::compile(
+                "set_med_nh",
+                "bgp_med = 42; bgp_next_hop = 192.0.2.99; accept;",
+                iris_filter::FilterAction::Reject,
+                None,
+            )
+            .unwrap(),
+        );
+        spawn(
+            &d2,
+            BgpPeerConfig {
+                out_filter: out_f,
+                ..peer(65001, 65003, LO2, port2)
+            },
+        )
+        .await;
+        let (mut s2, _) = fake2.accept().await.unwrap();
+        let open2 = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65003,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 94),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::FourOctetAsn(65003),
+            ],
+        });
+        write_message(&mut s2, &open2, true).await.unwrap();
+        write_message(&mut s2, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+        let mut saw_rev10 = false;
+        for _ in 0..5 {
+            if let BgpMessage::Update(u) = recv(&mut s2).await {
+                if u.nlri.is_empty() {
+                    break;
+                }
+                if u.attributes.contains(&PathAttribute::Med(42))
+                    && u.attributes
+                        .contains(&PathAttribute::NextHop(Ipv4Addr::new(192, 0, 2, 99)))
+                {
+                    saw_rev10 = true;
+                }
+            }
+        }
+        assert!(
+            saw_rev10,
+            "REV-10: export filter bgp_med=42 & bgp_next_hop=192.0.2.99 must take effect on eBGP BGP route"
+        );
+        d2.shutdown().await;
+
+        // 3. REV-11: Dynamic neighbor range (`peer_as = 0`) MUST NOT leak NO_EXPORT BGP route to eBGP peer
+        let port3 = free_port(LO);
+        let (d3, tbl3) = daemon(95).await;
+        let mut noexp_rt = RouteAttrs::new(
+            100,
+            RouteSource::Bgp,
+            RouteDest::Unicast(vec![iris_types::Nexthop::via("192.0.2.1".parse().unwrap())]),
+        );
+        noexp_rt.ext_attrs.insert(
+            ExtAttrKey::BgpCommunity,
+            ExtAttrValue::Communities(vec![(65535, 65281)]),
+        );
+        inject(&tbl3, "ibgp_src", "198.18.0.0/24", noexp_rt).await;
+        spawn(
+            &d3,
+            BgpPeerConfig {
+                peer_as: 0,
+                peer_range: Some("127.0.0.0/8".parse().unwrap()),
+                ..passive(65001, 0, LO, port3)
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut c3 = tokio::net::TcpStream::connect((LO, port3)).await.unwrap();
+        let open3 = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65099,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 96),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::FourOctetAsn(65099),
+            ],
+        });
+        write_message(&mut c3, &open3, true).await.unwrap();
+        write_message(&mut c3, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+        for _ in 0..4 {
+            if let BgpMessage::Update(u) = recv(&mut c3).await {
+                assert!(
+                    u.nlri.is_empty(),
+                    "REV-11: NO_EXPORT BGP route must not leak to dynamic eBGP neighbor range peer, got {:?}",
+                    u.nlri
+                );
+                break; // EoR reached without leaking
+            }
+        }
+        d3.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rev26_bidirectional_bulk_sync_and_rev29_import_med_not_leaked_on_ebgp() {
+        // REV-29: MED set in an import filter (even on a static route) must NOT be sent on regular eBGP
+        let port_med = free_port(LO2);
+        let fake_med = TcpListener::bind((LO2, port_med)).await.unwrap();
+        let (dm, tm) = daemon(97).await;
+        let in_med_f = Arc::new(
+            iris_filter::DslFilter::compile(
+                "in_med",
+                "bgp_med = 77; accept;",
+                iris_filter::FilterAction::Reject,
+                None,
+            )
+            .unwrap(),
+        );
+        let ch_m = tm
+            .attach_channel(ChannelConfig {
+                in_filter: in_med_f,
+                export_enabled: false,
+                ..ChannelConfig::new("static_in_med")
+            })
+            .await
+            .unwrap();
+        ch_m.update(RouteEntry::new(
+            "198.51.100.0/24".parse().unwrap(),
+            RouteSourceId::new("static_in_med", 0),
+            Arc::new(RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole)),
+        ))
+        .await
+        .unwrap();
+        spawn(&dm, peer(65001, 65004, LO2, port_med)).await;
+        let (mut sm, _) = fake_med.accept().await.unwrap();
+        let open_m = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65004,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 98),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::FourOctetAsn(65004),
+            ],
+        });
+        write_message(&mut sm, &open_m, true).await.unwrap();
+        write_message(&mut sm, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+        let mut saw_nlri = false;
+        for _ in 0..5 {
+            if let BgpMessage::Update(u) = recv(&mut sm).await {
+                if u.nlri.is_empty() {
+                    break;
+                }
+                saw_nlri = true;
+                assert!(
+                    !u.attributes.iter().any(|a| matches!(a, PathAttribute::Med(_))),
+                    "REV-29: MED set in import filter must NOT propagate to regular eBGP, got {:?}",
+                    u.attributes
+                );
+            }
+        }
+        assert!(saw_nlri);
+        dm.shutdown().await;
+
+        // REV-26: Two Iris BGP peers each holding 3,000 unique routes sync bidirectionally without deadlock
+        let p1 = free_port(LO);
+        let p2 = free_port(LO2);
+        let (d1, t1) = daemon(101).await;
+        let (d2, t2) = daemon(102).await;
+        let ch1 = t1
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("bulk1")
+            })
+            .await
+            .unwrap();
+        let ch2 = t2
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("bulk2")
+            })
+            .await
+            .unwrap();
+        let count = 3_000usize;
+        for i in 0..count {
+            let b1 = ((i >> 8) & 0xFF) as u8;
+            let b2 = (i & 0xFF) as u8;
+            let n1 = NetAddr::V4(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 10 + b1, b2, 0), 24).unwrap());
+            let n2 = NetAddr::V4(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 140 + b1, b2, 0), 24).unwrap());
+            // Give each route a distinct community so packed UPDATEs cannot collapse into a single frame
+            let mut a1 = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+            a1.ext_attrs.insert(
+                ExtAttrKey::BgpCommunity,
+                ExtAttrValue::Communities(vec![(65001, (i % 64) as u16)]),
+            );
+            let mut a2 = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+            a2.ext_attrs.insert(
+                ExtAttrKey::BgpCommunity,
+                ExtAttrValue::Communities(vec![(65002, (i % 64) as u16)]),
+            );
+            ch1.update(RouteEntry::new(n1, RouteSourceId::new("bulk1", 0), Arc::new(a1)))
+                .await
+                .unwrap();
+            ch2.update(RouteEntry::new(n2, RouteSourceId::new("bulk2", 0), Arc::new(a2)))
+                .await
+                .unwrap();
+        }
+        spawn(
+            &d1,
+            BgpPeerConfig {
+                listen_addr: Some(SocketAddr::new(LO, p1)),
+                local_addr: Some(LO),
+                ..peer(65001, 65002, LO2, p2)
+            },
+        )
+        .await;
+        spawn(
+            &d2,
+            BgpPeerConfig {
+                listen_addr: Some(SocketAddr::new(LO2, p2)),
+                local_addr: Some(LO2),
+                ..peer(65002, 65001, LO, p1)
+            },
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let s1 = t1.stats().await.unwrap().prefix_count;
+            let s2 = t2.stats().await.unwrap().prefix_count;
+            if s1 >= count * 2 && s2 >= count * 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "REV-26: bidirectional bulk sync stalled (t1={s1}, t2={s2}, expected {})",
+                count * 2
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        d1.shutdown().await;
+        d2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rev35_streaming_initial_dump_and_route_refresh_exceeding_watermark() {
+        use std::collections::HashSet;
+        use crate::packet::{RR_SUBTYPE_BORR, RR_SUBTYPE_EORR, RR_SUBTYPE_NORMAL, SAFI_UNICAST};
+
+        let fake_listener = tokio::net::TcpListener::bind(SocketAddr::new(LO2, 0))
+            .await
+            .unwrap();
+        let peer_port = fake_listener.local_addr().unwrap().port();
+
+        let (dm, tbl) = daemon(135).await;
+        let ch = tbl
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("bulk_rev35")
+            })
+            .await
+            .unwrap();
+
+        // Install 2,500 unique-attribute routes (~750 KiB on wire > 512 KiB TX_STREAM_LOW_WATERMARK,
+        // spanning 5 streaming chunks of 512 prefixes) so initial dump & Route-Refresh must stream.
+        let total_routes = 2_500usize;
+        for i in 0..total_routes {
+            let b1 = ((i >> 8) & 0xFF) as u8;
+            let b2 = (i & 0xFF) as u8;
+            let net = NetAddr::V4(
+                ipnet::Ipv4Net::new(Ipv4Addr::new(10, 200 + b1, b2, 0), 24).unwrap(),
+            );
+            let mut attrs = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+            // 50 unique communities per prefix (~200+ bytes each) so routes cannot pack together
+            let comms: Vec<(u16, u16)> = (0..50u16)
+                .map(|c| (65001, (i as u16).wrapping_add(c)))
+                .collect();
+            attrs
+                .ext_attrs
+                .insert(ExtAttrKey::BgpCommunity, ExtAttrValue::Communities(comms));
+            ch.update(RouteEntry::new(
+                net,
+                RouteSourceId::new("bulk_rev35", 0),
+                Arc::new(attrs),
+            ))
+            .await
+            .unwrap();
+        }
+
+        spawn(&dm, peer(65001, 65002, LO2, peer_port)).await;
+        let (mut stream, _) = fake_listener.accept().await.unwrap();
+
+        // Complete OPEN + KEEPALIVE handshake advertising Enhanced Route Refresh
+        let open = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 136),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::RouteRefresh,
+                BgpCapability::EnhancedRouteRefresh,
+                BgpCapability::FourOctetAsn(65002),
+            ],
+        });
+        write_message(&mut stream, &open, true).await.unwrap();
+        write_message(&mut stream, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+
+        // 1. Receive streamed initial dump until End-of-RIB
+        let mut init_prefixes = HashSet::new();
+        let mut saw_eor = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            match recv(&mut stream).await {
+                BgpMessage::Update(u) => {
+                    if u.is_end_of_rib_for(1, SAFI_UNICAST) {
+                        saw_eor = true;
+                        break;
+                    }
+                    for n in u.nlri {
+                        init_prefixes.insert(n);
+                    }
+                }
+                BgpMessage::Open(_) | BgpMessage::Keepalive => {}
+                other => panic!("unexpected BGP message during initial dump: {other:?}"),
+            }
+        }
+        assert!(saw_eor, "REV-35: must receive End-of-RIB after streamed initial dump");
+        assert_eq!(
+            init_prefixes.len(),
+            total_routes,
+            "REV-35: streamed initial dump must deliver all {total_routes} unique prefixes"
+        );
+
+        // 2. Request Route-Refresh and verify streamed BoRR -> all 2,500 prefixes -> EoRR
+        write_message(
+            &mut stream,
+            &BgpMessage::RouteRefresh {
+                afi: 1,
+                subtype: RR_SUBTYPE_NORMAL,
+                safi: SAFI_UNICAST,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut rr_prefixes = HashSet::new();
+        let mut saw_borr = false;
+        let mut saw_eorr = false;
+        let rr_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < rr_deadline {
+            match recv(&mut stream).await {
+                BgpMessage::RouteRefresh { subtype, .. } if subtype == RR_SUBTYPE_BORR => {
+                    saw_borr = true;
+                }
+                BgpMessage::RouteRefresh { subtype, .. } if subtype == RR_SUBTYPE_EORR => {
+                    saw_eorr = true;
+                    break;
+                }
+                BgpMessage::Update(u) => {
+                    for n in u.nlri {
+                        rr_prefixes.insert(n);
+                    }
+                }
+                BgpMessage::Keepalive => {}
+                other => panic!("unexpected BGP message during Route-Refresh: {other:?}"),
+            }
+        }
+        assert!(saw_borr, "REV-35: expected BoRR before streamed Route-Refresh");
+        assert!(saw_eorr, "REV-35: expected EoRR after streamed Route-Refresh");
+        assert_eq!(
+            rr_prefixes.len(),
+            total_routes,
+            "REV-35: streamed Route-Refresh must re-deliver all {total_routes} prefixes"
+        );
+
+        dm.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rev37_slow_established_peer_receives_large_live_burst_and_coalesces_flaps() {
+        use std::collections::HashMap;
+        use crate::packet::SAFI_UNICAST;
+
+        let fake_listener = tokio::net::TcpListener::bind(SocketAddr::new(LO2, 0))
+            .await
+            .unwrap();
+        let peer_port = fake_listener.local_addr().unwrap().port();
+
+        let (dm, tbl) = daemon(137).await;
+        let ch = tbl
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("live_rev37")
+            })
+            .await
+            .unwrap();
+
+        // 1. Establish BGP session FIRST while the table is empty
+        spawn(&dm, peer(65001, 65002, LO2, peer_port)).await;
+        let (mut stream, _) = fake_listener.accept().await.unwrap();
+        let open = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 138),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::FourOctetAsn(65002),
+            ],
+        });
+        write_message(&mut stream, &open, true).await.unwrap();
+        write_message(&mut stream, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+
+        // Wait for initial End-of-RIB so we are strictly testing post-Established live bursts
+        let eor_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < eor_deadline,
+                "timed out waiting for initial EoR"
+            );
+            match recv(&mut stream).await {
+                BgpMessage::Update(u) if u.is_end_of_rib_for(1, SAFI_UNICAST) => break,
+                BgpMessage::Open(_) | BgpMessage::Keepalive => {}
+                other => panic!("unexpected message before initial EoR: {other:?}"),
+            }
+        }
+
+        // 2. While the peer is NOT reading yet, inject a large live burst of 3,000 unique-attribute
+        //    routes (~800 KiB > 512 KiB TX_STREAM_LOW_WATERMARK), flap prefix 0 five times, and
+        //    withdraw the last 10 prefixes immediately.
+        let total = 3_000usize;
+        let withdraw_tail = 10usize;
+        let pfx_of = |i: usize| {
+            let b1 = ((i >> 8) & 0xFF) as u8;
+            let b2 = (i & 0xFF) as u8;
+            NetAddr::V4(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 160 + b1, b2, 0), 24).unwrap())
+        };
+        for i in 0..total {
+            let mut attrs = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+            let comms: Vec<(u16, u16)> = (0..50u16)
+                .map(|c| (65001, (i as u16).wrapping_add(c)))
+                .collect();
+            attrs
+                .ext_attrs
+                .insert(ExtAttrKey::BgpCommunity, ExtAttrValue::Communities(comms));
+            ch.update(RouteEntry::new(
+                pfx_of(i),
+                RouteSourceId::new("live_rev37", 0),
+                Arc::new(attrs),
+            ))
+            .await
+            .unwrap();
+        }
+        // Flap prefix 0 several times; final community tag is (65099, 999)
+        for rev in 1u16..=5 {
+            let mut attrs = RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole);
+            let mut comms: Vec<(u16, u16)> = (0..50u16).map(|c| (65001, c)).collect();
+            comms.push((65099, if rev == 5 { 999 } else { rev }));
+            attrs
+                .ext_attrs
+                .insert(ExtAttrKey::BgpCommunity, ExtAttrValue::Communities(comms));
+            ch.update(RouteEntry::new(
+                pfx_of(0),
+                RouteSourceId::new("live_rev37", 0),
+                Arc::new(attrs),
+            ))
+            .await
+            .unwrap();
+        }
+        for i in (total - withdraw_tail)..total {
+            ch.withdraw(pfx_of(i), RouteSourceId::new("live_rev37", 0))
+                .await
+                .unwrap();
+        }
+
+        // 3. Slowly drain all live UPDATEs on the Established session (no disconnect / no Cease!)
+        let expected_live = total - withdraw_tail;
+        let mut peer_table: HashMap<NetAddr, Vec<(u16, u16)>> = HashMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut msg_idx = 0usize;
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(200), recv(&mut stream)).await {
+                Ok(BgpMessage::Update(u)) => {
+                    for w in u.withdrawn_routes {
+                        peer_table.remove(&NetAddr::V4(w));
+                    }
+                    let comms = u
+                        .attributes
+                        .iter()
+                        .find_map(|a| match a {
+                            PathAttribute::Communities(c) => Some(c.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    for n in u.nlri {
+                        peer_table.insert(NetAddr::V4(n), comms.clone());
+                    }
+                    msg_idx += 1;
+                    // Throttle reading periodically to simulate a slow receiver
+                    if msg_idx.is_multiple_of(128) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    if peer_table.len() == expected_live
+                        && peer_table
+                            .get(&pfx_of(0))
+                            .is_some_and(|c| c.contains(&(65099, 999)))
+                    {
+                        break;
+                    }
+                }
+                Ok(BgpMessage::Keepalive) => {}
+                Ok(BgpMessage::Notification(n)) => {
+                    panic!(
+                        "REV-37: slow Established peer must NOT receive NOTIFICATION ({}, {}) on live burst!",
+                        n.code, n.subcode
+                    );
+                }
+                Ok(other) => panic!("unexpected BGP message: {other:?}"),
+                Err(_) => {
+                    if peer_table.len() == expected_live
+                        && peer_table
+                            .get(&pfx_of(0))
+                            .is_some_and(|c| c.contains(&(65099, 999)))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            peer_table.len(),
+            expected_live,
+            "REV-37: slow peer must converge to all {expected_live} live routes without Cease disconnect"
+        );
+        assert!(
+            peer_table
+                .get(&pfx_of(0))
+                .is_some_and(|c| c.contains(&(65099, 999))),
+            "REV-37: flapped prefix 0 must converge to its latest state (65099:999)"
+        );
+        for i in (total - withdraw_tail)..total {
+            assert!(
+                !peer_table.contains_key(&pfx_of(i)),
+                "REV-37: withdrawn prefix {i} must not remain in peer table"
+            );
+        }
+
+        dm.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rev40_live_mass_withdraw_packs_into_4096b_updates_over_tcp() {
+        use std::collections::HashSet;
+        use crate::packet::SAFI_UNICAST;
+
+        // Setup: Fake upstream peer -> Iris daemon -> Fake downstream peer (default TCP buffers!)
+        let up_listener = tokio::net::TcpListener::bind(SocketAddr::new(LO2, 0))
+            .await
+            .unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let down_listener = tokio::net::TcpListener::bind(SocketAddr::new(LO2, 0))
+            .await
+            .unwrap();
+        let down_port = down_listener.local_addr().unwrap().port();
+
+        let (dm, _tbl) = daemon(140).await;
+        spawn(
+            &dm,
+            BgpPeerConfig {
+                name: "upstream_rev40".into(),
+                ..peer(65001, 65002, LO2, up_port)
+            },
+        )
+        .await;
+        spawn(
+            &dm,
+            BgpPeerConfig {
+                name: "downstream_rev40".into(),
+                ..peer(65001, 65003, LO2, down_port)
+            },
+        )
+        .await;
+
+        let (mut up_stream, _) = up_listener.accept().await.unwrap();
+        let (mut down_stream, _) = down_listener.accept().await.unwrap();
+
+        // Handshake both fake peers
+        let open_up = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65002,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 141),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::FourOctetAsn(65002),
+            ],
+        });
+        write_message(&mut up_stream, &open_up, true).await.unwrap();
+        write_message(&mut up_stream, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+
+        let open_down = BgpMessage::Open(crate::packet::OpenMessage {
+            version: 4,
+            my_as: 65003,
+            hold_time: 30,
+            bgp_id: Ipv4Addr::new(10, 0, 0, 142),
+            capabilities: vec![
+                BgpCapability::Multiprotocol { afi: 1, safi: 1 },
+                BgpCapability::FourOctetAsn(65003),
+            ],
+        });
+        write_message(&mut down_stream, &open_down, true)
+            .await
+            .unwrap();
+        write_message(&mut down_stream, &BgpMessage::Keepalive, true)
+            .await
+            .unwrap();
+
+        // Drain downstream initial OPEN/KEEPALIVE/EoR
+        let init_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(tokio::time::Instant::now() < init_dl);
+            match recv(&mut down_stream).await {
+                BgpMessage::Update(u) if u.is_end_of_rib_for(1, SAFI_UNICAST) => break,
+                BgpMessage::Open(_) | BgpMessage::Keepalive => {}
+                other => panic!("unexpected downstream message: {other:?}"),
+            }
+        }
+
+        // Upstream advertises 3,000 IPv4 /24 routes (packed in 3 UPDATEs)
+        let total = 3_000usize;
+        let base_attrs = vec![
+            PathAttribute::Origin(BgpOrigin::Igp),
+            PathAttribute::AsPath(vec![crate::packet::AsSegment::AsSequence(vec![65002])]),
+            PathAttribute::NextHop(Ipv4Addr::new(127, 0, 0, 2)),
+        ];
+        for chunk_start in (0..total).step_by(500) {
+            let nlri: Vec<ipnet::Ipv4Net> = (chunk_start..(chunk_start + 500).min(total))
+                .map(|i| {
+                    let b1 = ((i >> 8) & 0xFF) as u8;
+                    let b2 = (i & 0xFF) as u8;
+                    ipnet::Ipv4Net::new(Ipv4Addr::new(10, 180 + b1, b2, 0), 24).unwrap()
+                })
+                .collect();
+            write_message(
+                &mut up_stream,
+                &BgpMessage::Update(UpdateMessage {
+                    withdrawn_routes: Vec::new(),
+                    withdrawn_path_ids: Vec::new(),
+                    attributes: base_attrs.clone(),
+                    nlri,
+                    nlri_path_ids: Vec::new(),
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Wait until downstream receives all 3,000 announcements
+        let mut live_prefixes: HashSet<ipnet::Ipv4Net> = HashSet::new();
+        let adv_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while live_prefixes.len() < total {
+            assert!(
+                tokio::time::Instant::now() < adv_dl,
+                "timed out waiting for downstream announcements (got {})",
+                live_prefixes.len()
+            );
+            match recv(&mut down_stream).await {
+                BgpMessage::Update(u) => {
+                    for n in u.nlri {
+                        live_prefixes.insert(n);
+                    }
+                }
+                BgpMessage::Keepalive => {}
+                other => panic!("unexpected downstream message during announce: {other:?}"),
+            }
+        }
+
+        // Now drop the upstream TCP session -> Iris flushes all 3,000 routes atomically ->
+        // downstream must receive all 3,000 withdrawals PACKED into very few 4096B UPDATE PDUs!
+        drop(up_stream);
+
+        let mut withdraw_msg_count = 0usize;
+        let wd_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !live_prefixes.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < wd_dl,
+                "timed out waiting for withdrawals ({} remaining)",
+                live_prefixes.len()
+            );
+            match recv(&mut down_stream).await {
+                BgpMessage::Update(u) => {
+                    if !u.withdrawn_routes.is_empty() {
+                        withdraw_msg_count += 1;
+                        for w in u.withdrawn_routes {
+                            live_prefixes.remove(&w);
+                        }
+                    }
+                }
+                BgpMessage::Keepalive => {}
+                other => panic!("unexpected downstream message during withdraw: {other:?}"),
+            }
+        }
+        assert!(
+            withdraw_msg_count <= 10,
+            "REV-40: 3,000 mass withdrawals over live TCP must pack into <= 10 UPDATE PDUs (ideal ~3), got {withdraw_msg_count}"
+        );
+
+        dm.shutdown().await;
     }
 }

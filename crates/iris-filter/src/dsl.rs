@@ -44,12 +44,59 @@ pub struct PrefixMatcher {
 
 impl PrefixMatcher {
     pub fn matches(&self, candidate: &NetAddr) -> bool {
-        if !self.net.contains_net(candidate) {
+        let plen = candidate.prefix_len();
+        if plen < self.min_len || plen > self.max_len {
             return false;
         }
-        let plen = candidate.prefix_len();
-        plen >= self.min_len && plen <= self.max_len
+        match (&self.net, candidate) {
+            (NetAddr::V4(pat), NetAddr::V4(cand)) => {
+                let common = plen.min(pat.prefix_len());
+                if common == 0 {
+                    true
+                } else {
+                    let mask = !0u32 << (32 - common);
+                    (u32::from(pat.network()) & mask) == (u32::from(cand.network()) & mask)
+                }
+            }
+            (NetAddr::V6(pat), NetAddr::V6(cand)) => {
+                let common = plen.min(pat.prefix_len());
+                if common == 0 {
+                    true
+                } else {
+                    let mask = !0u128 << (128 - common);
+                    (u128::from(pat.network()) & mask) == (u128::from(cand.network()) & mask)
+                }
+            }
+            _ => false,
+        }
     }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Pattern for standard BGP community `(hi, lo)` where `None` is a `*` wildcard.
@@ -106,17 +153,20 @@ enum Expr {
     Int(i64),
     Str(String),
     Ip(IpAddr),
+    Net(NetAddr),
     RoaStatus(RoaStatus),
     Source(RouteSource),
     DestKind(DestKind),
     CommPair(CommPattern),
     LargeCommTriple(LargeCommPattern),
     ExtComm(u64),
-    PrefixSet(Vec<PrefixMatcher>),
-    IntSet(Vec<i64>),
-    CommSet(Vec<CommPattern>),
-    LargeCommSet(Vec<LargeCommPattern>),
-    ExtCommSet(Vec<u64>),
+    PrefixSet(Arc<[PrefixMatcher]>),
+    IntSet(Arc<[(i64, i64)]>),
+    IpSet(Arc<[IpAddr]>),
+    SourceSet(Arc<[RouteSource]>),
+    CommSet(Arc<[CommPattern]>),
+    LargeCommSet(Arc<[LargeCommPattern]>),
+    ExtCommSet(Arc<[u64]>),
     Var(VarRef),
     LocalVar(String),
     Call {
@@ -124,7 +174,7 @@ enum Expr {
         args: Vec<Expr>,
     },
     Defined(VarRef),
-    RoaCheck,
+    RoaCheck(Option<(Box<Expr>, Box<Expr>)>),
     Not(Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -178,10 +228,12 @@ enum VarRef {
 
 #[derive(Debug, Clone)]
 enum Stmt {
-    Accept,
-    Reject,
+    Accept(Option<String>),
+    Reject(Option<String>),
     SetPref(Expr),
     SetIgpMetric(Expr),
+    SetOspfMetric1(Expr),
+    SetOspfMetric2(Expr),
     SetOspfTag(Expr),
     SetGw(IpAddr),
     SetDest(DestKind),
@@ -243,6 +295,7 @@ enum Token {
     Colon,
     Semi,
     Dot,
+    DotDot,
     Arrow,
     Plus,
     Minus,
@@ -301,14 +354,13 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
             continue;
         }
 
-        // String literal ("..." or '...')
+        // String literal ("..." or '...') — preserve valid UTF-8 characters
         if b == b'"' || b == b'\'' {
             let quote = b;
             let start = i;
             i += 1;
-            let mut s = String::new();
+            let str_start = i;
             while i < bytes.len() && bytes[i] != quote {
-                s.push(bytes[i] as char);
                 i += 1;
             }
             if i >= bytes.len() {
@@ -317,6 +369,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                     msg: "unterminated string literal".into(),
                 });
             }
+            let s = input[str_start..i].to_string();
             i += 1;
             tokens.push(Token::Str(s));
             continue;
@@ -334,6 +387,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
                 b"&&" => Some(Token::AndAnd),
                 b"||" => Some(Token::OrOr),
                 b"->" => Some(Token::Arrow),
+                b".." => Some(Token::DotDot),
                 _ => None,
             };
             if let Some(t) = tok {
@@ -382,7 +436,7 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
             let mut j = i;
             while j < bytes.len()
                 && (bytes[j].is_ascii_alphanumeric()
-                    || bytes[j] == b'.'
+                    || (bytes[j] == b'.' && bytes.get(j + 1) != Some(&b'.'))
                     || bytes[j] == b':'
                     || bytes[j] == b'/'
                     || bytes[j] == b'_')
@@ -698,18 +752,24 @@ impl Parser {
         let ident = self.expect_ident()?;
         match ident.as_str() {
             "accept" => {
-                if matches!(self.peek(), Some(Token::Str(_))) {
+                let msg = if let Some(Token::Str(s)) = self.peek().cloned() {
                     self.next();
-                }
+                    Some(s)
+                } else {
+                    None
+                };
                 self.expect(Token::Semi)?;
-                Ok(Stmt::Accept)
+                Ok(Stmt::Accept(msg))
             }
             "reject" => {
-                if matches!(self.peek(), Some(Token::Str(_))) {
+                let msg = if let Some(Token::Str(s)) = self.peek().cloned() {
                     self.next();
-                }
+                    Some(s)
+                } else {
+                    None
+                };
                 self.expect(Token::Semi)?;
-                Ok(Stmt::Reject)
+                Ok(Stmt::Reject(msg))
             }
             "if" => {
                 let cond = self.parse_expr()?;
@@ -718,7 +778,10 @@ impl Parser {
                     return Err(DslError::Parse(format!("expected 'then', got '{kw}'")));
                 }
                 let then_body = self.parse_block_or_single()?;
-                let else_body = if matches!(self.peek(), Some(Token::Ident(s)) if s == "else") {
+                // REV-23: Do not consume `else:` (a `case` default arm label) as an `if` else-branch!
+                let else_body = if matches!(self.peek(), Some(Token::Ident(s)) if s == "else")
+                    && self.peek_at(1) != Some(&Token::Colon)
+                {
                     self.next();
                     self.parse_block_or_single()?
                 } else {
@@ -745,7 +808,7 @@ impl Parser {
                     {
                         self.next();
                         self.expect(Token::Colon)?;
-                        else_body = self.parse_block_or_single()?;
+                        else_body = self.parse_case_arm_body()?;
                         continue;
                     }
                     let mut keys = Vec::new();
@@ -758,7 +821,7 @@ impl Parser {
                         }
                     }
                     self.expect(Token::Colon)?;
-                    let body = self.parse_block_or_single()?;
+                    let body = self.parse_case_arm_body()?;
                     arms.push((keys, body));
                 }
                 self.expect(Token::RBrace)?;
@@ -821,6 +884,18 @@ impl Parser {
                 let expr = self.parse_expr()?;
                 self.expect(Token::Semi)?;
                 Ok(Stmt::SetIgpMetric(expr))
+            }
+            "ospf_metric1" => {
+                self.expect(Token::Eq)?;
+                let expr = self.parse_expr()?;
+                self.expect(Token::Semi)?;
+                Ok(Stmt::SetOspfMetric1(expr))
+            }
+            "ospf_metric2" => {
+                self.expect(Token::Eq)?;
+                let expr = self.parse_expr()?;
+                self.expect(Token::Semi)?;
+                Ok(Stmt::SetOspfMetric2(expr))
             }
             "ospf_tag" => {
                 self.expect(Token::Eq)?;
@@ -1031,26 +1106,89 @@ impl Parser {
         }
     }
 
-    fn parse_expr(&mut self) -> Result<Expr, DslError> {
-        self.parse_or()
-    }
-
-    fn parse_or(&mut self) -> Result<Expr, DslError> {
-        let mut left = self.parse_and()?;
-        while self.peek() == Some(&Token::OrOr) {
-            self.next();
-            let right = self.parse_and()?;
-            left = Expr::Or(Box::new(left), Box::new(right));
+    /// Parses a `case` arm body: either `{ ... }` or one or more statements up to the next
+    /// case label (`<label>:`, `else:`) or closing `}` (matching BIRD2 grammar).
+    fn parse_case_arm_body(&mut self) -> Result<Vec<Stmt>, DslError> {
+        if self.peek() == Some(&Token::LBrace) {
+            return self.parse_block_or_single();
         }
-        Ok(left)
+        let mut stmts = Vec::new();
+        while self.peek().is_some() && self.peek() != Some(&Token::RBrace) {
+            if self.peek() == Some(&Token::Semi) {
+                self.next();
+                continue;
+            }
+            if self.is_case_label_ahead() {
+                break;
+            }
+            stmts.push(self.parse_stmt()?);
+        }
+        Ok(stmts)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, DslError> {
+    /// Lookahead check for whether the current position starts a new `case` arm label (`else:` or `<expr>, ...:`).
+    fn is_case_label_ahead(&self) -> bool {
+        if matches!(self.peek(), Some(Token::Ident(s)) if s == "else")
+            && self.peek_at(1) == Some(&Token::Colon)
+        {
+            return true;
+        }
+        // REV-23: Statement keywords can never start a `case` arm label; without this guard,
+        // `if cond then { ... }` (which has no trailing `;`) would scan past `{ ... }` into
+        // the `:` of the next case arm!
+        if matches!(
+            self.peek(),
+            Some(Token::Ident(s))
+                if matches!(
+                    s.as_str(),
+                    "if" | "case" | "accept" | "reject" | "return" | "print" | "printn"
+                )
+        ) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut offset = 0usize;
+        while let Some(tok) = self.peek_at(offset) {
+            match tok {
+                // `{` at top level begins a statement block (e.g. `if ... then {`), never a case label
+                Token::LBrace if depth == 0 => return false,
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Token::Colon if depth == 0 => return true,
+                Token::Semi if depth == 0 => return false,
+                _ => {}
+            }
+            offset += 1;
+        }
+        false
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, DslError> {
+        self.parse_logical()
+    }
+
+    /// BIRD2 grammar (`conf/confbase.Y:166`): `&&` and `||` have equal precedence and are left-associative.
+    fn parse_logical(&mut self) -> Result<Expr, DslError> {
         let mut left = self.parse_unary()?;
-        while self.peek() == Some(&Token::AndAnd) {
-            self.next();
-            let right = self.parse_unary()?;
-            left = Expr::And(Box::new(left), Box::new(right));
+        loop {
+            match self.peek() {
+                Some(Token::AndAnd) => {
+                    self.next();
+                    let right = self.parse_unary()?;
+                    left = Expr::And(Box::new(left), Box::new(right));
+                }
+                Some(Token::OrOr) => {
+                    self.next();
+                    let right = self.parse_unary()?;
+                    left = Expr::Or(Box::new(left), Box::new(right));
+                }
+                _ => break,
+            }
         }
         Ok(left)
     }
@@ -1193,7 +1331,7 @@ impl Parser {
     fn parse_bracket_set(&mut self) -> Result<Expr, DslError> {
         if self.peek() == Some(&Token::RBracket) {
             self.next();
-            return Ok(Expr::PrefixSet(Vec::new()));
+            return Ok(Expr::PrefixSet(Arc::from([])));
         }
 
         match self.peek() {
@@ -1213,6 +1351,10 @@ impl Parser {
                         NetAddr::V6(_) => 128,
                     };
                     let plen = net.prefix_len();
+                    // BIRD2 `filter/config.Y:759-767`:
+                    //   px/len+        => {len, max}
+                    //   px/len-        => {0, len}
+                    //   px/len{lo, hi} => 0 <= lo <= hi <= max
                     let (min_len, max_len) = match self.peek() {
                         Some(Token::Plus) => {
                             self.next();
@@ -1220,12 +1362,7 @@ impl Parser {
                         }
                         Some(Token::Minus) => {
                             self.next();
-                            if plen >= max_bits {
-                                return Err(DslError::Parse(format!(
-                                    "cannot apply '-' strict subnet modifier to host prefix {net}"
-                                )));
-                            }
-                            (plen + 1, max_bits)
+                            (0, plen)
                         }
                         Some(Token::LBrace) => {
                             self.next();
@@ -1233,9 +1370,9 @@ impl Parser {
                             self.expect(Token::Comma)?;
                             let hi = self.expect_u16()?;
                             self.expect(Token::RBrace)?;
-                            if lo > hi || hi > u16::from(max_bits) || lo < u16::from(plen) {
+                            if lo > hi || hi > u16::from(max_bits) {
                                 return Err(DslError::Parse(format!(
-                                    "invalid prefix length range {{{lo},{hi}}} for {net} (must satisfy {plen} <= lo <= hi <= {max_bits})"
+                                    "invalid prefix length range {{{lo},{hi}}} for {net} (must satisfy 0 <= lo <= hi <= {max_bits})"
                                 )));
                             }
                             (lo as u8, hi as u8)
@@ -1252,32 +1389,70 @@ impl Parser {
                     }
                 }
                 self.expect(Token::RBracket)?;
-                Ok(Expr::PrefixSet(matchers))
+                Ok(Expr::PrefixSet(Arc::from(matchers)))
             }
-            Some(Token::Int(_)) | Some(Token::Minus) => {
-                let mut ints = Vec::new();
+            Some(Token::Ip(_)) => {
+                let mut ips = Vec::new();
                 while self.peek().is_some() && self.peek() != Some(&Token::RBracket) {
-                    let neg = if self.peek() == Some(&Token::Minus) {
-                        self.next();
-                        true
-                    } else {
-                        false
-                    };
-                    let n = match self.next() {
-                        Some(Token::Int(v)) => if neg { -v } else { v },
-                        other => {
-                            return Err(DslError::Parse(format!(
-                                "expected integer inside [...], got {other:?}"
-                            )));
-                        }
-                    };
-                    ints.push(n);
+                    let ip = self.expect_ip()?;
+                    ips.push(ip);
                     if self.peek() == Some(&Token::Comma) {
                         self.next();
                     }
                 }
                 self.expect(Token::RBracket)?;
-                Ok(Expr::IntSet(ints))
+                Ok(Expr::IpSet(Arc::from(ips)))
+            }
+            Some(Token::Ident(s)) if s.starts_with("RTS_") => {
+                let mut sources = Vec::new();
+                while self.peek().is_some() && self.peek() != Some(&Token::RBracket) {
+                    let id = self.expect_ident()?;
+                    let src = match id.as_str() {
+                        "RTS_STATIC" => RouteSource::Static,
+                        "RTS_DIRECT" | "RTS_DEVICE" => RouteSource::Direct,
+                        "RTS_KERNEL" => RouteSource::Kernel,
+                        "RTS_BGP" => RouteSource::Bgp,
+                        "RTS_OSPF" => RouteSource::Ospf,
+                        "RTS_PIPE" => RouteSource::Pipe,
+                        "RTS_BABEL" => RouteSource::Babel,
+                        "RTS_AGGREGATED" => RouteSource::Aggregated,
+                        other => {
+                            return Err(DslError::Parse(format!(
+                                "unknown route source '{other}' in set"
+                            )));
+                        }
+                    };
+                    sources.push(src);
+                    if self.peek() == Some(&Token::Comma) {
+                        self.next();
+                    }
+                }
+                self.expect(Token::RBracket)?;
+                Ok(Expr::SourceSet(Arc::from(sources)))
+            }
+            Some(Token::Int(_)) | Some(Token::Minus) => {
+                let mut ranges = Vec::new();
+                while self.peek().is_some() && self.peek() != Some(&Token::RBracket) {
+                    let lo = self.parse_signed_int()?;
+                    let hi = if self.peek() == Some(&Token::DotDot) {
+                        self.next();
+                        let end = self.parse_signed_int()?;
+                        if lo > end {
+                            return Err(DslError::Parse(format!(
+                                "invalid integer range {lo}..{end} (lo > hi)"
+                            )));
+                        }
+                        end
+                    } else {
+                        lo
+                    };
+                    ranges.push((lo, hi));
+                    if self.peek() == Some(&Token::Comma) {
+                        self.next();
+                    }
+                }
+                self.expect(Token::RBracket)?;
+                Ok(Expr::IntSet(Arc::from(ranges)))
             }
             Some(Token::LParen) => {
                 // Determine community tuple kind from first element
@@ -1311,15 +1486,30 @@ impl Parser {
                     ));
                 }
                 if !exts.is_empty() {
-                    Ok(Expr::ExtCommSet(exts))
+                    Ok(Expr::ExtCommSet(Arc::from(exts)))
                 } else if !larges.is_empty() {
-                    Ok(Expr::LargeCommSet(larges))
+                    Ok(Expr::LargeCommSet(Arc::from(larges)))
                 } else {
-                    Ok(Expr::CommSet(pairs))
+                    Ok(Expr::CommSet(Arc::from(pairs)))
                 }
             }
             other => Err(DslError::Parse(format!(
                 "unexpected token inside [...]: {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_signed_int(&mut self) -> Result<i64, DslError> {
+        let neg = if self.peek() == Some(&Token::Minus) {
+            self.next();
+            true
+        } else {
+            false
+        };
+        match self.next() {
+            Some(Token::Int(v)) => Ok(if neg { -v } else { v }),
+            other => Err(DslError::Parse(format!(
+                "expected integer, got {other:?}"
             ))),
         }
     }
@@ -1432,6 +1622,7 @@ impl Parser {
             Some(Token::Int(n)) => Ok(Expr::Int(n)),
             Some(Token::Str(s)) => Ok(Expr::Str(s)),
             Some(Token::Ip(ip)) => Ok(Expr::Ip(ip)),
+            Some(Token::Prefix(net)) => Ok(Expr::Net(net)),
             Some(Token::Ident(id)) => match id.as_str() {
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
@@ -1439,7 +1630,7 @@ impl Parser {
                 "ROA_INVALID" => Ok(Expr::RoaStatus(RoaStatus::Invalid)),
                 "ROA_UNKNOWN" => Ok(Expr::RoaStatus(RoaStatus::Unknown)),
                 "RTS_STATIC" => Ok(Expr::Source(RouteSource::Static)),
-                "RTS_DIRECT" => Ok(Expr::Source(RouteSource::Direct)),
+                "RTS_DIRECT" | "RTS_DEVICE" => Ok(Expr::Source(RouteSource::Direct)),
                 "RTS_KERNEL" => Ok(Expr::Source(RouteSource::Kernel)),
                 "RTS_BGP" => Ok(Expr::Source(RouteSource::Bgp)),
                 "RTS_OSPF" => Ok(Expr::Source(RouteSource::Ospf)),
@@ -1455,8 +1646,22 @@ impl Parser {
                 "ORIGIN_INCOMPLETE" => Ok(Expr::Int(2)),
                 "roa_check" => {
                     self.expect(Token::LParen)?;
-                    self.expect(Token::RParen)?;
-                    Ok(Expr::RoaCheck)
+                    if self.peek() == Some(&Token::RParen) {
+                        self.next();
+                        Ok(Expr::RoaCheck(None))
+                    } else {
+                        // BIRD2 3-arg form: `roa_check(table, net, asn)`
+                        let _table_name = self.expect_ident()?;
+                        self.expect(Token::Comma)?;
+                        let net_expr = self.parse_expr()?;
+                        self.expect(Token::Comma)?;
+                        let asn_expr = self.parse_expr()?;
+                        self.expect(Token::RParen)?;
+                        Ok(Expr::RoaCheck(Some((
+                            Box::new(net_expr),
+                            Box::new(asn_expr),
+                        ))))
+                    }
                 }
                 "defined" => {
                     self.expect(Token::LParen)?;
@@ -1504,11 +1709,129 @@ enum Value {
     Source(RouteSource),
     DestKind(DestKind),
     Roa(RoaStatus),
-    PrefixSet(Vec<PrefixMatcher>),
-    IntSet(Vec<i64>),
-    CommSet(Vec<CommPattern>),
-    LargeCommSet(Vec<LargeCommPattern>),
-    ExtCommSet(Vec<u64>),
+    PrefixSet(Arc<[PrefixMatcher]>),
+    IntSet(Arc<[(i64, i64)]>),
+    IpSet(Arc<[IpAddr]>),
+    SourceSet(Arc<[RouteSource]>),
+    CommSet(Arc<[CommPattern]>),
+    LargeCommSet(Arc<[LargeCommPattern]>),
+    ExtCommSet(Arc<[u64]>),
+}
+
+fn validate_expr_calls(
+    expr: &Expr,
+    functions: &HashMap<String, FunctionDef>,
+) -> Result<(), DslError> {
+    match expr {
+        Expr::Call { name, args } => {
+            let Some(fdef) = functions.get(name) else {
+                return Err(DslError::Parse(format!(
+                    "call to undefined filter function '{name}'"
+                )));
+            };
+            if args.len() != fdef.params.len() {
+                return Err(DslError::Parse(format!(
+                    "function '{name}' expects {} argument(s), got {}",
+                    fdef.params.len(),
+                    args.len()
+                )));
+            }
+            for a in args {
+                validate_expr_calls(a, functions)?;
+            }
+            Ok(())
+        }
+        Expr::RoaCheck(Some((n, a))) => {
+            validate_expr_calls(n, functions)?;
+            validate_expr_calls(a, functions)
+        }
+        Expr::Not(e) => validate_expr_calls(e, functions),
+        Expr::And(a, b)
+        | Expr::Or(a, b)
+        | Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Eq(a, b)
+        | Expr::Ne(a, b)
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Gt(a, b)
+        | Expr::Ge(a, b)
+        | Expr::Match(a, b)
+        | Expr::NotMatch(a, b) => {
+            validate_expr_calls(a, functions)?;
+            validate_expr_calls(b, functions)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_stmts_calls(
+    stmts: &[Stmt],
+    functions: &HashMap<String, FunctionDef>,
+) -> Result<(), DslError> {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Call { name, args } => {
+                let Some(fdef) = functions.get(name) else {
+                    return Err(DslError::Parse(format!(
+                        "call to undefined filter function '{name}'"
+                    )));
+                };
+                if args.len() != fdef.params.len() {
+                    return Err(DslError::Parse(format!(
+                        "function '{name}' expects {} argument(s), got {}",
+                        fdef.params.len(),
+                        args.len()
+                    )));
+                }
+                for a in args {
+                    validate_expr_calls(a, functions)?;
+                }
+            }
+            Stmt::SetLocal(_, e)
+            | Stmt::SetPref(e)
+            | Stmt::SetIgpMetric(e)
+            | Stmt::SetOspfMetric1(e)
+            | Stmt::SetOspfMetric2(e)
+            | Stmt::SetOspfTag(e)
+            | Stmt::SetBgpLocalPref(e)
+            | Stmt::SetBgpMed(e)
+            | Stmt::SetBgpOrigin(e)
+            | Stmt::BgpPathPrepend(e)
+            | Stmt::BgpPathDelete(e)
+            | Stmt::Return(Some(e)) => validate_expr_calls(e, functions)?,
+            Stmt::Print(exprs) => {
+                for e in exprs {
+                    validate_expr_calls(e, functions)?;
+                }
+            }
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                validate_expr_calls(cond, functions)?;
+                validate_stmts_calls(then_body, functions)?;
+                validate_stmts_calls(else_body, functions)?;
+            }
+            Stmt::Case {
+                expr,
+                arms,
+                else_body,
+            } => {
+                validate_expr_calls(expr, functions)?;
+                for (keys, body) in arms {
+                    for k in keys {
+                        validate_expr_calls(k, functions)?;
+                    }
+                    validate_stmts_calls(body, functions)?;
+                }
+                validate_stmts_calls(else_body, functions)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 const MAX_CALL_DEPTH: usize = 32;
@@ -1544,6 +1867,11 @@ impl DslFilter {
         let tokens = tokenize(script)?;
         let mut parser = Parser::new(tokens);
         let stmts = parser.parse_program()?;
+        // P0-7: Validate all function calls and argument arities at compile time
+        for fdef in parser.functions.values() {
+            validate_stmts_calls(&fdef.body, &parser.functions)?;
+        }
+        validate_stmts_calls(&stmts, &parser.functions)?;
         Ok(Self {
             name: name.into(),
             functions: parser.functions,
@@ -1557,15 +1885,35 @@ impl DslFilter {
         Arc::new(self)
     }
 
-    fn eval_u32(
+    fn runtime_error(&self, ctx: &mut ExecCtx<'_>, msg: impl std::fmt::Display) {
+        if ctx.action.is_none() {
+            tracing::warn!(filter = %self.name, prefix = %ctx.route.prefix, "filter runtime error: {msg}");
+            ctx.action = Some(FilterAction::Reject);
+        }
+    }
+
+    fn eval_u32_checked(
         &self,
+        attr: &str,
+        max: u32,
         expr: &Expr,
         ctx: &mut ExecCtx<'_>,
         env: &mut HashMap<String, Value>,
     ) -> Option<u32> {
-        match self.eval_expr(expr, ctx, env) {
-            Value::Int(n) if n >= 0 && n <= i64::from(u32::MAX) => Some(n as u32),
-            _ => None,
+        let v = self.eval_expr(expr, ctx, env);
+        if ctx.action.is_some() {
+            return None;
+        }
+        match v {
+            Value::Int(n) if n >= 0 && n <= i64::from(max) => Some(n as u32),
+            Value::Int(n) => {
+                self.runtime_error(ctx, format!("{attr} value {n} out of range 0..={max}"));
+                None
+            }
+            other => {
+                self.runtime_error(ctx, format!("{attr} expects integer, got {other:?}"));
+                None
+            }
         }
     }
 
@@ -1577,11 +1925,27 @@ impl DslFilter {
         caller_env: &mut HashMap<String, Value>,
     ) -> Value {
         if ctx.depth >= MAX_CALL_DEPTH {
+            self.runtime_error(
+                ctx,
+                format!("call recursion depth limit ({MAX_CALL_DEPTH}) exceeded calling '{name}'"),
+            );
             return Value::Void;
         }
         let Some(fdef) = self.functions.get(name) else {
+            self.runtime_error(ctx, format!("undefined filter function '{name}'"));
             return Value::Void;
         };
+        if args.len() != fdef.params.len() {
+            self.runtime_error(
+                ctx,
+                format!(
+                    "function '{name}' expects {} arguments, got {}",
+                    fdef.params.len(),
+                    args.len()
+                ),
+            );
+            return Value::Void;
+        }
         let mut fn_env = HashMap::with_capacity(fdef.params.len());
         for (param, arg_expr) in fdef.params.iter().zip(args.iter()) {
             let val = self.eval_expr(arg_expr, ctx, caller_env);
@@ -1614,11 +1978,17 @@ impl DslFilter {
                 return StmtOutcome::Terminated(act);
             }
             match stmt {
-                Stmt::Accept => {
+                Stmt::Accept(msg) => {
+                    if let Some(m) = msg {
+                        tracing::info!(filter = %self.name, prefix = %ctx.route.prefix, "{m}");
+                    }
                     ctx.action = Some(FilterAction::Accept);
                     return StmtOutcome::Terminated(FilterAction::Accept);
                 }
-                Stmt::Reject => {
+                Stmt::Reject(msg) => {
+                    if let Some(m) = msg {
+                        tracing::info!(filter = %self.name, prefix = %ctx.route.prefix, "{m}");
+                    }
                     ctx.action = Some(FilterAction::Reject);
                     return StmtOutcome::Terminated(FilterAction::Reject);
                 }
@@ -1646,22 +2016,52 @@ impl DslFilter {
                     }
                 }
                 Stmt::Print(exprs) => {
+                    let mut parts = Vec::with_capacity(exprs.len());
                     for e in exprs {
-                        let _ = self.eval_expr(e, ctx, env);
+                        let v = self.eval_expr(e, ctx, env);
+                        if let Some(act) = ctx.action {
+                            return StmtOutcome::Terminated(act);
+                        }
+                        parts.push(format_dsl_value(&v));
                     }
+                    tracing::info!(filter = %self.name, prefix = %ctx.route.prefix, "{}", parts.join(" "));
                 }
                 Stmt::SetPref(expr) => {
-                    if let Some(v) = self.eval_u32(expr, ctx, env) {
-                        ctx.route.attrs_mut().preference = v.min(u32::from(u16::MAX)) as u16;
+                    if let Some(v) =
+                        self.eval_u32_checked("preference", u32::from(u16::MAX), expr, ctx, env)
+                    {
+                        ctx.route.attrs_mut().preference = v as u16;
                     }
                 }
                 Stmt::SetIgpMetric(expr) => {
-                    if let Some(v) = self.eval_u32(expr, ctx, env) {
+                    if let Some(v) =
+                        self.eval_u32_checked("igp_metric", u32::MAX, expr, ctx, env)
+                    {
                         ctx.route.attrs_mut().igp_metric = Some(v);
                     }
                 }
+                Stmt::SetOspfMetric1(expr) => {
+                    if let Some(v) =
+                        self.eval_u32_checked("ospf_metric1", 0x00FF_FFFF, expr, ctx, env)
+                    {
+                        ctx.route
+                            .attrs_mut()
+                            .ext_attrs
+                            .insert(ExtAttrKey::OspfMetric1, ExtAttrValue::U32(v));
+                    }
+                }
+                Stmt::SetOspfMetric2(expr) => {
+                    if let Some(v) =
+                        self.eval_u32_checked("ospf_metric2", 0x00FF_FFFF, expr, ctx, env)
+                    {
+                        ctx.route
+                            .attrs_mut()
+                            .ext_attrs
+                            .insert(ExtAttrKey::OspfMetric2, ExtAttrValue::U32(v));
+                    }
+                }
                 Stmt::SetOspfTag(expr) => {
-                    if let Some(v) = self.eval_u32(expr, ctx, env) {
+                    if let Some(v) = self.eval_u32_checked("ospf_tag", u32::MAX, expr, ctx, env) {
                         ctx.route
                             .attrs_mut()
                             .ext_attrs
@@ -1681,7 +2081,9 @@ impl DslFilter {
                     }
                 }
                 Stmt::SetBgpLocalPref(expr) => {
-                    if let Some(v) = self.eval_u32(expr, ctx, env) {
+                    if let Some(v) =
+                        self.eval_u32_checked("bgp_local_pref", u32::MAX, expr, ctx, env)
+                    {
                         ctx.route
                             .attrs_mut()
                             .ext_attrs
@@ -1689,29 +2091,32 @@ impl DslFilter {
                     }
                 }
                 Stmt::SetBgpMed(expr) => {
-                    if let Some(v) = self.eval_u32(expr, ctx, env) {
-                        ctx.route
-                            .attrs_mut()
-                            .ext_attrs
-                            .insert(ExtAttrKey::BgpMed, ExtAttrValue::U32(v));
+                    if let Some(v) = self.eval_u32_checked("bgp_med", u32::MAX, expr, ctx, env) {
+                        let ext = &mut ctx.route.attrs_mut().ext_attrs;
+                        // REV-10 / REV-29: Mark MED as explicitly set by filter; cleared on RIB
+                        // import so only export-filter assignments propagate MED on regular eBGP.
+                        ext.remove(&ExtAttrKey::BgpMedExternal);
+                        ext.insert(ExtAttrKey::BgpMed, ExtAttrValue::U32(v));
+                        ext.insert(ExtAttrKey::BgpMedExplicit, ExtAttrValue::Bool(true));
                     }
                 }
                 Stmt::SetBgpOrigin(expr) => {
-                    if let Some(v) = self.eval_u32(expr, ctx, env) {
+                    if let Some(v) = self.eval_u32_checked("bgp_origin", 2, expr, ctx, env) {
                         ctx.route
                             .attrs_mut()
                             .ext_attrs
-                            .insert(ExtAttrKey::BgpOrigin, ExtAttrValue::U32(v.min(2)));
+                            .insert(ExtAttrKey::BgpOrigin, ExtAttrValue::U32(v));
                     }
                 }
                 Stmt::SetBgpNextHop(ip) => {
-                    ctx.route
-                        .attrs_mut()
-                        .ext_attrs
-                        .insert(ExtAttrKey::BgpNextHop, ExtAttrValue::Ip(*ip));
+                    let ext = &mut ctx.route.attrs_mut().ext_attrs;
+                    ext.insert(ExtAttrKey::BgpNextHop, ExtAttrValue::Ip(*ip));
+                    ext.insert(ExtAttrKey::BgpNextHopExplicit, ExtAttrValue::Bool(true));
                 }
                 Stmt::BgpPathPrepend(expr) => {
-                    if let Some(asn) = self.eval_u32(expr, ctx, env) {
+                    if let Some(asn) =
+                        self.eval_u32_checked("bgp_path.prepend", u32::MAX, expr, ctx, env)
+                    {
                         let attrs = ctx.route.attrs_mut();
                         match attrs.ext_attrs.get_mut(&ExtAttrKey::BgpAsPath) {
                             Some(ExtAttrValue::AsPath(path)) => as_path_prepend(path, asn),
@@ -1727,19 +2132,50 @@ impl DslFilter {
                     }
                 }
                 Stmt::BgpPathDelete(expr) => {
-                    if let Some(asn) = self.eval_u32(expr, ctx, env) {
-                        let attrs = ctx.route.attrs_mut();
-                        if let Some(ExtAttrValue::AsPath(path)) =
-                            attrs.ext_attrs.get_mut(&ExtAttrKey::BgpAsPath)
-                        {
-                            for seg in path.iter_mut() {
-                                match seg {
-                                    AsPathSegment::AsSequence(v) | AsPathSegment::AsSet(v) => {
-                                        v.retain(|&a| a != asn);
+                    let arg = self.eval_expr(expr, ctx, env);
+                    if let Some(act) = ctx.action {
+                        return StmtOutcome::Terminated(act);
+                    }
+                    match arg {
+                        Value::Int(n) if n >= 0 && n <= i64::from(u32::MAX) => {
+                            let asn = n as u32;
+                            let attrs = ctx.route.attrs_mut();
+                            if let Some(ExtAttrValue::AsPath(path)) =
+                                attrs.ext_attrs.get_mut(&ExtAttrKey::BgpAsPath)
+                            {
+                                for seg in path.iter_mut() {
+                                    match seg {
+                                        AsPathSegment::AsSequence(v) | AsPathSegment::AsSet(v) => {
+                                            v.retain(|&a| a != asn);
+                                        }
                                     }
                                 }
+                                path.retain(|s| !s.asns().is_empty());
                             }
-                            path.retain(|s| !s.asns().is_empty());
+                        }
+                        Value::IntSet(ranges) => {
+                            let attrs = ctx.route.attrs_mut();
+                            if let Some(ExtAttrValue::AsPath(path)) =
+                                attrs.ext_attrs.get_mut(&ExtAttrKey::BgpAsPath)
+                            {
+                                for seg in path.iter_mut() {
+                                    match seg {
+                                        AsPathSegment::AsSequence(v) | AsPathSegment::AsSet(v) => {
+                                            v.retain(|&a| {
+                                                let ai = i64::from(a);
+                                                !ranges.iter().any(|&(lo, hi)| ai >= lo && ai <= hi)
+                                            });
+                                        }
+                                    }
+                                }
+                                path.retain(|s| !s.asns().is_empty());
+                            }
+                        }
+                        other => {
+                            self.runtime_error(
+                                ctx,
+                                format!("bgp_path.delete expects ASN or int set, got {other:?}"),
+                            );
                         }
                     }
                 }
@@ -1871,10 +2307,17 @@ impl DslFilter {
                     }
                     let mut matched = false;
                     for (keys, body) in arms {
-                        let arm_hit = keys.iter().any(|k| {
+                        let mut arm_hit = false;
+                        for k in keys {
                             let kv = self.eval_expr(k, ctx, env);
-                            val == kv || self.eval_match(val.clone(), kv)
-                        });
+                            if let Some(act) = ctx.action {
+                                return StmtOutcome::Terminated(act);
+                            }
+                            if val == kv || self.eval_match(&val, &kv).unwrap_or(false) {
+                                arm_hit = true;
+                                break;
+                            }
+                        }
                         if arm_hit {
                             matched = true;
                             match self.exec_stmts(body, ctx, env) {
@@ -1947,33 +2390,45 @@ impl DslFilter {
         }
     }
 
-    fn eval_match(&self, lhs: Value, rhs: Value) -> bool {
+    fn eval_match(&self, lhs: &Value, rhs: &Value) -> Result<bool, String> {
         match (lhs, rhs) {
-            (Value::Net(net), Value::PrefixSet(set)) => set.iter().any(|m| m.matches(&net)),
-            (Value::Int(n), Value::IntSet(set)) => set.contains(&n),
+            (Value::Net(net), Value::PrefixSet(set)) => Ok(set.iter().any(|m| m.matches(net))),
+            (Value::Net(cand), Value::Net(supernet)) => Ok(supernet.contains_net(cand)),
+            (Value::Ip(ip), Value::Net(net)) => Ok(net.contains_ip(*ip)),
+            (Value::Ip(ip), Value::IpSet(set)) => Ok(set.contains(ip)),
+            (Value::Source(s), Value::SourceSet(set)) => Ok(set.contains(s)),
+            (Value::Str(text), Value::Str(pattern)) => Ok(glob_match(pattern, text)),
+            (Value::Int(n), Value::IntSet(ranges)) => {
+                Ok(ranges.iter().any(|&(lo, hi)| *n >= lo && *n <= hi))
+            }
             (Value::Int(asn), Value::AsPath(path)) => {
-                asn >= 0 && as_path_contains(&path, asn as u32)
+                Ok(*asn >= 0 && as_path_contains(path, *asn as u32))
             }
-            (Value::AsPath(path), Value::IntSet(asns)) => asns
-                .iter()
-                .any(|&asn| asn >= 0 && as_path_contains(&path, asn as u32)),
+            (Value::AsPath(path), Value::IntSet(ranges)) => Ok(path.iter().any(|seg| {
+                seg.asns().iter().any(|&a| {
+                    let ai = i64::from(a);
+                    ranges.iter().any(|&(lo, hi)| ai >= lo && ai <= hi)
+                })
+            })),
             (Value::CommPattern(pat), Value::Communities(comms)) => {
-                comms.iter().any(|c| pat.matches(*c))
+                Ok(comms.iter().any(|c| pat.matches(*c)))
             }
-            (Value::Communities(comms), Value::CommSet(pats)) => comms
+            (Value::Communities(comms), Value::CommSet(pats)) => Ok(comms
                 .iter()
-                .any(|c| pats.iter().any(|pat| pat.matches(*c))),
+                .any(|c| pats.iter().any(|pat| pat.matches(*c)))),
             (Value::LargeCommPattern(pat), Value::LargeCommunities(comms)) => {
-                comms.iter().any(|c| pat.matches(*c))
+                Ok(comms.iter().any(|c| pat.matches(*c)))
             }
-            (Value::LargeCommunities(comms), Value::LargeCommSet(pats)) => comms
+            (Value::LargeCommunities(comms), Value::LargeCommSet(pats)) => Ok(comms
                 .iter()
-                .any(|c| pats.iter().any(|pat| pat.matches(*c))),
-            (Value::ExtComm(ec), Value::ExtCommunities(comms)) => comms.contains(&ec),
+                .any(|c| pats.iter().any(|pat| pat.matches(*c)))),
+            (Value::ExtComm(ec), Value::ExtCommunities(comms)) => Ok(comms.contains(ec)),
             (Value::ExtCommunities(comms), Value::ExtCommSet(set)) => {
-                comms.iter().any(|c| set.contains(c))
+                Ok(comms.iter().any(|c| set.contains(c)))
             }
-            _ => false,
+            // Empty set `[]` parses as empty PrefixSet; accept against any collection/scalar
+            (_, Value::PrefixSet(set)) if set.is_empty() => Ok(false),
+            (l, r) => Err(format!("incompatible types for '~' operator: {l:?} ~ {r:?}")),
         }
     }
 
@@ -1988,17 +2443,20 @@ impl DslFilter {
             Expr::Int(n) => Value::Int(*n),
             Expr::Str(s) => Value::Str(s.clone()),
             Expr::Ip(ip) => Value::Ip(*ip),
+            Expr::Net(net) => Value::Net(*net),
             Expr::RoaStatus(st) => Value::Roa(*st),
             Expr::Source(s) => Value::Source(*s),
             Expr::DestKind(d) => Value::DestKind(*d),
             Expr::CommPair(p) => Value::CommPattern(*p),
             Expr::LargeCommTriple(l) => Value::LargeCommPattern(*l),
             Expr::ExtComm(e) => Value::ExtComm(*e),
-            Expr::PrefixSet(set) => Value::PrefixSet(set.clone()),
-            Expr::IntSet(set) => Value::IntSet(set.clone()),
-            Expr::CommSet(set) => Value::CommSet(set.clone()),
-            Expr::LargeCommSet(set) => Value::LargeCommSet(set.clone()),
-            Expr::ExtCommSet(set) => Value::ExtCommSet(set.clone()),
+            Expr::PrefixSet(set) => Value::PrefixSet(Arc::clone(set)),
+            Expr::IntSet(set) => Value::IntSet(Arc::clone(set)),
+            Expr::IpSet(set) => Value::IpSet(Arc::clone(set)),
+            Expr::SourceSet(set) => Value::SourceSet(Arc::clone(set)),
+            Expr::CommSet(set) => Value::CommSet(Arc::clone(set)),
+            Expr::LargeCommSet(set) => Value::LargeCommSet(Arc::clone(set)),
+            Expr::ExtCommSet(set) => Value::ExtCommSet(Arc::clone(set)),
             Expr::LocalVar(name) => env.get(name).cloned().unwrap_or(Value::Void),
             Expr::Call { name, args } => self.call_function(name, args, ctx, env),
             Expr::Defined(var) => Value::Bool(self.is_var_defined(*var, ctx.route)),
@@ -2021,27 +2479,9 @@ impl DslFilter {
                 VarRef::OspfMetric1 => ext_u32_val(route, &ExtAttrKey::OspfMetric1),
                 VarRef::OspfMetric2 => ext_u32_val(route, &ExtAttrKey::OspfMetric2),
                 VarRef::OspfTag => ext_u32_val(route, &ExtAttrKey::OspfTag),
-                VarRef::BgpLocalPref => {
-                    let v = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpLocalPref) {
-                        Some(ExtAttrValue::U32(n)) => i64::from(*n),
-                        _ => 100,
-                    };
-                    Value::Int(v)
-                }
-                VarRef::BgpMed => {
-                    let v = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpMed) {
-                        Some(ExtAttrValue::U32(n)) => i64::from(*n),
-                        _ => 0,
-                    };
-                    Value::Int(v)
-                }
-                VarRef::BgpOrigin => {
-                    let v = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpOrigin) {
-                        Some(ExtAttrValue::U32(n)) => i64::from(*n),
-                        _ => 2,
-                    };
-                    Value::Int(v)
-                }
+                VarRef::BgpLocalPref => ext_u32_val(route, &ExtAttrKey::BgpLocalPref),
+                VarRef::BgpMed => ext_u32_val(route, &ExtAttrKey::BgpMed),
+                VarRef::BgpOrigin => ext_u32_val(route, &ExtAttrKey::BgpOrigin),
                 VarRef::BgpNextHop => match route.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHop) {
                     Some(ExtAttrValue::Ip(ip)) => Value::Ip(*ip),
                     Some(ExtAttrValue::Ipv4(v4)) => Value::Ip(IpAddr::V4(*v4)),
@@ -2146,18 +2586,45 @@ impl DslFilter {
                 }
                 }
             }
-            Expr::RoaCheck => {
+            Expr::RoaCheck(args_opt) => {
                 // RFC 6811/6907/7607 & BIRD2: indeterminate origin AS (empty AS_PATH or trailing AS_SET)
                 // validates with origin_asn = 0, returning ROA_INVALID whenever a covering VRP exists.
-                let status = match &self.roa_table {
-                    Some(roa) => {
-                        let origin_asn = match ctx.route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath)
-                        {
-                            Some(ExtAttrValue::AsPath(p)) => as_path_origin_as(p).unwrap_or(0),
-                            _ => 0,
-                        };
-                        roa.validate(ctx.route.prefix, origin_asn)
+                let (pfx, origin_asn) = if let Some((net_expr, asn_expr)) = args_opt {
+                    let nv = self.eval_expr(net_expr, ctx, env);
+                    let av = self.eval_expr(asn_expr, ctx, env);
+                    if ctx.action.is_some() {
+                        return Value::Void;
                     }
+                    let pfx = match nv {
+                        Value::Net(n) => n,
+                        other => {
+                            self.runtime_error(
+                                ctx,
+                                format!("roa_check prefix argument expects net, got {other:?}"),
+                            );
+                            return Value::Void;
+                        }
+                    };
+                    let asn = match av {
+                        Value::Int(a) if a >= 0 && a <= i64::from(u32::MAX) => a as u32,
+                        other => {
+                            self.runtime_error(
+                                ctx,
+                                format!("roa_check ASN argument expects u32, got {other:?}"),
+                            );
+                            return Value::Void;
+                        }
+                    };
+                    (pfx, asn)
+                } else {
+                    let origin = match ctx.route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+                        Some(ExtAttrValue::AsPath(p)) => as_path_origin_as(p).unwrap_or(0),
+                        _ => 0,
+                    };
+                    (ctx.route.prefix, origin)
+                };
+                let status = match &self.roa_table {
+                    Some(roa) => roa.validate(pfx, origin_asn),
                     None => RoaStatus::Unknown,
                 };
                 Value::Roa(status)
@@ -2198,34 +2665,86 @@ impl DslFilter {
             Expr::Lt(a, b) => {
                 let l = self.eval_expr(a, ctx, env);
                 let r = self.eval_expr(b, ctx, env);
-                compare_ints(l, r, |x, y| x < y)
+                self.compare_ints(ctx, l, r, |x, y| x < y)
             }
             Expr::Le(a, b) => {
                 let l = self.eval_expr(a, ctx, env);
                 let r = self.eval_expr(b, ctx, env);
-                compare_ints(l, r, |x, y| x <= y)
+                self.compare_ints(ctx, l, r, |x, y| x <= y)
             }
             Expr::Gt(a, b) => {
                 let l = self.eval_expr(a, ctx, env);
                 let r = self.eval_expr(b, ctx, env);
-                compare_ints(l, r, |x, y| x > y)
+                self.compare_ints(ctx, l, r, |x, y| x > y)
             }
             Expr::Ge(a, b) => {
                 let l = self.eval_expr(a, ctx, env);
                 let r = self.eval_expr(b, ctx, env);
-                compare_ints(l, r, |x, y| x >= y)
+                self.compare_ints(ctx, l, r, |x, y| x >= y)
             }
             Expr::Match(lhs, rhs) => {
                 let l = self.eval_expr(lhs, ctx, env);
                 let r = self.eval_expr(rhs, ctx, env);
-                Value::Bool(self.eval_match(l, r))
+                if ctx.action.is_some() {
+                    return Value::Bool(false);
+                }
+                match self.eval_match(&l, &r) {
+                    Ok(matched) => Value::Bool(matched),
+                    Err(msg) => {
+                        self.runtime_error(ctx, msg);
+                        Value::Bool(false)
+                    }
+                }
             }
             Expr::NotMatch(lhs, rhs) => {
                 let l = self.eval_expr(lhs, ctx, env);
                 let r = self.eval_expr(rhs, ctx, env);
-                Value::Bool(!self.eval_match(l, r))
+                if ctx.action.is_some() {
+                    return Value::Bool(false);
+                }
+                match self.eval_match(&l, &r) {
+                    Ok(matched) => Value::Bool(!matched),
+                    Err(msg) => {
+                        self.runtime_error(ctx, msg);
+                        Value::Bool(false)
+                    }
+                }
             }
         }
+    }
+
+    fn compare_ints<F: FnOnce(i64, i64) -> bool>(
+        &self,
+        ctx: &mut ExecCtx<'_>,
+        a: Value,
+        b: Value,
+        f: F,
+    ) -> Value {
+        if ctx.action.is_some() {
+            return Value::Bool(false);
+        }
+        match (a, b) {
+            (Value::Int(x), Value::Int(y)) => Value::Bool(f(x, y)),
+            (l, r) => {
+                self.runtime_error(
+                    ctx,
+                    format!("ordered comparison expects two integers, got {l:?} and {r:?}"),
+                );
+                Value::Bool(false)
+            }
+        }
+    }
+}
+
+fn format_dsl_value(v: &Value) -> String {
+    match v {
+        Value::Void => "<void>".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(n) => n.to_string(),
+        Value::Str(s) => s.clone(),
+        Value::Ip(ip) => ip.to_string(),
+        Value::Net(n) => n.to_string(),
+        other => format!("{other:?}"),
     }
 }
 
@@ -2250,13 +2769,6 @@ fn ext_u32_val(route: &RouteEntry, key: &ExtAttrKey) -> Value {
     }
 }
 
-fn compare_ints<F: FnOnce(i64, i64) -> bool>(a: Value, b: Value, f: F) -> Value {
-    match (a, b) {
-        (Value::Int(x), Value::Int(y)) => Value::Bool(f(x, y)),
-        _ => Value::Bool(false),
-    }
-}
-
 impl RouteFilter for DslFilter {
     fn name(&self) -> &str {
         &self.name
@@ -2271,7 +2783,19 @@ impl RouteFilter for DslFilter {
         let mut env = HashMap::new();
         match self.exec_stmts(&self.stmts, &mut ctx, &mut env) {
             StmtOutcome::Terminated(act) => act,
-            _ => ctx.action.unwrap_or(self.default_action),
+            _ => {
+                if let Some(act) = ctx.action {
+                    act
+                } else {
+                    tracing::warn!(
+                        filter = %self.name,
+                        prefix = %ctx.route.prefix,
+                        action = ?self.default_action,
+                        "filter reached end without explicit accept/reject"
+                    );
+                    self.default_action
+                }
+            }
         }
     }
 }
@@ -2362,15 +2886,15 @@ mod tests {
         );
         assert_eq!(filter.evaluate(&mut set_rt), FilterAction::Reject);
 
-        // Reject invalid host '-' and out-of-range '{lo,hi}' modifiers
+        // BIRD2 allows `/32-` (`{0,32}`) and rejects inverted/out-of-range `{lo,hi}` modifiers
         assert!(
             DslFilter::compile(
-                "bad1",
+                "ok_host_minus",
                 "if net ~ [ 10.0.0.1/32- ] then accept;",
                 FilterAction::Reject,
                 None
             )
-            .is_err()
+            .is_ok()
         );
         assert!(
             DslFilter::compile(
@@ -2521,6 +3045,9 @@ accept;
         inc_attrs
             .ext_attrs
             .insert(ExtAttrKey::BgpOrigin, ExtAttrValue::U32(2));
+        inc_attrs
+            .ext_attrs
+            .insert(ExtAttrKey::BgpLocalPref, ExtAttrValue::U32(100));
         let mut inc_rt = RouteEntry::new(
             NetAddr::from_str("198.51.100.0/24").unwrap(),
             RouteSourceId::new("bgp1", 0),
@@ -2531,5 +3058,243 @@ accept;
             inc_rt.attrs.ext_attrs.get(&ExtAttrKey::BgpLocalPref),
             Some(&ExtAttrValue::U32(80))
         );
+    }
+
+    #[test]
+    fn audit_p0_6_p0_7_and_flt_1_to_6_semantics() {
+        // P0-6: `10.50.0.0/16-` matches self (/16) and shorter (/8, /0), NOT longer (/24)
+        let minus_filter = DslFilter::compile(
+            "p0_6",
+            "if net ~ [ 10.50.0.0/16- ] then accept; reject;",
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        let make_rt = |pfx: &str| {
+            RouteEntry::new(
+                NetAddr::from_str(pfx).unwrap(),
+                RouteSourceId::new("bgp1", 0),
+                Arc::new(RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole)),
+            )
+        };
+        assert_eq!(minus_filter.evaluate(&mut make_rt("10.50.0.0/16")), FilterAction::Accept);
+        assert_eq!(minus_filter.evaluate(&mut make_rt("10.0.0.0/8")), FilterAction::Accept);
+        assert_eq!(minus_filter.evaluate(&mut make_rt("0.0.0.0/0")), FilterAction::Accept);
+        assert_eq!(minus_filter.evaluate(&mut make_rt("10.50.1.0/24")), FilterAction::Reject);
+        assert_eq!(minus_filter.evaluate(&mut make_rt("11.0.0.0/8")), FilterAction::Reject);
+
+        // P0-6: `{lo, hi}` with lo < plen is allowed in BIRD2
+        let range_filter = DslFilter::compile(
+            "p0_6_range",
+            "if net ~ [ 10.50.0.0/16{8,24} ] then accept; reject;",
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        assert_eq!(range_filter.evaluate(&mut make_rt("10.0.0.0/8")), FilterAction::Accept);
+        assert_eq!(range_filter.evaluate(&mut make_rt("10.50.1.0/24")), FilterAction::Accept);
+        assert_eq!(range_filter.evaluate(&mut make_rt("10.50.1.0/25")), FilterAction::Reject);
+
+        // P0-7: undefined function & wrong argument count fail at compile time
+        assert!(DslFilter::compile("u", "if is_bogon_typo() then reject; accept;", FilterAction::Reject, None).is_err());
+        assert!(DslFilter::compile(
+            "arity",
+            "function f(int x) -> bool { return x == 1; } if f() then accept; reject;",
+            FilterAction::Reject,
+            None
+        ).is_err());
+        // Recursion overflow rejects at runtime
+        let rec = DslFilter::compile(
+            "rec",
+            "function loopf() -> bool { return loopf(); } if loopf() then accept; accept;",
+            FilterAction::Accept,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rec.evaluate(&mut make_rt("198.51.100.0/24")), FilterAction::Reject);
+
+        // FLT-1: glob match (`proto ~ "bgp*"`), `gw ~ 10.0.0.0/24`, type mismatch rejects
+        let glob_f = DslFilter::compile(
+            "glob",
+            r#"if proto ~ "bgp*" && gw ~ 192.0.2.0/24 && source ~ [ RTS_BGP, RTS_STATIC ] then accept; reject;"#,
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        let mut gw_rt = RouteEntry::new(
+            NetAddr::from_str("203.0.113.0/24").unwrap(),
+            RouteSourceId::new("bgp_peer1", 0),
+            Arc::new(RouteAttrs::new(
+                100,
+                RouteSource::Bgp,
+                RouteDest::Unicast(vec![Nexthop::via("192.0.2.5".parse().unwrap())]),
+            )),
+        );
+        assert_eq!(glob_f.evaluate(&mut gw_rt), FilterAction::Accept);
+
+        let bad_type = DslFilter::compile(
+            "bad_type",
+            "if gw !~ [ 10.0.0.0/24+ ] then accept; accept;",
+            FilterAction::Accept,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bad_type.evaluate(&mut gw_rt), FilterAction::Reject);
+
+        // FLT-2: `&&` and `||` equal precedence left-associative: `true || false && false` == `(true || false) && false` == false
+        let prec = DslFilter::compile(
+            "prec",
+            "if true || false && false then accept; reject;",
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        assert_eq!(prec.evaluate(&mut make_rt("198.51.100.0/24")), FilterAction::Reject);
+
+        // FLT-4: `bgp_path.delete([64999, 64998])` and int range `64512..65534`
+        let del_f = DslFilter::compile(
+            "del_set",
+            "bgp_path.delete([64999, 64998]); accept;",
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        let mut attrs = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
+        attrs.ext_attrs.insert(
+            ExtAttrKey::BgpAsPath,
+            ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![65001, 64999, 64998, 65002])]),
+        );
+        let mut path_rt = RouteEntry::new(
+            NetAddr::from_str("198.51.100.0/24").unwrap(),
+            RouteSourceId::new("bgp1", 0),
+            Arc::new(attrs),
+        );
+        assert_eq!(del_f.evaluate(&mut path_rt), FilterAction::Accept);
+        assert_eq!(
+            path_rt.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath),
+            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![65001, 65002])]))
+        );
+
+        // FLT-5: missing bgp_med is Void -> `bgp_med < 10` causes runtime error -> Reject
+        let med_f = DslFilter::compile(
+            "med_void",
+            "if bgp_med < 10 then accept; accept;",
+            FilterAction::Accept,
+            None,
+        )
+        .unwrap();
+        assert_eq!(med_f.evaluate(&mut make_rt("198.51.100.0/24")), FilterAction::Reject);
+
+        // FLT-6: UTF-8 string literal & multi-stmt case arm & 3-arg roa_check
+        let roa = RoaTable::new();
+        roa.insert(RoaRecord {
+            prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+            max_len: 24,
+            asn: 65001,
+        });
+        let utf8_case = DslFilter::compile(
+            "utf8",
+            r#"
+            if roa_check(r4, net, 65001) == ROA_VALID then {
+                case preference {
+                    100:
+                        preference = 150;
+                        accept "放行中文日志";
+                    else:
+                        reject;
+                }
+            }
+            reject;
+            "#,
+            FilterAction::Reject,
+            Some(roa),
+        )
+        .unwrap();
+        let mut utf8_rt = make_rt("203.0.113.0/24");
+        assert_eq!(utf8_case.evaluate(&mut utf8_rt), FilterAction::Accept);
+        assert_eq!(utf8_rt.attrs.preference, 150);
+    }
+
+    #[test]
+    fn rev10_rev16_rev23_rev24_filter_dsl_regressions() {
+        // REV-10: setting bgp_med clears BgpMedExternal; setting bgp_next_hop sets BgpNextHopExplicit
+        let mut attrs = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
+        attrs
+            .ext_attrs
+            .insert(ExtAttrKey::BgpMed, ExtAttrValue::U32(99));
+        attrs
+            .ext_attrs
+            .insert(ExtAttrKey::BgpMedExternal, ExtAttrValue::Bool(true));
+        let mut rt = RouteEntry::new(
+            NetAddr::from_str("203.0.113.0/24").unwrap(),
+            RouteSourceId::new("bgp1", 0),
+            Arc::new(attrs),
+        );
+        let f10 = DslFilter::compile(
+            "rev10",
+            "bgp_med = 50; bgp_next_hop = 192.0.2.9; accept;",
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        assert_eq!(f10.evaluate(&mut rt), FilterAction::Accept);
+        assert_eq!(
+            rt.attrs.ext_attrs.get(&ExtAttrKey::BgpMed),
+            Some(&ExtAttrValue::U32(50))
+        );
+        assert!(!rt.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpMedExternal));
+        assert_eq!(
+            rt.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHopExplicit),
+            Some(&ExtAttrValue::Bool(true))
+        );
+
+        // REV-16: ospf_metric1 and ospf_metric2 are writable
+        let f16 = DslFilter::compile(
+            "rev16",
+            "ospf_metric1 = 25; ospf_metric2 = 100; accept;",
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        assert_eq!(f16.evaluate(&mut rt), FilterAction::Accept);
+        assert_eq!(
+            rt.attrs.ext_attrs.get(&ExtAttrKey::OspfMetric1),
+            Some(&ExtAttrValue::U32(25))
+        );
+        assert_eq!(
+            rt.attrs.ext_attrs.get(&ExtAttrKey::OspfMetric2),
+            Some(&ExtAttrValue::U32(100))
+        );
+
+        // REV-23 + REV-24: `case` arm ending with `if ... then { ... }` and `RTS_DEVICE`
+        let f23 = DslFilter::compile(
+            "rev23_24",
+            r#"
+            case source {
+                RTS_STATIC:
+                    if net.len > 24 then {
+                        reject;
+                    }
+                    accept;
+                RTS_DEVICE:
+                    if source ~ [RTS_DEVICE, RTS_STATIC] then {
+                        preference = 245;
+                        accept;
+                    }
+                else:
+                    reject;
+            }
+            "#,
+            FilterAction::Reject,
+            None,
+        )
+        .unwrap();
+        let mut dev_rt = RouteEntry::new(
+            NetAddr::from_str("10.0.0.0/24").unwrap(),
+            RouteSourceId::new("direct1", 0),
+            Arc::new(RouteAttrs::new(240, RouteSource::Direct, RouteDest::Blackhole)),
+        );
+        assert_eq!(f23.evaluate(&mut dev_rt), FilterAction::Accept);
+        assert_eq!(dev_rt.attrs.preference, 245);
     }
 }

@@ -27,14 +27,10 @@ fn compare_best_path_ordered(a: &RouteEntry, b: &RouteEntry, compare_med: bool) 
         _ => {}
     }
 
-    // 2. Fresh routes beat Graceful Restart stale routes
-    match (a.flags.stale, b.flags.stale) {
-        (false, true) => return Ordering::Less,
-        (true, false) => return Ordering::Greater,
-        _ => {}
-    }
+    // Note (RIB-1 / BIRD2): The `stale` flag is strictly a refresh/GR sweep marker and MUST NOT
+    // override `preference` or alter best-path selection during periodic scans or Graceful Restart.
 
-    // 3. Higher preference wins (BIRD convention: Direct=240 > Static=200 > OSPF=150 > BGP=100)
+    // 2. Higher preference wins (BIRD convention: Direct=240 > Static=200 > OSPF=150 > BGP=100)
     match b.attrs.preference.cmp(&a.attrs.preference) {
         Ordering::Equal => {}
         ord => return ord,

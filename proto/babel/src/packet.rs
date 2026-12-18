@@ -308,6 +308,10 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
         match tlv_type {
             TLV_PADN => {}
             TLV_HELLO if data.len() >= 6 => {
+                // BABEL-3 / RFC 8966 §4.4: if any trailing sub-TLV has mandatory bit 0x80, ignore parent TLV
+                if has_unknown_mandatory_subtlv(&data[6..]) {
+                    continue;
+                }
                 tlvs.push(BabelTlv::Hello {
                     flags: u16::from_be_bytes([data[0], data[1]]),
                     seqno: u16::from_be_bytes([data[2], data[3]]),
@@ -316,24 +320,31 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
             }
             TLV_IHU if data.len() >= 6 => {
                 let ae = data[0];
-                let address = match (ae, data.len() - 6) {
-                    (AE_IPV4, 4) => Some(IpAddr::V4(Ipv4Addr::new(
-                        data[6], data[7], data[8], data[9],
-                    ))),
-                    (AE_IPV6, 16) => {
+                let (addr_len, address) = match ae {
+                    AE_WILDCARD => (0usize, None),
+                    AE_IPV4 if data.len() >= 10 => (
+                        4,
+                        Some(IpAddr::V4(Ipv4Addr::new(
+                            data[6], data[7], data[8], data[9],
+                        ))),
+                    ),
+                    AE_IPV6 if data.len() >= 22 => {
                         let mut o = [0u8; 16];
                         o.copy_from_slice(&data[6..22]);
-                        Some(IpAddr::V6(Ipv6Addr::from(o)))
+                        (16, Some(IpAddr::V6(Ipv6Addr::from(o))))
                     }
-                    (AE_IPV6_LL, 8) => {
+                    AE_IPV6_LL if data.len() >= 14 => {
                         let mut o = [0u8; 16];
                         o[0] = 0xfe;
                         o[1] = 0x80;
                         o[8..16].copy_from_slice(&data[6..14]);
-                        Some(IpAddr::V6(Ipv6Addr::from(o)))
+                        (8, Some(IpAddr::V6(Ipv6Addr::from(o))))
                     }
-                    _ => None,
+                    _ => continue,
                 };
+                if has_unknown_mandatory_subtlv(&data[6 + addr_len..]) {
+                    continue;
+                }
                 tlvs.push(BabelTlv::Ihu {
                     ae,
                     rxcost: u16::from_be_bytes([data[2], data[3]]),
@@ -374,36 +385,55 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
                 let seqno = u16::from_be_bytes([data[6], data[7]]);
                 let metric = u16::from_be_bytes([data[8], data[9]]);
                 if ae == AE_WILDCARD && metric == BABEL_INFINITY {
+                    if has_unknown_mandatory_subtlv(&data[10..]) {
+                        continue;
+                    }
                     tlvs.push(BabelTlv::WildcardRetraction { interval_cs, seqno });
-                } else if let Some(prefix) = decode_update_prefix_bytes(
-                    ae,
-                    flags,
-                    plen,
-                    omitted,
-                    &data[10..],
-                    &mut last_v4_prefix,
-                    &mut last_v6_prefix,
-                ) {
-                    tlvs.push(BabelTlv::Update {
+                } else {
+                    let wire_pfx_len = usize::from(plen).div_ceil(8).saturating_sub(usize::from(omitted));
+                    if 10 + wire_pfx_len > data.len() {
+                        continue;
+                    }
+                    if has_unknown_mandatory_subtlv(&data[10 + wire_pfx_len..]) {
+                        continue;
+                    }
+                    if let Some(prefix) = decode_update_prefix_bytes(
                         ae,
                         flags,
                         plen,
                         omitted,
-                        interval_cs,
-                        seqno,
-                        metric,
-                        prefix,
-                    });
+                        &data[10..10 + wire_pfx_len],
+                        &mut last_v4_prefix,
+                        &mut last_v6_prefix,
+                    ) {
+                        tlvs.push(BabelTlv::Update {
+                            ae,
+                            flags,
+                            plen,
+                            omitted,
+                            interval_cs,
+                            seqno,
+                            metric,
+                            prefix,
+                        });
+                    }
                 }
             }
             TLV_ROUTE_REQUEST if data.len() >= 2 => {
                 let ae = data[0];
                 let plen = data[1];
-                let prefix = if ae == AE_WILDCARD {
-                    None
+                let (wire_len, prefix) = if ae == AE_WILDCARD {
+                    (0, None)
                 } else {
-                    decode_prefix_bytes(ae, plen, &data[2..])
+                    let wl = usize::from(plen).div_ceil(8);
+                    if 2 + wl > data.len() {
+                        continue;
+                    }
+                    (wl, decode_prefix_bytes(ae, plen, &data[2..2 + wl]))
                 };
+                if has_unknown_mandatory_subtlv(&data[2 + wire_len..]) {
+                    continue;
+                }
                 tlvs.push(BabelTlv::RouteRequest { prefix });
             }
             TLV_SEQNO_REQUEST if data.len() >= 14 => {
@@ -414,7 +444,14 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
                 let router_id = u64::from_be_bytes([
                     data[6], data[7], data[8], data[9], data[10], data[11], data[12], data[13],
                 ]);
-                if let Some(prefix) = decode_prefix_bytes(ae, plen, &data[14..]) {
+                let wl = usize::from(plen).div_ceil(8);
+                if 14 + wl > data.len() {
+                    continue;
+                }
+                if has_unknown_mandatory_subtlv(&data[14 + wl..]) {
+                    continue;
+                }
+                if let Some(prefix) = decode_prefix_bytes(ae, plen, &data[14..14 + wl]) {
                     tlvs.push(BabelTlv::SeqnoRequest {
                         seqno,
                         hop_count,
@@ -428,6 +465,32 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
     }
 
     Ok(tlvs)
+}
+
+/// RFC 8966 §4.4: scans trailing sub-TLVs; returns `true` if any unknown mandatory sub-TLV
+/// (type >= 128, i.e. high bit `0x80` set) is present, requiring the parent TLV to be ignored.
+fn has_unknown_mandatory_subtlv(sub: &[u8]) -> bool {
+    let mut i = 0;
+    while i < sub.len() {
+        let stype = sub[i];
+        if stype == TLV_PAD1 {
+            i += 1;
+            continue;
+        }
+        if i + 2 > sub.len() {
+            return true;
+        }
+        let slen = usize::from(sub[i + 1]);
+        i += 2;
+        if i + slen > sub.len() {
+            return true;
+        }
+        if (stype & 0x80) != 0 {
+            return true;
+        }
+        i += slen;
+    }
+    false
 }
 
 fn encode_prefix_bytes(prefix: NetAddr) -> (u8, Vec<u8>) {

@@ -7,12 +7,15 @@
 //! - Slow consumers (e.g. disconnected BMP collectors or busy Pipes) NEVER block `RoutingTableActor`.
 //! - Dropping a `ChannelHandle` automatically triggers `DetachChannel` to flush all imported routes.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use iris_filter::{AcceptAllFilter, FilterAction, RouteFilter};
-use iris_types::{AddrFamily, NetAddr, RouteEntry, RouteSource, RouteSourceId};
+use iris_types::{
+    AddrFamily, ExtAttrKey, ExtAttrValue, NetAddr, RouteAttrs, RouteDest, RouteEntry, RouteSource,
+    RouteSourceId,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -59,11 +62,16 @@ pub struct ChannelLimit {
     pub action: LimitAction,
 }
 
+/// Optional protocol-level pre-export predicate evaluated BEFORE `out_filter`
+/// (e.g. BIRD2's `NO_EXPORT` / `NO_ADVERTISE` check on BGP-sourced routes, BGP-15).
+pub type ExportPreFilter = Arc<dyn Fn(&RouteEntry) -> bool + Send + Sync>;
+
 /// Configuration for attaching a protocol channel to a routing table.
 pub struct ChannelConfig {
     pub name: String,
     pub in_filter: Arc<dyn RouteFilter>,
     pub out_filter: Arc<dyn RouteFilter>,
+    pub export_pre_filter: Option<ExportPreFilter>,
     pub export_enabled: bool,
     pub export_mode: ExportMode,
     pub keep_filtered: bool,
@@ -76,6 +84,7 @@ impl ChannelConfig {
             name: name.into(),
             in_filter: Arc::new(AcceptAllFilter),
             out_filter: Arc::new(AcceptAllFilter),
+            export_pre_filter: None,
             export_enabled: true,
             export_mode: ExportMode::Optimal,
             keep_filtered: false,
@@ -93,6 +102,8 @@ pub struct TableChangeEvent {
     pub prefix: NetAddr,
     pub source_proto: Option<String>,
     pub source_type: Option<RouteSource>,
+    /// `true` if this route change invalidated at least one entry in `HostCache` (REV-4).
+    pub hostcache_invalidated: bool,
 }
 
 /// Export event stream delivered from a routing table to an attached protocol channel.
@@ -185,6 +196,46 @@ impl ExportMailbox {
         guard.feed_queue.clear();
         guard.dirty_deltas.clear();
         guard.dirty_order.clear();
+    }
+
+    /// Non-blockingly drains up to `max` immediately available export events in one lock
+    /// acquisition without waiting (REV-40).
+    fn try_recv_batch(&self, max: usize, out: &mut Vec<RouteEvent>) {
+        if max == 0 {
+            return;
+        }
+        let mut guard = self.state.lock().expect("mailbox lock poisoned");
+        while out.len() < max {
+            if let Some(ev) = guard.feed_queue.pop_front() {
+                out.push(ev);
+                continue;
+            }
+            let mut pushed = false;
+            while let Some(key) = guard.dirty_order.pop_front() {
+                if let Some((old, new)) = guard.dirty_deltas.remove(&key) {
+                    let unchanged = match (&old, &new) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => {
+                            a.source == b.source && a.attrs == b.attrs && a.flags == b.flags
+                        }
+                        _ => false,
+                    };
+                    if unchanged {
+                        continue;
+                    }
+                    out.push(RouteEvent::RouteChanged {
+                        prefix: key.0,
+                        new,
+                        old,
+                    });
+                    pushed = true;
+                    break;
+                }
+            }
+            if !pushed {
+                break;
+            }
+        }
     }
 
     async fn recv(&self) -> Option<RouteEvent> {
@@ -294,9 +345,24 @@ impl ChannelHandle {
             .map_err(|_| RibError::TableClosed(self.table_name.clone()))
     }
 
+    /// Atomically flushes all routes currently imported by this channel in one actor turn (REV-40).
+    pub async fn flush_routes(&self) -> Result<(), RibError> {
+        self.cmd_tx
+            .send(TableCmd::FlushChannel {
+                channel_id: self.id,
+            })
+            .await
+            .map_err(|_| RibError::TableClosed(self.table_name.clone()))
+    }
+
     /// Receive the next export event from the routing table.
     pub async fn recv_event(&mut self) -> Option<RouteEvent> {
         self.mailbox.recv().await
+    }
+
+    /// Non-blockingly drains up to `max` immediately ready export events into `out` (REV-40).
+    pub fn try_recv_batch(&mut self, max: usize, out: &mut Vec<RouteEvent>) {
+        self.mailbox.try_recv_batch(max, out);
     }
 
     /// Explicitly detach channel and trigger automatic route flush (`CS_FLUSHING -> CS_DOWN`).
@@ -316,9 +382,18 @@ impl Drop for ChannelHandle {
     fn drop(&mut self) {
         self.mailbox.close_receiver();
         if !self.detached {
-            let _ = self.cmd_tx.try_send(TableCmd::DetachChannel {
+            let cmd = TableCmd::DetachChannel {
                 channel_id: self.id,
-            });
+            };
+            // RIB-8: Never silently drop DetachChannel if the bounded table queue is temporarily full
+            if let Err(mpsc::error::TrySendError::Full(cmd)) = self.cmd_tx.try_send(cmd)
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let tx = self.cmd_tx.clone();
+                handle.spawn(async move {
+                    let _ = tx.send(cmd).await;
+                });
+            }
         }
     }
 }
@@ -466,6 +541,9 @@ enum TableCmd {
     EndRefresh {
         channel_id: ChannelId,
     },
+    FlushChannel {
+        channel_id: ChannelId,
+    },
     QueryRoutes {
         prefix: Option<NetAddr>,
         reply_tx: oneshot::Sender<Vec<PrefixRoutes>>,
@@ -497,6 +575,43 @@ enum TableCmd {
 struct StoredRoute {
     channel_id: ChannelId,
     entry: RouteEntry,
+    /// CFG-2: Pre-filter attributes preserved so hitless `in_filter` reload never double-mutates
+    /// (e.g. double `bgp_path.prepend`) when re-evaluating stored routes.
+    raw_attrs: Option<Arc<RouteAttrs>>,
+}
+
+/// RIB-4 / BIRD2 `rte_validate`: Reject loopback (`127/8`, `::1/128`) and multicast
+/// (`224/4`, `ff00::/8`) prefixes learned from dynamic routing protocols.
+fn is_valid_dynamic_prefix(prefix: NetAddr, source: RouteSource) -> bool {
+    if !matches!(
+        source,
+        RouteSource::Bgp | RouteSource::Ospf | RouteSource::Babel
+    ) {
+        return true;
+    }
+    match prefix.trunc() {
+        NetAddr::V4(v4) => {
+            let net = v4.network();
+            let octets = net.octets();
+            if v4.prefix_len() >= 8 && octets[0] == 127 {
+                return false;
+            }
+            if v4.prefix_len() >= 4 && (octets[0] & 0xF0) == 0xE0 {
+                return false;
+            }
+            true
+        }
+        NetAddr::V6(v6) => {
+            let net = v6.network();
+            if v6.prefix_len() == 128 && net.is_loopback() {
+                return false;
+            }
+            if v6.prefix_len() >= 8 && net.segments()[0] >> 8 == 0xFF {
+                return false;
+            }
+            true
+        }
+    }
 }
 
 struct AttachedChannel {
@@ -532,10 +647,28 @@ pub fn spawn_routing_table(
         channels: HashMap::new(),
         trie: PrefixTrie::new(),
         hostcache: HostCache::new(),
+        flush_jobs: VecDeque::new(),
     };
 
     tokio::spawn(actor.run(cmd_rx));
     handle
+}
+
+/// REV-41: Prefixes removed per actor turn while flushing a channel's routes, so a large flush
+/// (BGP session down, channel detach) never blocks other table commands for long.
+/// BIRD's `rt_prune_table()` similarly works in bounded steps and reschedules itself.
+const FLUSH_CHUNK_PREFIXES: usize = 1024;
+/// REV-41: Queued table commands handled between two flush chunks.
+const FLUSH_CMD_BUDGET: usize = 256;
+
+/// REV-41: An in-progress, incremental flush of all routes imported by one channel.
+struct FlushJob {
+    channel_id: ChannelId,
+    /// Prefixes still to visit, in scan order.
+    order: VecDeque<NetAddr>,
+    /// Prefixes still pending. A prefix leaves this set when it is flushed, either by the
+    /// background step or eagerly before a newer command from the same channel touches it.
+    pending: HashSet<NetAddr>,
 }
 
 struct RoutingTableActor {
@@ -548,6 +681,8 @@ struct RoutingTableActor {
     channels: HashMap<ChannelId, AttachedChannel>,
     trie: PrefixTrie<Vec<StoredRoute>>,
     hostcache: HostCache,
+    /// REV-41: Channel flushes still in progress, processed in bounded chunks.
+    flush_jobs: VecDeque<FlushJob>,
 }
 
 impl RoutingTableActor {
@@ -557,7 +692,40 @@ impl RoutingTableActor {
 
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<TableCmd>) {
         debug!(table = %self.name, family = %self.family, "routing table started");
-        while let Some(cmd) = cmd_rx.recv().await {
+        loop {
+            if self.flush_jobs.is_empty() {
+                let Some(cmd) = cmd_rx.recv().await else {
+                    break;
+                };
+                if self.handle_cmd(cmd) {
+                    break;
+                }
+                continue;
+            }
+            // REV-41: A flush is in progress. Serve up to `FLUSH_CMD_BUDGET` already-queued
+            // commands, then remove one bounded chunk of prefixes and yield, so queries and
+            // other protocols' updates are never stuck behind a whole-table flush.
+            let mut shutdown = false;
+            for _ in 0..FLUSH_CMD_BUDGET {
+                let Ok(cmd) = cmd_rx.try_recv() else {
+                    break;
+                };
+                if self.handle_cmd(cmd) {
+                    shutdown = true;
+                    break;
+                }
+            }
+            if shutdown {
+                break;
+            }
+            self.flush_step(FLUSH_CHUNK_PREFIXES);
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Handles one table command. Returns `true` when the actor must stop.
+    fn handle_cmd(&mut self, cmd: TableCmd) -> bool {
+        {
             match cmd {
                 TableCmd::AttachChannel { config, reply_tx } => {
                     let handle = self.handle_attach(config);
@@ -582,6 +750,9 @@ impl RoutingTableActor {
                 TableCmd::EndRefresh { channel_id } => {
                     self.handle_end_refresh(channel_id);
                 }
+                TableCmd::FlushChannel { channel_id } => {
+                    self.handle_flush_channel(channel_id);
+                }
                 TableCmd::QueryRoutes { prefix, reply_tx } => {
                     let _ = reply_tx.send(self.handle_query(prefix));
                 }
@@ -592,9 +763,20 @@ impl RoutingTableActor {
                     let _ = reply_tx.send(self.handle_lpm(ip));
                 }
                 TableCmd::ResolveNexthop { target, reply_tx } => {
-                    let entry = self
-                        .hostcache
-                        .resolve_with(target, &self.trie, |list| best_valid_route(list));
+                    // RIB-2: Enforce address-family match so IPv6 targets never match IPv4 default routes
+                    let entry = if target.is_ipv4() == self.is_v4() {
+                        self.hostcache
+                            .resolve_with(target, &self.trie, |list| best_valid_route(list))
+                    } else {
+                        HostEntry {
+                            target,
+                            resolving_prefix: None,
+                            resolving_prefixes: Vec::new(),
+                            visited_ips: vec![target],
+                            dest: RouteDest::Unreachable,
+                            igp_metric: None,
+                        }
+                    };
                     let _ = reply_tx.send(entry);
                 }
                 TableCmd::Stats { reply_tx } => {
@@ -626,13 +808,17 @@ impl RoutingTableActor {
                 }
                 TableCmd::Shutdown => {
                     debug!(table = %self.name, "routing table shutting down");
+                    // REV-41: Finish pending flushes so remaining channels still receive the
+                    // withdrawals before their mailboxes close (same outcome as a synchronous flush).
+                    self.flush_step(usize::MAX);
                     for ch in self.channels.values() {
                         ch.mailbox.close_sender();
                     }
-                    break;
+                    return true;
                 }
             }
         }
+        false
     }
 
     fn handle_attach(&mut self, config: ChannelConfig) -> ChannelHandle {
@@ -641,7 +827,6 @@ impl RoutingTableActor {
 
         let mailbox = ExportMailbox::new();
         let export_enabled = config.export_enabled;
-        let export_mode = config.export_mode;
         let chan_name = config.name.clone();
 
         let mut channel = AttachedChannel {
@@ -655,37 +840,30 @@ impl RoutingTableActor {
         if export_enabled {
             let mut feed_events = Vec::with_capacity(self.trie.len() + 2);
             feed_events.push(RouteEvent::FeedBegin);
-            type PrefixExportSnapshot = (NetAddr, Vec<(Option<RouteSourceId>, RouteEntry)>);
-            let snapshot: Vec<PrefixExportSnapshot> = self
+            let snapshot: Vec<_> = self
                 .trie
                 .iter(self.is_v4())
                 .into_iter()
                 .filter_map(|(prefix, routes)| {
-                    let selected = select_export_routes(routes, export_mode);
-                    if selected.is_empty() {
+                    let accepted =
+                        select_and_filter_export_routes(routes, &channel.config, &self.interner);
+                    if accepted.is_empty() {
                         None
                     } else {
-                        Some((prefix, selected))
+                        Some((prefix, accepted))
                     }
                 })
                 .collect();
 
-            for (prefix, candidates) in snapshot {
-                let mut accepted = Vec::new();
-                for (subkey, mut candidate) in candidates {
-                    if channel.config.out_filter.evaluate(&mut candidate) == FilterAction::Accept {
-                        candidate.attrs = self.interner.intern_arc(candidate.attrs);
-                        accepted.push((subkey, candidate.clone()));
-                        feed_events.push(RouteEvent::RouteChanged {
-                            prefix,
-                            new: Some(candidate),
-                            old: None,
-                        });
-                    }
+            for (prefix, accepted) in snapshot {
+                for (_, candidate) in &accepted {
+                    feed_events.push(RouteEvent::RouteChanged {
+                        prefix,
+                        new: Some(candidate.clone()),
+                        old: None,
+                    });
                 }
-                if !accepted.is_empty() {
-                    channel.exported.insert(prefix, accepted);
-                }
+                channel.exported.insert(prefix, accepted);
             }
             feed_events.push(RouteEvent::FeedEnd);
             channel.mailbox.enqueue_feed(feed_events);
@@ -703,6 +881,13 @@ impl RoutingTableActor {
         }
     }
 
+    fn handle_flush_channel(&mut self, channel_id: ChannelId) {
+        if !self.channels.contains_key(&channel_id) {
+            return;
+        }
+        self.start_flush(channel_id);
+    }
+
     fn handle_detach(&mut self, channel_id: ChannelId) {
         if let Some(ch) = self.channels.remove(&channel_id) {
             ch.mailbox.close_sender();
@@ -710,7 +895,14 @@ impl RoutingTableActor {
         } else {
             return;
         }
-        let affected_prefixes: Vec<NetAddr> = self
+        self.start_flush(channel_id);
+    }
+
+    /// REV-41: Queues an incremental flush of every route imported by `channel_id`.
+    /// The routes are removed in `FLUSH_CHUNK_PREFIXES` steps by `flush_step`, interleaved
+    /// with other table commands, instead of in one long actor turn.
+    fn start_flush(&mut self, channel_id: ChannelId) {
+        let order: VecDeque<NetAddr> = self
             .trie
             .iter(self.is_v4())
             .into_iter()
@@ -722,11 +914,54 @@ impl RoutingTableActor {
                 }
             })
             .collect();
+        // A new flush of the same channel supersedes the old job: the fresh scan covers it.
+        self.flush_jobs.retain(|job| job.channel_id != channel_id);
+        if order.is_empty() {
+            return;
+        }
+        debug!(table = %self.name, id = channel_id, prefixes = order.len(), "REV-41: incremental channel flush started");
+        let pending = order.iter().copied().collect();
+        self.flush_jobs.push_back(FlushJob {
+            channel_id,
+            order,
+            pending,
+        });
+    }
 
-        for prefix in affected_prefixes {
+    /// REV-41: Removes up to `budget` pending prefixes from the queued flush jobs.
+    fn flush_step(&mut self, budget: usize) {
+        let mut done = 0usize;
+        while done < budget {
+            let Some(job) = self.flush_jobs.front_mut() else {
+                break;
+            };
+            let Some(prefix) = job.order.pop_front() else {
+                self.flush_jobs.pop_front();
+                self.interner.prune_dead();
+                continue;
+            };
+            if !job.pending.remove(&prefix) {
+                // Already flushed eagerly by a newer command from the same channel.
+                continue;
+            }
+            let channel_id = job.channel_id;
+            self.remove_where(prefix, |r| r.channel_id == channel_id);
+            done += 1;
+        }
+    }
+
+    /// REV-41: Before a newer command from `channel_id` touches `prefix`, removes the routes of
+    /// that channel at `prefix` that are still waiting to be flushed. Each prefix therefore ends
+    /// up exactly as if the whole flush had finished before the command, and a route re-imported
+    /// after a quick reconnect is never removed by the older flush.
+    fn flush_pending_prefix(&mut self, channel_id: ChannelId, prefix: NetAddr) {
+        let hit = self
+            .flush_jobs
+            .iter_mut()
+            .any(|job| job.channel_id == channel_id && job.pending.remove(&prefix));
+        if hit {
             self.remove_where(prefix, |r| r.channel_id == channel_id);
         }
-        self.interner.prune_dead();
     }
 
     fn handle_update(&mut self, channel_id: ChannelId, mut route: RouteEntry) {
@@ -740,12 +975,28 @@ impl RoutingTableActor {
             return;
         }
 
+        route.prefix = route.prefix.trunc();
+        route.flags.stale = false;
+        // REV-41: Apply any still-pending flush of this channel at this prefix first.
+        self.flush_pending_prefix(channel_id, route.prefix);
+
         let Some(channel) = self.channels.get(&channel_id) else {
             return;
         };
 
-        route.prefix = route.prefix.trunc();
-        route.flags.stale = false;
+        // RIB-4: Validate dynamic routing protocol prefixes (reject loopback/multicast)
+        if !is_valid_dynamic_prefix(route.prefix, route.attrs.source) {
+            debug!(
+                table = %self.name,
+                prefix = %route.prefix,
+                source = %route.attrs.source,
+                "RIB-4: rejecting invalid dynamic prefix (loopback/multicast)"
+            );
+            return;
+        }
+
+        // CFG-2: Snapshot pre-filter attributes before `in_filter` mutates them
+        let pre_filter_attrs = self.interner.intern_arc(Arc::clone(&route.attrs));
 
         let action = channel.config.in_filter.evaluate(&mut route);
         let keep_filtered = channel.config.keep_filtered;
@@ -755,6 +1006,7 @@ impl RoutingTableActor {
         match action {
             FilterAction::Accept => {
                 route.flags.filtered = false;
+                finalize_imported_bgp_flags(&mut route);
             }
             FilterAction::Reject => {
                 if keep_filtered {
@@ -769,8 +1021,28 @@ impl RoutingTableActor {
         }
 
         route.attrs = self.interner.intern_arc(route.attrs);
+        let raw_attrs_opt = if keep_filtered || !Arc::ptr_eq(&route.attrs, &pre_filter_attrs) {
+            Some(pre_filter_attrs)
+        } else {
+            None
+        };
 
         let prefix = route.prefix;
+        // RIB-7 / BIRD2: If an identical route from the same channel & source already exists,
+        // clear its stale flag and exit without re-sorting, resetting timestamps, invalidating
+        // hostcache, or triggering downstream NHU/export churn!
+        if let Some(list) = self.trie.get_mut(&prefix)
+            && let Some(existing) = list
+                .iter_mut()
+                .find(|r| r.channel_id == channel_id && r.entry.source == route.source)
+            && existing.entry.attrs == route.attrs
+            && existing.entry.flags.filtered == route.flags.filtered
+            && existing.raw_attrs == raw_attrs_opt
+        {
+            existing.entry.flags.stale = false;
+            return;
+        }
+
         let existing_valid = self.trie.get(&prefix).and_then(|list| {
             list.iter()
                 .find(|r| r.channel_id == channel_id && r.entry.source == route.source)
@@ -780,29 +1052,30 @@ impl RoutingTableActor {
 
         if will_increment_imported
             && let Some(lim) = import_limit
-                && current_imported >= lim.max_routes {
-                    match lim.action {
-                        LimitAction::Warn => {
-                            warn!(
-                                table = %self.name,
-                                channel = %chan_name,
-                                count = current_imported,
-                                max = lim.max_routes,
-                                "channel import limit reached (warn)"
-                            );
-                        }
-                        LimitAction::Block => {
-                            warn!(
-                                table = %self.name,
-                                channel = %chan_name,
-                                %prefix,
-                                max = lim.max_routes,
-                                "blocking route: channel import limit exceeded"
-                            );
-                            return;
-                        }
-                    }
+            && current_imported >= lim.max_routes
+        {
+            match lim.action {
+                LimitAction::Warn => {
+                    warn!(
+                        table = %self.name,
+                        channel = %chan_name,
+                        count = current_imported,
+                        max = lim.max_routes,
+                        "channel import limit reached (warn)"
+                    );
                 }
+                LimitAction::Block => {
+                    warn!(
+                        table = %self.name,
+                        channel = %chan_name,
+                        %prefix,
+                        max = lim.max_routes,
+                        "blocking route: channel import limit exceeded"
+                    );
+                    return;
+                }
+            }
+        }
 
         let src_proto = route.source.proto_name.clone();
         let src_type = route.attrs.source;
@@ -815,6 +1088,7 @@ impl RoutingTableActor {
         {
             let was_valid = existing.entry.is_valid();
             existing.entry = route;
+            existing.raw_attrs = raw_attrs_opt;
             if let Some(ch) = self.channels.get_mut(&channel_id) {
                 match (was_valid, new_valid) {
                     (false, true) => ch.imported_count += 1,
@@ -826,20 +1100,23 @@ impl RoutingTableActor {
             list.push(StoredRoute {
                 channel_id,
                 entry: route,
+                raw_attrs: raw_attrs_opt,
             });
             if new_valid
-                && let Some(ch) = self.channels.get_mut(&channel_id) {
-                    ch.imported_count += 1;
-                }
+                && let Some(ch) = self.channels.get_mut(&channel_id)
+            {
+                ch.imported_count += 1;
+            }
         }
 
         sort_prefix_routes(list, |r| &r.entry);
 
-        self.hostcache.invalidate_prefix(prefix);
+        let hostcache_invalidated = self.hostcache.invalidate_prefix(prefix);
         let _ = self.change_tx.send(TableChangeEvent {
             prefix,
             source_proto: Some(src_proto),
             source_type: Some(src_type),
+            hostcache_invalidated,
         });
         trace!(table = %self.name, %prefix, "route updated");
         self.notify_prefix_change(prefix);
@@ -847,6 +1124,8 @@ impl RoutingTableActor {
 
     fn handle_withdraw(&mut self, channel_id: ChannelId, prefix: NetAddr, source: &RouteSourceId) {
         let prefix = prefix.trunc();
+        // REV-41: Apply any still-pending flush of this channel at this prefix first.
+        self.flush_pending_prefix(channel_id, prefix);
         self.remove_where(prefix, |r| {
             r.channel_id == channel_id && r.entry.source == *source
         });
@@ -854,32 +1133,14 @@ impl RoutingTableActor {
 
     fn handle_begin_refresh(&mut self, channel_id: ChannelId) {
         let is_v4 = self.is_v4();
-        let mut changed = Vec::new();
-        for (prefix, list) in self.trie.iter_mut(is_v4) {
-            let mut touched = false;
-            let mut src_proto = None;
-            let mut src_type = None;
+        // RIB-1 / BIRD2: Marking routes `stale` does NOT change best-path ordering, so we must NOT
+        // re-sort, invalidate hostcache, or broadcast churn during periodic scans or GR start.
+        for (_, list) in self.trie.iter_mut(is_v4) {
             for r in list.iter_mut() {
                 if r.channel_id == channel_id {
                     r.entry.flags.stale = true;
-                    src_proto = Some(r.entry.source.proto_name.clone());
-                    src_type = Some(r.entry.attrs.source);
-                    touched = true;
                 }
             }
-            if touched {
-                sort_prefix_routes(list, |r| &r.entry);
-                changed.push((prefix, src_proto, src_type));
-            }
-        }
-        for (prefix, source_proto, source_type) in changed {
-            self.hostcache.invalidate_prefix(prefix);
-            let _ = self.change_tx.send(TableChangeEvent {
-                prefix,
-                source_proto,
-                source_type,
-            });
-            self.notify_prefix_change(prefix);
         }
     }
 
@@ -955,11 +1216,12 @@ impl RoutingTableActor {
             self.trie.remove(&prefix);
         }
 
-        self.hostcache.invalidate_prefix(prefix);
+        let hostcache_invalidated = self.hostcache.invalidate_prefix(prefix);
         let _ = self.change_tx.send(TableChangeEvent {
             prefix,
             source_proto: removed_proto,
             source_type: removed_type,
+            hostcache_invalidated,
         });
         self.notify_prefix_change(prefix);
     }
@@ -1008,11 +1270,23 @@ impl RoutingTableActor {
                 while i < list.len() {
                     if list[i].channel_id == chan_id {
                         let mut candidate = list[i].entry.clone();
+                        // CFG-2: Re-evaluate the new filter against the original pre-filter attributes!
+                        let orig_attrs = list[i]
+                            .raw_attrs
+                            .clone()
+                            .unwrap_or_else(|| Arc::clone(&list[i].entry.attrs));
+                        candidate.attrs = Arc::clone(&orig_attrs);
                         match in_filter_arc.evaluate(&mut candidate) {
                             FilterAction::Accept => {
                                 candidate.flags.filtered = false;
+                                finalize_imported_bgp_flags(&mut candidate);
                                 candidate.attrs = self.interner.intern_arc(candidate.attrs);
                                 new_valid_count += 1;
+                                if keep_filtered || !Arc::ptr_eq(&candidate.attrs, &orig_attrs) {
+                                    list[i].raw_attrs = Some(orig_attrs);
+                                } else {
+                                    list[i].raw_attrs = None;
+                                }
                                 if list[i].entry.flags.filtered
                                     || list[i].entry.attrs != candidate.attrs
                                 {
@@ -1027,6 +1301,7 @@ impl RoutingTableActor {
                                 src_proto = Some(list[i].entry.source.proto_name.clone());
                                 src_type = Some(list[i].entry.attrs.source);
                                 if keep_filtered {
+                                    list[i].raw_attrs = Some(orig_attrs);
                                     if !list[i].entry.flags.filtered {
                                         list[i].entry.flags.filtered = true;
                                         touched = true;
@@ -1057,31 +1332,28 @@ impl RoutingTableActor {
                 if is_empty {
                     self.trie.remove(&prefix);
                 }
-                self.hostcache.invalidate_prefix(prefix);
+                let hostcache_invalidated = self.hostcache.invalidate_prefix(prefix);
                 let _ = self.change_tx.send(TableChangeEvent {
                     prefix,
                     source_proto,
                     source_type,
+                    hostcache_invalidated,
                 });
                 self.notify_prefix_change(prefix);
             }
             self.interner.prune_dead();
         }
 
-        // Re-evaluate all exported prefixes for this channel when `out_filter` changed
+        // Re-evaluate all exported prefixes for this channel when `out_filter` changed (O(n) via HashSet, RIB-5)
         if out_changed {
-            let mut all_prefixes: Vec<NetAddr> = self
+            let mut all_prefixes: std::collections::HashSet<NetAddr> = self
                 .trie
                 .iter(self.is_v4())
                 .into_iter()
                 .map(|(p, _)| p)
                 .collect();
             if let Some(ch) = self.channels.get(&chan_id) {
-                for &p in ch.exported.keys() {
-                    if !all_prefixes.contains(&p) {
-                        all_prefixes.push(p);
-                    }
-                }
+                all_prefixes.extend(ch.exported.keys().copied());
             }
             for prefix in all_prefixes {
                 self.notify_prefix_change_for_channel(chan_id, prefix);
@@ -1106,19 +1378,13 @@ impl RoutingTableActor {
             if !channel.config.export_enabled {
                 return;
             }
-            let selected = self
+            let next_exported = self
                 .trie
                 .get(&prefix)
-                .map(|list| select_export_routes(list, channel.config.export_mode))
+                .map(|list| {
+                    select_and_filter_export_routes(list, &channel.config, &self.interner)
+                })
                 .unwrap_or_default();
-
-            let mut next_exported: Vec<(Option<RouteSourceId>, RouteEntry)> = Vec::new();
-            for (subkey, mut candidate) in selected {
-                if channel.config.out_filter.evaluate(&mut candidate) == FilterAction::Accept {
-                    candidate.attrs = self.interner.intern_arc(candidate.attrs);
-                    next_exported.push((subkey, candidate));
-                }
-            }
             let prev_exported = channel.exported.get(&prefix).cloned().unwrap_or_default();
             let mut channel_dead = false;
             for (subkey, next_route) in &next_exported {
@@ -1175,19 +1441,13 @@ impl RoutingTableActor {
                 continue;
             }
 
-            let selected = self
+            let next_exported = self
                 .trie
                 .get(&prefix)
-                .map(|list| select_export_routes(list, channel.config.export_mode))
+                .map(|list| {
+                    select_and_filter_export_routes(list, &channel.config, &self.interner)
+                })
                 .unwrap_or_default();
-
-            let mut next_exported: Vec<(Option<RouteSourceId>, RouteEntry)> = Vec::new();
-            for (subkey, mut candidate) in selected {
-                if channel.config.out_filter.evaluate(&mut candidate) == FilterAction::Accept {
-                    candidate.attrs = self.interner.intern_arc(candidate.attrs);
-                    next_exported.push((subkey, candidate));
-                }
-            }
 
             let prev_exported = channel.exported.get(&prefix).cloned().unwrap_or_default();
 
@@ -1304,78 +1564,149 @@ impl RoutingTableActor {
     }
 }
 
+/// REV-10 / REV-11 / REV-29: Normalize internal BGP export helper flags after `in_filter` runs on RIB import:
+/// - Clear `BgpNextHopExplicit` and `BgpMedExplicit` so only `out_filter` assignments override
+///   eBGP `next_hop_self` or emit MED on regular eBGP (matching BIRD2 `attrs.c:2020`).
+/// - Record `BgpHasNoExport` on BGP-sourced routes carrying RFC 1997 `NO_EXPORT` / `NO_EXPORT_SUBCONFED`
+///   so dynamic `neighbor range` sessions (`peer_as == 0`) still block eBGP leakage once peer AS is known.
+fn finalize_imported_bgp_flags(route: &mut RouteEntry) {
+    const COMM_NO_EXPORT: (u16, u16) = (65535, 65281);
+    const COMM_NO_EXPORT_SUBCONFED: (u16, u16) = (65535, 65283);
+
+    let has_explicit_nh = route
+        .attrs
+        .ext_attrs
+        .contains_key(&ExtAttrKey::BgpNextHopExplicit);
+    let has_explicit_med = route
+        .attrs
+        .ext_attrs
+        .contains_key(&ExtAttrKey::BgpMedExplicit);
+    let wants_no_export = route.attrs.source == RouteSource::Bgp
+        && matches!(
+            route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity),
+            Some(ExtAttrValue::Communities(comms))
+                if comms.contains(&COMM_NO_EXPORT) || comms.contains(&COMM_NO_EXPORT_SUBCONFED)
+        );
+    let has_no_export = matches!(
+        route.attrs.ext_attrs.get(&ExtAttrKey::BgpHasNoExport),
+        Some(ExtAttrValue::Bool(true))
+    );
+    if has_explicit_nh || has_explicit_med || wants_no_export != has_no_export {
+        let ext = &mut route.attrs_mut().ext_attrs;
+        ext.remove(&ExtAttrKey::BgpNextHopExplicit);
+        ext.remove(&ExtAttrKey::BgpMedExplicit);
+        if wants_no_export {
+            ext.insert(ExtAttrKey::BgpHasNoExport, ExtAttrValue::Bool(true));
+        } else {
+            ext.remove(&ExtAttrKey::BgpHasNoExport);
+        }
+    }
+}
+
 fn best_valid_route(list: &[StoredRoute]) -> Option<&RouteEntry> {
     list.first()
         .map(|r| &r.entry)
         .filter(|entry| entry.is_valid())
 }
 
-fn select_export_routes(
+fn eval_channel_export(config: &ChannelConfig, candidate: &mut RouteEntry) -> bool {
+    if let Some(ref pre) = config.export_pre_filter
+        && !pre(candidate)
+    {
+        return false;
+    }
+    config.out_filter.evaluate(candidate) == FilterAction::Accept
+}
+
+/// Selects and filters export routes for a channel:
+/// - `ExportMode::Optimal`: filters the single optimal valid route.
+/// - `ExportMode::Merged`: filters EACH equal-cost candidate BEFORE merging nexthops (RIB-6 / BIRD2).
+/// - `ExportMode::All`: filters every valid candidate independently (Add-Path TX).
+fn select_and_filter_export_routes(
     list: &[StoredRoute],
-    mode: ExportMode,
+    config: &ChannelConfig,
+    interner: &AttrInterner,
 ) -> Vec<(Option<RouteSourceId>, RouteEntry)> {
-    match mode {
+    match config.export_mode {
         ExportMode::All => {
             let mut out: Vec<(Option<RouteSourceId>, RouteEntry)> = Vec::new();
             for stored in list {
                 if !stored.entry.is_valid() {
                     continue;
                 }
-                // `list` is sorted best-first, so keep the best entry for each unique `RouteSourceId`.
-                if !out
+                if out
                     .iter()
                     .any(|(k, _)| k.as_ref() == Some(&stored.entry.source))
                 {
-                    out.push((Some(stored.entry.source.clone()), stored.entry.clone()));
+                    continue;
+                }
+                let mut cand = stored.entry.clone();
+                if eval_channel_export(config, &mut cand) {
+                    cand.attrs = interner.intern_arc(cand.attrs);
+                    out.push((Some(cand.source.clone()), cand));
                 }
             }
             out
         }
-        ExportMode::Optimal | ExportMode::Merged { .. } => {
-            select_export_route(list, mode)
-                .map(|r| vec![(None, r)])
-                .unwrap_or_default()
-        }
-    }
-}
-
-fn select_export_route(list: &[StoredRoute], mode: ExportMode) -> Option<RouteEntry> {
-    let best = best_valid_route(list)?;
-    match mode {
-        ExportMode::Optimal | ExportMode::All => Some(best.clone()),
-        ExportMode::Merged { max_nexthops } => {
-            if max_nexthops <= 1 {
-                return Some(best.clone());
-            }
-            let iris_types::RouteDest::Unicast(ref base_nhs) = best.attrs.dest else {
-                return Some(best.clone());
+        ExportMode::Optimal => {
+            let Some(best) = best_valid_route(list) else {
+                return Vec::new();
             };
-            let mut merged_nhs = base_nhs.clone();
-            for cand in list.iter().skip(1) {
-                if merged_nhs.len() >= max_nexthops {
-                    break;
-                }
-                if !is_ecmp_equal(best, &cand.entry) {
+            let mut cand = best.clone();
+            if eval_channel_export(config, &mut cand) {
+                cand.attrs = interner.intern_arc(cand.attrs);
+                vec![(None, cand)]
+            } else {
+                Vec::new()
+            }
+        }
+        ExportMode::Merged { max_nexthops } => {
+            let Some(best_raw) = best_valid_route(list) else {
+                return Vec::new();
+            };
+            let mut accepted: Vec<RouteEntry> = Vec::new();
+            for stored in list {
+                if !stored.entry.is_valid() {
                     continue;
                 }
-                if let iris_types::RouteDest::Unicast(ref extra_nhs) = cand.entry.attrs.dest {
-                    for nh in extra_nhs {
-                        if merged_nhs.len() >= max_nexthops {
-                            break;
-                        }
-                        if !merged_nhs.contains(nh) {
-                            merged_nhs.push(nh.clone());
+                if stored.entry.source != best_raw.source
+                    && !is_ecmp_equal(best_raw, &stored.entry)
+                {
+                    continue;
+                }
+                let mut cand = stored.entry.clone();
+                if eval_channel_export(config, &mut cand) {
+                    accepted.push(cand);
+                }
+            }
+            let Some(mut primary) = accepted.first().cloned() else {
+                return Vec::new();
+            };
+            if max_nexthops > 1
+                && let iris_types::RouteDest::Unicast(ref base_nhs) = primary.attrs.dest
+            {
+                let mut merged_nhs = base_nhs.clone();
+                for extra in accepted.iter().skip(1) {
+                    if merged_nhs.len() >= max_nexthops {
+                        break;
+                    }
+                    if let iris_types::RouteDest::Unicast(ref extra_nhs) = extra.attrs.dest {
+                        for nh in extra_nhs {
+                            if merged_nhs.len() >= max_nexthops {
+                                break;
+                            }
+                            if !merged_nhs.contains(nh) {
+                                merged_nhs.push(nh.clone());
+                            }
                         }
                     }
                 }
+                if merged_nhs.len() != base_nhs.len() {
+                    primary.attrs_mut().dest = iris_types::RouteDest::Unicast(merged_nhs);
+                }
             }
-            if merged_nhs.len() == base_nhs.len() {
-                Some(best.clone())
-            } else {
-                let mut merged = best.clone();
-                merged.attrs_mut().dest = iris_types::RouteDest::Unicast(merged_nhs);
-                Some(merged)
-            }
+            primary.attrs = interner.intern_arc(primary.attrs);
+            vec![(None, primary)]
         }
     }
 }

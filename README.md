@@ -21,18 +21,18 @@ It supports both native BIRD2 configuration files (`bird.conf`, including `defin
 | **Core** | `crates/iris-rpc` | `sysdep/unix/io.c` | JSON-over-Unix-socket RPC protocol (`irisd` <-> `irisctl`) |
 | **Binaries** | `crates/irisd` | `bird` | Routing daemon (`-c`, `-s`, `-p/--parse-only`, `--dry-run`, `SIGHUP` hot-reconfigure) |
 | **Binaries** | `crates/irisctl` | `birdc` | Control client & interactive `iris>` REPL |
-| **Protocols** | `proto/bgp` | `proto/bgp/` | BGP-4 / MP-BGP (IPv4 + IPv6 dual-stack single session), 4-byte ASN (RFC 6793), Route Refresh / Enhanced RR (RFC 2918 / 7313), Add-Path (RFC 7911), Extended Next Hop (RFC 8950), BGP Roles & OTC (RFC 9234), Graceful Shutdown (RFC 8326), Shutdown Communication (RFC 8203 / 9003), GTSM (RFC 5082), `allow local as`, passive `neighbor range`, `Treat-as-Withdraw` (RFC 7606), dynamic BFD |
-| **Protocols** | `proto/ospf` | `proto/ospf/` | OSPFv2 (RFC 2328) & OSPFv3 (RFC 5340): Hello/DBD/LSR/LSU/LSAck FSM, non-preemptive DR/BDR, ECMP Dijkstra SPF, Type-1/2/3/4/5 LSAs, ABR summaries & Stub Area + `default cost` + Hello E-bit check, Simple & built-in RFC 1321 MD5 auth with replay protection, dynamic BFD |
-| **Protocols** | `proto/bfd` | `proto/bfd/` | BFD (RFC 5880 / 5881): async FSM, strict packet validation, GTSM TTL/Hop-Limit 255, dynamic session requests from BGP & OSPF |
-| **Protocols** | `proto/babel` | `proto/babel/` | Babel (RFC 8966): feasibility distance, wildcard retractions, MTU chunking, triggered updates, startup route request |
-| **Protocols** | `proto/rpki` | `proto/rpki/` | RPKI-to-Router v0/v1 (RFC 6810 / 8210): IPv4/IPv6 VRP + Router Key PDUs, atomic delta buffering, `roa_check` |
-| **Protocols** | `proto/kernel` | `sysdep/linux/netlink.c` | Bidirectional Linux kernel FIB synchronization (`learn`, `persist`, `ecmp_limit`, IPv6 metric reconciliation) |
-| **Protocols** | `proto/static` | `proto/static/` | IPv4/IPv6 static routes (`via`, `blackhole`, `unreachable`, `prohibit`, ECMP) |
-| **Protocols** | `proto/direct` | `proto/direct/` | Directly connected interface subnet routes |
+| **Protocols** | `proto/bgp` | `proto/bgp/` | BGP-4 / MP-BGP (IPv4 + IPv6 dual-stack single session), 4-byte ASN (RFC 6793), Route Refresh / Enhanced RR (RFC 2918 / 7313), Add-Path (RFC 7911), Extended Next Hop (RFC 8950), BGP Roles & OTC (RFC 9234), Graceful Shutdown (RFC 8326, egress tagging + opt-in `graceful_shutdown_auto_lp`), Shutdown Communication (RFC 8203 / 9003), TX+RX GTSM (RFC 5082), `rs client`, `next hop keep`, `allow local as`, passive `neighbor range`, `Treat-as-Withdraw` (RFC 7606), dynamic BFD |
+| **Protocols** | `proto/ospf` | `proto/ospf/` | OSPFv2 (RFC 2328, single-interface; multi-interface/multi-area planned): Hello/DBD/LSR/LSU/LSAck FSM, non-preemptive DR/BDR, ECMP Dijkstra SPF, Type-1/2/3/4/5 LSAs, ABR summaries & Stub Area, Simple & MD5 auth, dynamic BFD. *(OSPFv3 UDP transport is experimental and does not yet interoperate over raw IP proto 89)* |
+| **Protocols** | `proto/bfd` | `proto/bfd/` | BFD (RFC 5880 / 5881): dual-stack IPv4/IPv6 async FSM, strict packet & discriminator validation, TX+RX GTSM TTL/Hop-Limit 255, RFC 5881 ephemeral TX port, dynamic session requests from BGP & OSPF |
+| **Protocols** | `proto/babel` | `proto/babel/` | Babel (RFC 8966): feasibility distance, bidirectional IHU reachability, wildcard retractions, MTU chunking, triggered updates, startup route request |
+| **Protocols** | `proto/rpki` | `proto/rpki/` | RPKI-to-Router v0/v1 (RFC 6810 / 8210): IPv4/IPv6 VRP + Router Key PDUs, atomic delta buffering, indexed O(prefix_len) `roa_check` |
+| **Protocols** | `proto/kernel` | `sysdep/linux/netlink.c` | Bidirectional Linux kernel FIB synchronization (`RTPROT_IRIS=199`, BIRD-compatible default metric `32`, RFC 8950 `RTA_VIA`, `learn`, `persist`, `ecmp_limit`, real-time interface/route reconciliation) |
+| **Protocols** | `proto/static` | `proto/static/` | IPv4/IPv6 static routes (`via`, `blackhole`, `unreachable`, `prohibit`, ECMP, gateway/interface reachability tracking) |
+| **Protocols** | `proto/direct` | `proto/direct/` | Directly connected interface subnet routes (including non-loopback addresses on `lo` and P2P peer addresses) |
 | **Protocols** | `proto/pipe` | `proto/pipe/` | Inter-table route piping (`transparent` & `opaque` modes, bidirectional filters) |
-| **Protocols** | `proto/aggregator` | `proto/aggregator/` | Supernet route aggregation & summary generation |
-| **Protocols** | `proto/mrt` | `proto/mrt/` | MRT Table Dump v2 (RFC 6396) snapshots |
-| **Protocols** | `proto/bmp` | `proto/bmp/` | BGP Monitoring Protocol (RFC 7854) telemetry export |
+| **Protocols** | `proto/aggregator` | *(Iris extension)* | Incremental supernet route summary origination & `AS_SET` aggregation *(distinct from BIRD2's attribute-merging `aggregator`)* |
+| **Protocols** | `proto/mrt` | `proto/mrt/` | MRT Table Dump v2 (RFC 6396) snapshots with `%Y/%m/%d/%H/%M/%S/%N` filename templates |
+| **Protocols** | `proto/bmp` | `proto/bmp/` | BGP Monitoring Protocol (RFC 7854) BGP-route telemetry export with bounded I/O timeouts |
 
 ---
 

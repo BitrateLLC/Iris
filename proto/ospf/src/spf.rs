@@ -597,9 +597,20 @@ pub fn compute_spf(
         }
     }
 
+    let router_has_flag = |rid: Ipv4Addr, bit: u8| -> bool {
+        matches!(
+            lsdb.router_lsas.get(&rid).map(|l| &l.body),
+            Some(LsaBody::Router { flags, .. }) if (*flags & bit) != 0
+        )
+    };
+
     // 3. Inter-area Summary routes (Type 3 Network-Summary LSA, RFC 2328 §16.2)
     for ((net_ip, abr_rid), sum_lsa) in &lsdb.summary_net_lsas {
         if *abr_rid == root_router_id {
+            continue;
+        }
+        // P2-16 / RFC 2328 §16.2: Advertising router must have the ABR B-bit (0x01) set
+        if !router_has_flag(*abr_rid, 0x01) {
             continue;
         }
         let LsaBody::Summary {
@@ -642,6 +653,10 @@ pub fn compute_spf(
         if *abr_rid == root_router_id || *asbr_rid == root_router_id {
             continue;
         }
+        // P2-16 / RFC 2328 §16.2: Type-4 advertiser must set the ABR B-bit (0x01)
+        if !router_has_flag(*abr_rid, 0x01) {
+            continue;
+        }
         let LsaBody::Summary { metric, .. } = sum_lsa.body else {
             continue;
         };
@@ -678,6 +693,30 @@ pub fn compute_spf(
         .cloned()
         .collect();
 
+    // Collect directly connected stub/transit subnets of root for OSPF-18 forwarding-address resolution
+    let mut root_connected_nets: Vec<Ipv4Net> = Vec::new();
+    if let Some(root_lsa) = lsdb.router_lsas.get(&root_router_id)
+        && let LsaBody::Router { links, .. } = &root_lsa.body
+    {
+        for l in links {
+            if l.link_type == LINK_TYPE_STUB && is_contiguous_mask(l.link_data) {
+                let plen = u32::from(l.link_data).leading_ones() as u8;
+                if let Ok(net) = Ipv4Net::new(l.link_id, plen) {
+                    root_connected_nets.push(net.trunc());
+                }
+            } else if l.link_type == LINK_TYPE_TRANSIT
+                && let Some(net_lsa) = lsdb.network_lsas.get(&l.link_id)
+                && let LsaBody::Network { network_mask, .. } = net_lsa.body
+                && is_contiguous_mask(network_mask)
+            {
+                let plen = u32::from(network_mask).leading_ones() as u8;
+                if let Ok(net) = Ipv4Net::new(l.link_id, plen) {
+                    root_connected_nets.push(net.trunc());
+                }
+            }
+        }
+    }
+
     for ((net_ip, asbr_rid), ext_lsa) in &lsdb.external_lsas {
         if *asbr_rid == root_router_id {
             continue;
@@ -696,6 +735,8 @@ pub fn compute_spf(
             continue;
         }
 
+        // P2-16 / RFC 2328 §16.4: An intra-area ASBR must have the E-bit (0x02) set on its Router-LSA
+        let intra_asbr_valid = router_has_flag(*asbr_rid, 0x02);
         let (base_cost, hops) = if forwarding_address != Ipv4Addr::UNSPECIFIED {
             let direct_fwd = direct_hops.values().find(|dh| dh.gateway == forwarding_address);
             if let Some(dh) = direct_fwd {
@@ -704,6 +745,18 @@ pub fn compute_spf(
                     vec![Nexthop {
                         gateway: Some(IpAddr::V4(forwarding_address)),
                         interface: dh.interface.clone(),
+                        weight: 1,
+                        onlink: false,
+                    }],
+                )
+            } else if root_connected_nets.iter().any(|net| net.contains(&forwarding_address)) {
+                // OSPF-18 / RFC 2328 §16.4: Forwarding address lies on a directly connected
+                // non-OSPF subnet -> use forwarding_address directly as next-hop!
+                (
+                    0u32,
+                    vec![Nexthop {
+                        gateway: Some(IpAddr::V4(forwarding_address)),
+                        interface: None,
                         weight: 1,
                         onlink: false,
                     }],
@@ -727,12 +780,14 @@ pub fn compute_spf(
                     None => continue,
                 }
             }
-        } else if let (Some(&asbr_cost), Some(asbr_hops)) = (
-            dist.get(&Vertex::Router(*asbr_rid)),
-            first_hops
-                .get(&Vertex::Router(*asbr_rid))
-                .filter(|h| !h.is_empty()),
-        ) {
+        } else if intra_asbr_valid
+            && let (Some(&asbr_cost), Some(asbr_hops)) = (
+                dist.get(&Vertex::Router(*asbr_rid)),
+                first_hops
+                    .get(&Vertex::Router(*asbr_rid))
+                    .filter(|h| !h.is_empty()),
+            )
+        {
             (asbr_cost, asbr_hops.clone())
         } else if let Some((asbr_cost, asbr_hops)) = inter_asbr.get(asbr_rid) {
             (*asbr_cost, asbr_hops.clone())
@@ -889,13 +944,19 @@ mod tests {
                 link(LINK_TYPE_P2P, r3, ip("10.0.23.2"), 10),
             ],
         ));
-        lsdb.install(mk_router_lsa(
+        // r3 is an ASBR (E-bit = 0x02)
+        lsdb.install(lsa(
+            LSA_TYPE_ROUTER,
+            r3,
             r3,
             1,
-            vec![
-                link(LINK_TYPE_P2P, r2, ip("10.0.23.3"), 10),
-                link(LINK_TYPE_STUB, ip("192.168.30.0"), ip("255.255.255.0"), 5),
-            ],
+            LsaBody::Router {
+                flags: 0x02,
+                links: vec![
+                    link(LINK_TYPE_P2P, r2, ip("10.0.23.3"), 10),
+                    link(LINK_TYPE_STUB, ip("192.168.30.0"), ip("255.255.255.0"), 5),
+                ],
+            },
         ));
         lsdb.install(lsa(
             LSA_TYPE_AS_EXTERNAL,
@@ -1053,14 +1114,20 @@ mod tests {
                 link(LINK_TYPE_P2P, r4, ip("10.0.34.3"), 10),
             ],
         ));
-        lsdb.install(mk_router_lsa(
+        // r4 is an ABR (B-bit = 0x01)
+        lsdb.install(lsa(
+            LSA_TYPE_ROUTER,
+            r4,
             r4,
             1,
-            vec![
-                link(LINK_TYPE_P2P, r2, ip("10.0.24.4"), 10),
-                link(LINK_TYPE_P2P, r3, ip("10.0.34.4"), 10),
-                link(LINK_TYPE_STUB, ip("10.44.0.0"), ip("255.255.255.0"), 5),
-            ],
+            LsaBody::Router {
+                flags: 0x01,
+                links: vec![
+                    link(LINK_TYPE_P2P, r2, ip("10.0.24.4"), 10),
+                    link(LINK_TYPE_P2P, r3, ip("10.0.34.4"), 10),
+                    link(LINK_TYPE_STUB, ip("10.44.0.0"), ip("255.255.255.0"), 5),
+                ],
+            },
         ));
 
         // Type-3 Summary-Network LSA originated by ABR r4 for 172.16.10.0/24 (cost 15 -> total 35)

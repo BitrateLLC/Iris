@@ -120,24 +120,27 @@ impl AggregatorProtocol {
         Self { cfg }
     }
 
-    async fn recompute_summaries(
+    /// AGG-1: Incrementally recomputes ONLY the specified summary rule indices using their
+    /// maintained contributor sets instead of rescanning the entire RIB on every route change!
+    async fn recompute_rules(
         &self,
         ctx: &ProtocolContext,
+        rule_indices: impl IntoIterator<Item = usize>,
         contributors: &HashMap<NetAddr, RouteEntry>,
+        rule_contributors: &[HashSet<NetAddr>],
         active_summaries: &mut HashMap<NetAddr, RouteEntry>,
-        suppressed: &mut HashSet<NetAddr>,
+        suppressed_by_rule: &mut [HashSet<NetAddr>],
     ) -> anyhow::Result<()> {
         let source_id = RouteSourceId::new(self.cfg.name.clone(), 0);
-        suppressed.clear();
 
-        for rule in &self.cfg.summaries {
-            let matching: Vec<(NetAddr, &RouteEntry)> = contributors
+        for idx in rule_indices {
+            let rule = &self.cfg.summaries[idx];
+            let matching: Vec<(NetAddr, &RouteEntry)> = rule_contributors[idx]
                 .iter()
-                .filter(|(pfx, _)| {
-                    rule.summary_prefix.contains_net(pfx) && **pfx != rule.summary_prefix
-                })
-                .map(|(pfx, entry)| (*pfx, entry))
+                .filter_map(|pfx| contributors.get(pfx).map(|e| (*pfx, e)))
                 .collect();
+
+            suppressed_by_rule[idx].clear();
 
             if matching.len() >= rule.min_contributors.max(1) {
                 let pref = rule.preference.unwrap_or(self.cfg.default_preference);
@@ -145,7 +148,7 @@ impl AggregatorProtocol {
 
                 if rule.summary_only {
                     for (pfx, _) in &matching {
-                        suppressed.insert(*pfx);
+                        suppressed_by_rule[idx].insert(*pfx);
                     }
                 }
 
@@ -281,9 +284,13 @@ impl Protocol for AggregatorProtocol {
     ) -> anyhow::Result<()> {
         let since = SystemTime::now();
         let mut contributors: HashMap<NetAddr, RouteEntry> = HashMap::new();
+        let mut rule_contributors: Vec<HashSet<NetAddr>> =
+            vec![HashSet::new(); self.cfg.summaries.len()];
+        let mut suppressed_by_rule: Vec<HashSet<NetAddr>> =
+            vec![HashSet::new(); self.cfg.summaries.len()];
         let mut active_summaries: HashMap<NetAddr, RouteEntry> = HashMap::new();
-        let mut suppressed: HashSet<NetAddr> = HashSet::new();
         let mut feeding = false;
+        let mut dirty_rules: HashSet<usize> = HashSet::new();
 
         info!(
             protocol = %self.cfg.name,
@@ -305,31 +312,67 @@ impl Protocol for AggregatorProtocol {
                             feeding = true;
                         }
                         RouteEvent::RouteChanged { prefix, new, .. } => {
-                            let mut changed = false;
+                            let mut affected = Vec::new();
                             match new {
                                 Some(route) => {
                                     // Never aggregate our own generated summary routes
                                     if route.source.proto_name != self.cfg.name {
-                                        contributors.insert(prefix, route);
-                                        changed = true;
+                                        for (idx, rule) in self.cfg.summaries.iter().enumerate() {
+                                            if rule.summary_prefix.contains_net(&prefix)
+                                                && prefix != rule.summary_prefix
+                                            {
+                                                rule_contributors[idx].insert(prefix);
+                                                affected.push(idx);
+                                            }
+                                        }
+                                        if !affected.is_empty() {
+                                            contributors.insert(prefix, route);
+                                        }
                                     }
                                 }
                                 None => {
                                     if contributors.remove(&prefix).is_some() {
-                                        changed = true;
+                                        for (idx, set) in rule_contributors.iter_mut().enumerate() {
+                                            if set.remove(&prefix) {
+                                                affected.push(idx);
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            if changed && !feeding {
-                                let _ = self
-                                    .recompute_summaries(&ctx, &contributors, &mut active_summaries, &mut suppressed)
-                                    .await;
+                            if !affected.is_empty() {
+                                if feeding {
+                                    dirty_rules.extend(affected);
+                                } else {
+                                    let _ = self
+                                        .recompute_rules(
+                                            &ctx,
+                                            affected,
+                                            &contributors,
+                                            &rule_contributors,
+                                            &mut active_summaries,
+                                            &mut suppressed_by_rule,
+                                        )
+                                        .await;
+                                }
                             }
                         }
                         RouteEvent::FeedEnd => {
                             feeding = false;
+                            let to_recompute: Vec<usize> = if dirty_rules.is_empty() {
+                                (0..self.cfg.summaries.len()).collect()
+                            } else {
+                                dirty_rules.drain().collect()
+                            };
                             let _ = self
-                                .recompute_summaries(&ctx, &contributors, &mut active_summaries, &mut suppressed)
+                                .recompute_rules(
+                                    &ctx,
+                                    to_recompute,
+                                    &contributors,
+                                    &rule_contributors,
+                                    &mut active_summaries,
+                                    &mut suppressed_by_rule,
+                                )
                                 .await;
                         }
                     }
@@ -337,23 +380,31 @@ impl Protocol for AggregatorProtocol {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(ProtoCmd::GetStatus(reply)) => {
+                            let total_suppressed: usize =
+                                suppressed_by_rule.iter().map(HashSet::len).sum();
                             let _ = reply.send(ProtoStatus {
                                 name: self.cfg.name.clone(),
                                 class: ProtoClass::Aggregator,
                                 table: self.cfg.table.clone(),
                                 state: ProtoState::Up,
                                 info: format!(
-                                    "{}/{} summaries active (suppressed:{})",
+                                    "{}/{} summaries active (suppressed:{total_suppressed})",
                                     active_summaries.len(),
                                     self.cfg.summaries.len(),
-                                    suppressed.len()
                                 ),
                                 since,
                             });
                         }
                         Some(ProtoCmd::Reload(reply)) => {
                             let res = self
-                                .recompute_summaries(&ctx, &contributors, &mut active_summaries, &mut suppressed)
+                                .recompute_rules(
+                                    &ctx,
+                                    0..self.cfg.summaries.len(),
+                                    &contributors,
+                                    &rule_contributors,
+                                    &mut active_summaries,
+                                    &mut suppressed_by_rule,
+                                )
                                 .await
                                 .map_err(|e| e.to_string());
                             let _ = reply.send(res);

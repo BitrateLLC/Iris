@@ -12,8 +12,14 @@ use iris_types::{AddrFamily, InterfaceInfo, NetAddr, RouteDest};
 use thiserror::Error;
 
 /// Custom Linux `rtm_protocol` value assigned to routes installed by Iris.
-/// Analogous to BIRD's `RTPROT_BIRD` (12), preventing read-back sync loops.
-pub const RTPROT_IRIS: u8 = 186;
+/// Distinct from `RTPROT_BIRD` (12) and FRR's protocol range (186..=197, including `bgp`=186
+/// and `pbr`=195) so Iris never collides with or purges routes owned by FRR/BIRD/kernel (KRT-3 / REV-8).
+pub const RTPROT_IRIS: u8 = 199;
+
+/// Default Linux route metric (`RTA_PRIORITY`) for Iris-installed routes, matching BIRD2's
+/// default kernel metric of 32 so Iris routes coexist safely alongside `proto kernel` (metric 0)
+/// connected subnet routes (P0-1 / KRT-6).
+pub const KRT_DEFAULT_METRIC: u32 = 32;
 
 /// Default Linux `main` routing table ID (`RT_TABLE_MAIN`).
 pub const RT_TABLE_MAIN: u32 = 254;

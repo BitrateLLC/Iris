@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime};
 
@@ -16,7 +17,7 @@ use iris_sys::KernelBackend;
 use iris_types::{AddrFamily, InterfaceInfo, NetAddr, ProtoClass, RoaTable, RouteEntry};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -164,7 +165,8 @@ pub struct BfdSessionSnapshot {
 pub struct BfdRegistry {
     tx: broadcast::Sender<BfdEvent>,
     requests: Arc<StdMutex<HashMap<(String, IpAddr), BfdSessionRequest>>>,
-    req_notify: Arc<Notify>,
+    /// BFD-2: Monotonic generation watch channel so dynamic BFD request wakeups are never lost.
+    req_gen: watch::Sender<u64>,
     snapshots: Arc<StdMutex<Vec<BfdSessionSnapshot>>>,
 }
 
@@ -177,10 +179,11 @@ impl Default for BfdRegistry {
 impl BfdRegistry {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(256);
+        let (req_gen, _) = watch::channel(0u64);
         Self {
             tx,
             requests: Arc::new(StdMutex::new(HashMap::new())),
-            req_notify: Arc::new(Notify::new()),
+            req_gen,
             snapshots: Arc::new(StdMutex::new(Vec::new())),
         }
     }
@@ -198,7 +201,7 @@ impl BfdRegistry {
         let mut guard = self.requests.lock().expect("bfd requests lock poisoned");
         guard.insert((owner.to_string(), req.peer), req);
         drop(guard);
-        self.req_notify.notify_waiters();
+        self.req_gen.send_modify(|g| *g = g.wrapping_add(1));
     }
 
     /// Releases all dynamic BFD session requests previously owned by `owner`.
@@ -209,7 +212,7 @@ impl BfdRegistry {
         let changed = guard.len() != before;
         drop(guard);
         if changed {
-            self.req_notify.notify_waiters();
+            self.req_gen.send_modify(|g| *g = g.wrapping_add(1));
         }
     }
 
@@ -231,9 +234,15 @@ impl BfdRegistry {
         merged.into_values().collect()
     }
 
+    /// Subscribes to the monotonic generation counter of dynamic BFD session requests (BFD-2).
+    pub fn subscribe_requests(&self) -> watch::Receiver<u64> {
+        self.req_gen.subscribe()
+    }
+
     /// Waits until dynamic BFD session requests change.
     pub async fn wait_requests_changed(&self) {
-        self.req_notify.notified().await;
+        let mut rx = self.req_gen.subscribe();
+        let _ = rx.changed().await;
     }
 
     /// Updates the live BFD session snapshot list (called by `BfdProtocol`).
@@ -250,6 +259,100 @@ impl BfdRegistry {
     }
 }
 
+/// Live BGP session metadata published on Established (used by BMP for real RFC 7854 Peer Up/Down, REV-30).
+#[derive(Debug, Clone)]
+pub struct BgpSessionInfo {
+    pub proto_name: String,
+    pub local_addr: IpAddr,
+    pub local_port: u16,
+    pub peer_addr: IpAddr,
+    pub peer_port: u16,
+    pub local_as: u32,
+    pub peer_as: u32,
+    pub peer_bgp_id: Ipv4Addr,
+    /// Actual wire BGP OPEN message sent by Iris during the handshake.
+    pub sent_open: Vec<u8>,
+    /// Actual wire BGP OPEN message received from the peer during the handshake.
+    pub recv_open: Vec<u8>,
+}
+
+/// BGP session lifecycle event published by `iris-proto-bgp` and consumed by `iris-proto-bmp`.
+#[derive(Debug, Clone)]
+pub enum BgpSessionEvent {
+    Up(BgpSessionInfo),
+    Down {
+        proto_name: String,
+        peer_addr: IpAddr,
+        peer_bgp_id: Ipv4Addr,
+        peer_as: u32,
+        /// RFC 7854 §4.9 Peer Down Reason code (e.g. 1=local notify, 3=remote notify, 4=remote close).
+        reason: u8,
+        /// Optional BGP NOTIFICATION PDU (when reason is 1 or 3).
+        notify_pdu: Option<Vec<u8>>,
+    },
+}
+
+/// Daemon-wide registry of live BGP sessions so BMP monitors true BGP session state (REV-30 / REV-32).
+#[derive(Clone)]
+pub struct BgpSessionRegistry {
+    active: Arc<StdMutex<HashMap<String, BgpSessionInfo>>>,
+    ever_seen: Arc<AtomicBool>,
+    tx: broadcast::Sender<BgpSessionEvent>,
+}
+
+impl Default for BgpSessionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BgpSessionRegistry {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            active: Arc::new(StdMutex::new(HashMap::new())),
+            ever_seen: Arc::new(AtomicBool::new(false)),
+            tx,
+        }
+    }
+
+    pub fn report_up(&self, info: BgpSessionInfo) {
+        self.ever_seen.store(true, Ordering::Release);
+        let mut guard = self.active.lock().expect("bgp sessions lock poisoned");
+        guard.insert(info.proto_name.clone(), info.clone());
+        let _ = self.tx.send(BgpSessionEvent::Up(info));
+    }
+
+    pub fn report_down(&self, proto_name: &str, reason: u8, notify_pdu: Option<Vec<u8>>) {
+        let mut guard = self.active.lock().expect("bgp sessions lock poisoned");
+        if let Some(info) = guard.remove(proto_name) {
+            let _ = self.tx.send(BgpSessionEvent::Down {
+                proto_name: info.proto_name,
+                peer_addr: info.peer_addr,
+                peer_bgp_id: info.peer_bgp_id,
+                peer_as: info.peer_as,
+                reason,
+                notify_pdu,
+            });
+        }
+    }
+
+    /// Returns true once at least one real `BgpProtocol` session has reported Up in this daemon.
+    pub fn has_ever_seen_sessions(&self) -> bool {
+        self.ever_seen.load(Ordering::Acquire)
+    }
+
+    /// Atomically snapshots all currently Established BGP sessions and returns a live event receiver.
+    pub fn snapshot_and_subscribe(
+        &self,
+    ) -> (Vec<BgpSessionInfo>, broadcast::Receiver<BgpSessionEvent>) {
+        let guard = self.active.lock().expect("bgp sessions lock poisoned");
+        let rx = self.tx.subscribe();
+        let snap = guard.values().cloned().collect();
+        (snap, rx)
+    }
+}
+
 /// Runtime context provided to every protocol instance on startup.
 pub struct ProtocolContext {
     pub router_id: Ipv4Addr,
@@ -258,6 +361,7 @@ pub struct ProtocolContext {
     pub tables: TableRegistry,
     pub roa_table: RoaTable,
     pub bfd: BfdRegistry,
+    pub bgp_sessions: BgpSessionRegistry,
     pub kernel: Arc<dyn KernelBackend>,
     pub cancel: CancellationToken,
 }
@@ -302,6 +406,7 @@ pub struct IrisDaemon {
     interner: Arc<AttrInterner>,
     roa_table: RoaTable,
     bfd: BfdRegistry,
+    bgp_sessions: BgpSessionRegistry,
     kernel: Arc<dyn KernelBackend>,
     cancel: CancellationToken,
     tables: TableRegistry,
@@ -316,6 +421,7 @@ impl IrisDaemon {
             interner: Arc::new(AttrInterner::new()),
             roa_table: RoaTable::new(),
             bfd: BfdRegistry::new(),
+            bgp_sessions: BgpSessionRegistry::new(),
             kernel,
             cancel: CancellationToken::new(),
             tables: TableRegistry::new(),
@@ -325,6 +431,10 @@ impl IrisDaemon {
 
     pub fn bfd(&self) -> BfdRegistry {
         self.bfd.clone()
+    }
+
+    pub fn bgp_sessions(&self) -> BgpSessionRegistry {
+        self.bgp_sessions.clone()
     }
 
     pub fn router_id(&self) -> Ipv4Addr {
@@ -453,6 +563,13 @@ impl IrisDaemon {
             .ok_or_else(|| CoreError::TableNotFound(table_name.clone()))?;
 
         let mut protos = self.protocols.lock().await;
+        // CFG-13: Prune any previously crashed/exited task under the same name before re-spawning
+        if protos
+            .get(&name)
+            .is_some_and(|p| p.handle.is_finished())
+        {
+            protos.remove(&name);
+        }
         if protos.contains_key(&name) {
             return Err(CoreError::DuplicateProtocol(name));
         }
@@ -467,6 +584,7 @@ impl IrisDaemon {
             tables: self.tables.clone(),
             roa_table: self.roa_table.clone(),
             bfd: self.bfd.clone(),
+            bgp_sessions: self.bgp_sessions.clone(),
             kernel: Arc::clone(&self.kernel),
             cancel: proto_cancel.clone(),
         };
@@ -499,8 +617,9 @@ impl IrisDaemon {
     }
 
     /// Gracefully stops and removes a single protocol instance (used during hot-reconfigure).
+    /// P0-5: Enforces a 5-second join timeout and aborts stuck tasks so reconfigure never deadlocks.
     pub async fn stop_protocol(&self, name: &str) -> Result<(), CoreError> {
-        let running = {
+        let mut running = {
             let mut guard = self.protocols.lock().await;
             guard
                 .remove(name)
@@ -508,9 +627,26 @@ impl IrisDaemon {
         };
         info!(protocol = %running.name, "stopping protocol instance");
         running.cancel.cancel();
-        let _ = running.cmd_tx.send(ProtoCmd::Shutdown).await;
-        if let Err(err) = running.handle.await {
-            warn!(protocol = %running.name, error = %err, "failed joining stopped protocol task");
+        let _ = running.cmd_tx.try_send(ProtoCmd::Shutdown);
+        // REV-21: Kernel protocol may need to delete 300k+ routes via Netlink on `disable`,
+        // so give `ProtoClass::Kernel` a generous 120s cleanup budget instead of aborting at 5s!
+        let join_timeout = match running.class {
+            ProtoClass::Kernel => Duration::from_secs(120),
+            _ => Duration::from_secs(5),
+        };
+        match tokio::time::timeout(join_timeout, &mut running.handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(protocol = %running.name, error = %err, "failed joining stopped protocol task");
+            }
+            Err(_) => {
+                warn!(
+                    protocol = %running.name,
+                    timeout_secs = join_timeout.as_secs(),
+                    "protocol task did not exit within timeout; aborting"
+                );
+                running.handle.abort();
+            }
         }
         Ok(())
     }
@@ -542,11 +678,12 @@ impl IrisDaemon {
         }
     }
 
-    /// Returns a map of currently running protocol names to their `(full_fp, core_fp)` fingerprints.
+    /// Returns a map of currently running (live) protocol names to their `(full_fp, core_fp)` fingerprints.
+    /// CFG-13: Excludes exited/crashed tasks so `configure` and `enable` recover failed protocols.
     pub async fn protocol_fingerprint_pairs(&self) -> BTreeMap<String, (String, String)> {
-        self.protocols
-            .lock()
-            .await
+        let mut guard = self.protocols.lock().await;
+        guard.retain(|_, v| !v.handle.is_finished());
+        guard
             .iter()
             .map(|(k, v)| {
                 (
@@ -570,11 +707,11 @@ impl IrisDaemon {
         }
     }
 
-    /// Returns a map of currently running protocol names to their config fingerprints.
+    /// Returns a map of currently running (live) protocol names to their config fingerprints.
     pub async fn protocol_fingerprints(&self) -> BTreeMap<String, String> {
-        self.protocols
-            .lock()
-            .await
+        let mut guard = self.protocols.lock().await;
+        guard.retain(|_, v| !v.handle.is_finished());
+        guard
             .iter()
             .map(|(k, v)| (k.clone(), v.config_fingerprint.clone()))
             .collect()
@@ -695,19 +832,38 @@ impl IrisDaemon {
     /// Gracefully stops all protocol tasks and routing table actors.
     pub async fn shutdown(&self) {
         info!("shutting down iris daemon");
-        self.cancel.cancel();
-
         let running: Vec<RunningProto> = {
             let mut guard = self.protocols.lock().await;
             std::mem::take(&mut *guard).into_values().collect()
         };
-        for proto in running {
+
+        // REV-39: Stop non-BMP protocols (especially BGP) before BMP so every BGP session
+        // finishes sending its Cease NOTIFICATION and publishing `report_down(...)` before BMP
+        // drains its session queue and emits RFC 7854 Termination.
+        let (bmp_protos, other_protos): (Vec<_>, Vec<_>) =
+            running.into_iter().partition(|p| p.class == ProtoClass::Bmp);
+
+        for proto in &other_protos {
             proto.cancel.cancel();
-            let _ = proto.cmd_tx.send(ProtoCmd::Shutdown).await;
+            let _ = proto.cmd_tx.try_send(ProtoCmd::Shutdown);
+        }
+        for proto in other_protos {
             if let Err(err) = proto.handle.await {
                 warn!(protocol = %proto.name, error = %err, "failed joining protocol task");
             }
         }
+
+        for proto in &bmp_protos {
+            proto.cancel.cancel();
+            let _ = proto.cmd_tx.try_send(ProtoCmd::Shutdown);
+        }
+        for proto in bmp_protos {
+            if let Err(err) = proto.handle.await {
+                warn!(protocol = %proto.name, error = %err, "failed joining protocol task");
+            }
+        }
+
+        self.cancel.cancel();
 
         for table in self.tables.drain_all().await {
             table.shutdown().await;

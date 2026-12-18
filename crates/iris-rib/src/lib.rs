@@ -11,8 +11,9 @@ pub mod trie;
 pub use hostcache::{HostCache, HostEntry};
 pub use intern::AttrInterner;
 pub use table::{
-    ChannelConfig, ChannelHandle, ChannelId, ChannelLimit, ExportMode, LimitAction, PrefixRoutes,
-    RibError, RouteEvent, RoutingTableHandle, TableChangeEvent, TableStats, spawn_routing_table,
+    ChannelConfig, ChannelHandle, ChannelId, ChannelLimit, ExportMode, ExportPreFilter,
+    LimitAction, PrefixRoutes, RibError, RouteEvent, RoutingTableHandle, TableChangeEvent,
+    TableStats, spawn_routing_table,
 };
 pub use trie::PrefixTrie;
 
@@ -134,9 +135,35 @@ mod tests {
             .expect("should match 10.10.0.0/16");
         assert_eq!(hit.source.proto_name, "bgp1");
 
-        // Recursive HostCache resolution for 10.10.5.5 -> 192.0.2.1 -> dev eth0
-        let resolved = table
+        // RIB-3: Recursive HostCache MUST NOT resolve through a BGP route!
+        let bgp_resolved = table
             .resolve_nexthop(IpAddr::from_str("10.10.5.5").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bgp_resolved.dest, RouteDest::Unreachable);
+
+        // Recursive HostCache resolution through an IGP (OSPF) route -> 192.0.2.1 -> dev eth0
+        let ospf_ch = table
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("ospf4")
+            })
+            .await
+            .unwrap();
+        ospf_ch
+            .update(RouteEntry::new(
+                NetAddr::from_str("10.20.0.0/16").unwrap(),
+                RouteSourceId::new("ospf4", 0),
+                interner.intern(RouteAttrs::new(
+                    150,
+                    RouteSource::Ospf,
+                    RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+                )),
+            ))
+            .await
+            .unwrap();
+        let resolved = table
+            .resolve_nexthop(IpAddr::from_str("10.20.5.5").unwrap())
             .await
             .unwrap();
         assert_eq!(
@@ -144,11 +171,27 @@ mod tests {
             RouteDest::Unicast(vec![Nexthop::via_dev("192.0.2.1".parse().unwrap(), "eth0")])
         );
 
-        // Subnet query (`show route in 10.0.0.0/8`)
-        let in_ten = table
-            .query_subnets(NetAddr::from_str("10.0.0.0/8").unwrap())
+        // RIB-2: Family mismatch (IPv6 target in IPv4 table) MUST return Unreachable
+        let v6_in_v4 = table
+            .resolve_nexthop(IpAddr::from_str("2001:db8::1").unwrap())
             .await
             .unwrap();
+        assert_eq!(v6_in_v4.dest, RouteDest::Unreachable);
+        ospf_ch.detach().await.unwrap();
+
+        // Subnet query (`show route in 10.0.0.0/8`).
+        // REV-41: The detach flush runs incrementally; wait until the OSPF route is gone.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let in_ten = loop {
+            let res = table
+                .query_subnets(NetAddr::from_str("10.0.0.0/8").unwrap())
+                .await
+                .unwrap();
+            if res.len() == 1 || tokio::time::Instant::now() >= deadline {
+                break res;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
         assert_eq!(in_ten.len(), 1);
         assert_eq!(in_ten[0].prefix, pfx);
 
@@ -423,9 +466,235 @@ mod tests {
         assert_eq!(hit.prefix, NetAddr::from_str("10.39.15.0/24").unwrap());
 
         ch.detach().await.unwrap();
-        let after = table.stats().await.unwrap();
+        // REV-41: The flush runs incrementally in the table actor; wait for it to finish.
+        let after = wait_for_prefix_count(&table, 0).await;
         assert_eq!(after.prefix_count, 0);
         assert_eq!(after.route_count, 0);
+
+        table.shutdown().await;
+    }
+
+    /// Polls table stats until `prefix_count == want` (or panics after 10 s).
+    async fn wait_for_prefix_count(table: &RoutingTableHandle, want: usize) -> TableStats {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let stats = table.stats().await.unwrap();
+            if stats.prefix_count == want {
+                return stats;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for prefix_count {want}, still {}",
+                stats.prefix_count
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rev41_channel_flush_is_incremental_and_keeps_reimported_routes() {
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let bgp = table
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("bgp_flap")
+            })
+            .await
+            .unwrap();
+        let other = table
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("static_keep")
+            })
+            .await
+            .unwrap();
+
+        let attrs = |pref: u16, gw: &str| {
+            interner.intern(RouteAttrs::new(
+                pref,
+                RouteSource::Bgp,
+                RouteDest::Unicast(vec![Nexthop::via(gw.parse().unwrap())]),
+            ))
+        };
+        let pfx = |i: u32| {
+            NetAddr::V4(
+                ipnet::Ipv4Net::new(
+                    std::net::Ipv4Addr::new(10, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8, 0),
+                    24,
+                )
+                .unwrap(),
+            )
+        };
+
+        // 20,000 prefixes from the BGP channel (~20 flush chunks) + 1 unrelated route.
+        let total = 20_000u32;
+        let old_attrs = attrs(100, "192.0.2.1");
+        for i in 0..total {
+            bgp.update(RouteEntry::new(
+                pfx(i),
+                RouteSourceId::new("bgp_flap", 0),
+                Arc::clone(&old_attrs),
+            ))
+            .await
+            .unwrap();
+        }
+        let keep = NetAddr::from_str("172.16.0.0/16").unwrap();
+        other
+            .update(RouteEntry::new(
+                keep,
+                RouteSourceId::new("static_keep", 0),
+                attrs(200, "192.0.2.9"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            table.stats().await.unwrap().prefix_count,
+            total as usize + 1
+        );
+
+        // Session down -> flush. The next command must be served before the flush is done.
+        bgp.flush_routes().await.unwrap();
+        let during = table.stats().await.unwrap();
+        assert!(
+            during.prefix_count > 1,
+            "REV-41: a query right after a large flush must not wait for the whole flush"
+        );
+
+        // Quick reconnect: the same source re-imports two prefixes, one of which the flush
+        // has not reached yet (the scan visits pfx(0) first, pfx(total - 1) last).
+        let new_attrs = attrs(150, "192.0.2.2");
+        for i in [0, total - 1] {
+            bgp.update(RouteEntry::new(
+                pfx(i),
+                RouteSourceId::new("bgp_flap", 0),
+                Arc::clone(&new_attrs),
+            ))
+            .await
+            .unwrap();
+        }
+
+        let after = wait_for_prefix_count(&table, 3).await;
+        assert_eq!(after.route_count, 3);
+        for i in [0, total - 1] {
+            let routes = table.query_routes(Some(pfx(i))).await.unwrap();
+            assert_eq!(
+                routes.len(),
+                1,
+                "REV-41: re-imported prefix {i} must survive the flush"
+            );
+            assert_eq!(routes[0].routes.len(), 1);
+            assert_eq!(
+                routes[0].routes[0].attrs.preference, 150,
+                "REV-41: prefix {i} must keep the re-imported route, not the flushed one"
+            );
+        }
+        assert_eq!(table.query_routes(Some(keep)).await.unwrap().len(), 1);
+
+        // A detach is flushed the same way and ends with only the unrelated route left.
+        bgp.detach().await.unwrap();
+        let after_detach = wait_for_prefix_count(&table, 1).await;
+        assert_eq!(after_detach.route_count, 1);
+
+        table.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rev4_direct_ebgp_resolves_nexthop_and_rev17_p2p_peer_not_treated_as_local() {
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let mut changes = table.subscribe_changes();
+
+        let ch = table
+            .attach_channel(ChannelConfig {
+                export_enabled: false,
+                ..ChannelConfig::new("ebgp_lo")
+            })
+            .await
+            .unwrap();
+
+        // REV-4: Direct eBGP route to remote loopback (igp_metric = None, BgpIsEbgp = true)
+        let mut ebgp_attrs = RouteAttrs::new(
+            100,
+            RouteSource::Bgp,
+            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())]),
+        );
+        ebgp_attrs.ext_attrs.insert(
+            iris_types::ExtAttrKey::BgpIsEbgp,
+            iris_types::ExtAttrValue::Bool(true),
+        );
+        ch.update(RouteEntry::new(
+            NetAddr::from_str("192.0.2.2/32").unwrap(),
+            RouteSourceId::new("ebgp_lo", 0),
+            interner.intern(ebgp_attrs),
+        ))
+        .await
+        .unwrap();
+        let _ = changes.recv().await;
+
+        let resolved = table
+            .resolve_nexthop("192.0.2.2".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(resolved.dest, RouteDest::Unicast(ref nhs) if nhs[0].gateway == Some("10.0.0.2".parse().unwrap())),
+            "REV-4: non-recursive direct eBGP route must resolve multihop BGP loopback nexthop"
+        );
+
+        // Updating that direct eBGP route must report hostcache_invalidated = true so BGP runs NHU
+        ch.withdraw(
+            NetAddr::from_str("192.0.2.2/32").unwrap(),
+            RouteSourceId::new("ebgp_lo", 0),
+        )
+        .await
+        .unwrap();
+        let ev = changes.recv().await.unwrap();
+        assert!(ev.hostcache_invalidated);
+
+        // Recursive iBGP route (BgpIsEbgp = false) must still be rejected as recursive resolver
+        let mut ibgp_attrs = RouteAttrs::new(
+            100,
+            RouteSource::Bgp,
+            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())]),
+        );
+        ibgp_attrs.ext_attrs.insert(
+            iris_types::ExtAttrKey::BgpIsEbgp,
+            iris_types::ExtAttrValue::Bool(false),
+        );
+        ch.update(RouteEntry::new(
+            NetAddr::from_str("192.0.2.3/32").unwrap(),
+            RouteSourceId::new("ibgp1", 0),
+            interner.intern(ibgp_attrs),
+        ))
+        .await
+        .unwrap();
+        let blocked = table
+            .resolve_nexthop("192.0.2.3".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(blocked.dest, RouteDest::Unreachable);
+
+        // REV-17: P2P peer /32 direct route (no attrs.from) must resolve as valid nexthop
+        let p2p_attrs = RouteAttrs::new(
+            240,
+            RouteSource::Direct,
+            RouteDest::Unicast(vec![Nexthop::dev("wg0")]),
+        );
+        ch.update(RouteEntry::new(
+            NetAddr::from_str("10.255.0.2/32").unwrap(),
+            RouteSourceId::new("direct1", 0),
+            interner.intern(p2p_attrs),
+        ))
+        .await
+        .unwrap();
+        let p2p_host = table
+            .resolve_nexthop("10.255.0.2".parse().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(p2p_host.dest, RouteDest::Unicast(ref nhs) if nhs[0].gateway == Some("10.255.0.2".parse().unwrap())),
+            "REV-17: P2P peer /32 must resolve as reachable unicast nexthop, not local IP"
+        );
 
         table.shutdown().await;
     }

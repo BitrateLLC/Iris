@@ -349,7 +349,17 @@ pub enum ExtAttrKey {
     BgpAsPath,
     BgpOrigin,
     BgpNextHop,
+    /// Marker set when a filter explicitly assigns `bgp_next_hop` (cleared on RIB import so it
+    /// distinguishes export-filter overrides from received BGP NEXT_HOP on eBGP).
+    BgpNextHopExplicit,
+    /// Marker set when a filter explicitly assigns `bgp_med` (cleared on RIB import so only
+    /// export-filter assignments send MED on regular eBGP, matching BIRD2 `attrs.c:2020`).
+    BgpMedExplicit,
     BgpMedExternal,
+    /// Marker set on RIB import for BGP routes that carry RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED`,
+    /// so dynamic `neighbor range` sessions (with `peer_as == 0`) still block eBGP leakage after
+    /// negotiating the peer's AS while allowing export filters to add `NO_EXPORT` on egress.
+    BgpHasNoExport,
     BgpCommunity,
     BgpExtCommunity,
     BgpLargeCommunity,
@@ -358,6 +368,8 @@ pub enum ExtAttrKey {
     BgpAtomicAggregate,
     BgpAggregator,
     BgpPeerRouterId,
+    /// Negotiated BGP peer ASN (on iBGP equals local AS; used by MRT & BMP exporters).
+    BgpPeerAs,
     BgpIsEbgp,
     BgpFromRrClient,
     /// RFC 9234 Only-To-Customer (OTC) AS number for route leak prevention.
@@ -580,6 +592,10 @@ pub struct InterfaceInfo {
     pub up: bool,
     pub mtu: u32,
     pub addrs: Vec<NetAddr>,
+    /// Point-to-point peer prefixes (`IFA_ADDRESS != IFA_LOCAL` on `/32` or `/128`, REV-17)
+    /// so `direct` knows these are remote peer addresses rather than our own local IPs.
+    #[serde(default)]
+    pub peer_addrs: Vec<NetAddr>,
 }
 
 /// RPKI Route Origin Authorization (ROA) record (RFC 6811).
@@ -621,10 +637,47 @@ impl fmt::Display for RoaStatus {
     }
 }
 
+#[derive(Debug, Default)]
+struct RoaTableInner {
+    sources: BTreeMap<String, Vec<RoaRecord>>,
+    /// RIB-5: Prefix-length bucketed index for O(prefix_len) ROA validation instead of O(VRPs).
+    v4_index: std::collections::HashMap<(u32, u8), Vec<(u8, u32)>>,
+    v6_index: std::collections::HashMap<(u128, u8), Vec<(u8, u32)>>,
+}
+
+impl RoaTableInner {
+    fn rebuild_index(&mut self) {
+        self.v4_index.clear();
+        self.v6_index.clear();
+        for list in self.sources.values() {
+            for vrp in list {
+                match vrp.prefix.trunc() {
+                    NetAddr::V4(v4) => {
+                        let bits = u32::from(v4.network());
+                        let entry = self.v4_index.entry((bits, v4.prefix_len())).or_default();
+                        let pair = (vrp.max_len, vrp.asn);
+                        if !entry.contains(&pair) {
+                            entry.push(pair);
+                        }
+                    }
+                    NetAddr::V6(v6) => {
+                        let bits = u128::from(v6.network());
+                        let entry = self.v6_index.entry((bits, v6.prefix_len())).or_default();
+                        let pair = (vrp.max_len, vrp.asn);
+                        if !entry.contains(&pair) {
+                            entry.push(pair);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Thread-safe shared ROA table supporting multiple redundant RPKI-RTR sources.
 #[derive(Debug, Default, Clone)]
 pub struct RoaTable {
-    sources: Arc<RwLock<BTreeMap<String, Vec<RoaRecord>>>>,
+    inner: Arc<RwLock<RoaTableInner>>,
     generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -640,35 +693,61 @@ impl RoaTable {
     pub fn replace_source(&self, source: impl Into<String>, mut next: Vec<RoaRecord>) {
         next.sort();
         next.dedup();
-        let mut guard = self.sources.write().expect("roa table lock poisoned");
-        guard.insert(source.into(), next);
+        let mut guard = self.inner.write().expect("roa table lock poisoned");
+        guard.sources.insert(source.into(), next);
+        guard.rebuild_index();
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub fn insert_for_source(&self, source: &str, record: RoaRecord) {
-        let mut guard = self.sources.write().expect("roa table lock poisoned");
-        let list = guard.entry(source.to_string()).or_default();
+        let mut guard = self.inner.write().expect("roa table lock poisoned");
+        let list = guard.sources.entry(source.to_string()).or_default();
         if let Err(idx) = list.binary_search(&record) {
             list.insert(idx, record);
+            match record.prefix.trunc() {
+                NetAddr::V4(v4) => {
+                    let entry = guard
+                        .v4_index
+                        .entry((u32::from(v4.network()), v4.prefix_len()))
+                        .or_default();
+                    let pair = (record.max_len, record.asn);
+                    if !entry.contains(&pair) {
+                        entry.push(pair);
+                    }
+                }
+                NetAddr::V6(v6) => {
+                    let entry = guard
+                        .v6_index
+                        .entry((u128::from(v6.network()), v6.prefix_len()))
+                        .or_default();
+                    let pair = (record.max_len, record.asn);
+                    if !entry.contains(&pair) {
+                        entry.push(pair);
+                    }
+                }
+            }
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
     pub fn remove_for_source(&self, source: &str, record: &RoaRecord) {
-        let mut guard = self.sources.write().expect("roa table lock poisoned");
-        if let Some(list) = guard.get_mut(source)
-            && let Ok(idx) = list.binary_search(record) {
-                list.remove(idx);
-                self.generation
-                    .fetch_add(1, std::sync::atomic::Ordering::Release);
-            }
+        let mut guard = self.inner.write().expect("roa table lock poisoned");
+        if let Some(list) = guard.sources.get_mut(source)
+            && let Ok(idx) = list.binary_search(record)
+        {
+            list.remove(idx);
+            guard.rebuild_index();
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     pub fn clear_source(&self, source: &str) {
-        let mut guard = self.sources.write().expect("roa table lock poisoned");
-        if guard.remove(source).is_some() {
+        let mut guard = self.inner.write().expect("roa table lock poisoned");
+        if guard.sources.remove(source).is_some() {
+            guard.rebuild_index();
             self.generation
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -687,44 +766,78 @@ impl RoaTable {
     }
 
     pub fn snapshot(&self) -> Vec<RoaRecord> {
-        let guard = self.sources.read().expect("roa table lock poisoned");
-        let mut merged: Vec<RoaRecord> = guard.values().flatten().copied().collect();
+        let guard = self.inner.read().expect("roa table lock poisoned");
+        let mut merged: Vec<RoaRecord> = guard.sources.values().flatten().copied().collect();
         merged.sort();
         merged.dedup();
         merged
     }
 
     pub fn len(&self) -> usize {
-        let guard = self.sources.read().expect("roa table lock poisoned");
-        if guard.len() <= 1 {
-            return guard.values().next().map_or(0, Vec::len);
+        let guard = self.inner.read().expect("roa table lock poisoned");
+        if guard.sources.len() <= 1 {
+            return guard.sources.values().next().map_or(0, Vec::len);
         }
-        let mut merged: Vec<RoaRecord> = guard.values().flatten().copied().collect();
+        let mut merged: Vec<RoaRecord> = guard.sources.values().flatten().copied().collect();
         merged.sort();
         merged.dedup();
         merged.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        let guard = self.sources.read().expect("roa table lock poisoned");
-        guard.values().all(Vec::is_empty)
+        let guard = self.inner.read().expect("roa table lock poisoned");
+        guard.sources.values().all(Vec::is_empty)
     }
 
-    /// Evaluates RFC 6811 + RFC 7607 origin validation across all active RPKI sources.
+    /// Evaluates RFC 6811 + RFC 7607 origin validation across all active RPKI sources in O(prefix_len) (RIB-5).
     ///
     /// Per RFC 6483/6811/7607 and BIRD2 (`nest/rt-table.c`), `origin_asn == 0` (AS0 ROA or
     /// indeterminate origin AS) can NEVER yield `RoaStatus::Valid` — if any covering VRP exists,
     /// the outcome is `RoaStatus::Invalid`.
     pub fn validate(&self, prefix: NetAddr, origin_asn: u32) -> RoaStatus {
-        let guard = self.sources.read().expect("roa table lock poisoned");
+        let guard = self.inner.read().expect("roa table lock poisoned");
         let mut covered = false;
         let plen = prefix.prefix_len();
-        for list in guard.values() {
-            for vrp in list {
-                if vrp.prefix.contains_net(&prefix) {
-                    covered = true;
-                    if origin_asn != 0 && vrp.asn == origin_asn && plen <= vrp.max_len {
-                        return RoaStatus::Valid;
+        match prefix.trunc() {
+            NetAddr::V4(v4) => {
+                if guard.v4_index.is_empty() {
+                    return RoaStatus::Unknown;
+                }
+                let addr_bits = u32::from(v4.network());
+                for len in 0..=plen {
+                    let mask = if len == 0 { 0u32 } else { u32::MAX << (32 - len) };
+                    if let Some(vrps) = guard.v4_index.get(&(addr_bits & mask, len)) {
+                        covered = true;
+                        if origin_asn != 0
+                            && vrps
+                                .iter()
+                                .any(|&(max_len, asn)| asn == origin_asn && plen <= max_len)
+                        {
+                            return RoaStatus::Valid;
+                        }
+                    }
+                }
+            }
+            NetAddr::V6(v6) => {
+                if guard.v6_index.is_empty() {
+                    return RoaStatus::Unknown;
+                }
+                let addr_bits = u128::from(v6.network());
+                for len in 0..=plen {
+                    let mask = if len == 0 {
+                        0u128
+                    } else {
+                        u128::MAX << (128 - len)
+                    };
+                    if let Some(vrps) = guard.v6_index.get(&(addr_bits & mask, len)) {
+                        covered = true;
+                        if origin_asn != 0
+                            && vrps
+                                .iter()
+                                .any(|&(max_len, asn)| asn == origin_asn && plen <= max_len)
+                        {
+                            return RoaStatus::Valid;
+                        }
                     }
                 }
             }

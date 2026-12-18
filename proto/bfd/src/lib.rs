@@ -60,7 +60,8 @@ impl SessionState {
         let us = if self.state == BfdState::Up {
             self.desired_min_tx_us.max(self.peer_min_rx_us)
         } else {
-            self.desired_min_tx_us.max(100_000)
+            // BFD-3 / RFC 5880 §6.8.3: transmit no faster than once per second until Up
+            self.desired_min_tx_us.max(1_000_000)
         };
         Duration::from_micros(u64::from(us.max(10_000)))
     }
@@ -213,10 +214,11 @@ impl BfdProtocol {
     async fn sync_dynamic_requests(
         &self,
         bfd: &BfdRegistry,
-        socket: &UdpSocket,
+        tx_socket: &UdpSocket,
+        tx_is_v6: bool,
         static_peers: &HashSet<SocketAddr>,
         sessions: &mut HashMap<SocketAddr, SessionState>,
-        next_disc: &mut u32,
+        disc_seed: &mut u64,
     ) -> bool {
         let reqs = bfd.active_requests();
         let mut wanted_ips: HashSet<IpAddr> = HashSet::new();
@@ -227,8 +229,7 @@ impl BfdProtocol {
             let already_tracked = sessions.values().any(|s| s.peer.ip() == req.peer);
             if !already_tracked {
                 let peer_addr = SocketAddr::new(req.peer, req.port);
-                let my_disc = *next_disc;
-                *next_disc = next_disc.wrapping_add(1).max(1);
+                let my_disc = next_random_disc(disc_seed);
                 info!(
                     protocol = %self.cfg.name,
                     peer = %peer_addr,
@@ -268,7 +269,9 @@ impl BfdProtocol {
                 let was_up = sess.state == BfdState::Up;
                 sess.state = BfdState::AdminDown;
                 let pkt = sess.build_packet(false).encode();
-                let _ = socket.send_to(&pkt, sess.peer).await;
+                let _ = tx_socket
+                    .send_to(&pkt, target_addr_for_socket(tx_is_v6, sess.peer))
+                    .await;
                 if was_up {
                     bfd.notify(sess.peer.ip(), false);
                 }
@@ -281,8 +284,89 @@ impl BfdProtocol {
     }
 }
 
-/// Binds a BFD UDP socket with RFC 5881 §5 GTSM (IPv4 TTL=255 / IPv6 Hop Limit=255).
-fn bind_bfd_socket(bind_addr: SocketAddr) -> anyhow::Result<UdpSocket> {
+/// Generates a non-sequential pseudo-random non-zero BFD discriminator (P0-10).
+fn next_random_disc(seed: &mut u64) -> u32 {
+    // xorshift64*
+    let mut x = *seed;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *seed = x;
+    let d = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32;
+    if d == 0 { 1 } else { d }
+}
+
+fn init_disc_seed() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let pid = u64::from(std::process::id());
+    let mut s = nanos ^ (pid.wrapping_mul(0xBF58_476D_1CE4_E5B9)) ^ 0x94D0_49BB_1331_11EB;
+    if s == 0 {
+        s = 0xD1B5_4A32_D192_ED03;
+    }
+    s
+}
+
+/// Applies Linux kernel receive-side GTSM (`IP_MINTTL = 255` / `IPV6_MINHOPCOUNT = 255`) so
+/// packets arriving with TTL / Hop Limit < 255 are dropped by the kernel (P0-10 / RFC 5881 §5).
+#[cfg(target_os = "linux")]
+fn enable_rx_gtsm(sock: &Socket, is_v6: bool) {
+    use std::os::unix::io::AsRawFd;
+    const IPPROTO_IP: i32 = 0;
+    const IP_MINTTL: i32 = 21;
+    const IPPROTO_IPV6: i32 = 41;
+    const IPV6_MINHOPCOUNT: i32 = 73;
+    unsafe extern "C" {
+        fn setsockopt(
+            socket: i32,
+            level: i32,
+            name: i32,
+            value: *const std::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+    }
+    let min_ttl: i32 = 255;
+    unsafe {
+        if is_v6 {
+            setsockopt(
+                sock.as_raw_fd(),
+                IPPROTO_IPV6,
+                IPV6_MINHOPCOUNT,
+                (&min_ttl as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            // Also enforce IPv4 IP_MINTTL for dual-stack IPv6 sockets receiving IPv4-mapped packets
+            setsockopt(
+                sock.as_raw_fd(),
+                IPPROTO_IP,
+                IP_MINTTL,
+                (&min_ttl as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        } else {
+            setsockopt(
+                sock.as_raw_fd(),
+                IPPROTO_IP,
+                IP_MINTTL,
+                (&min_ttl as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+}
+
+const BFD_MULTIHOP_PORT: u16 = 4784;
+
+/// Binds a BFD UDP socket. Single-hop sockets (`gtsm = true`) enforce RFC 5881 §5 GTSM
+/// (TX TTL/Hop Limit = 255 + RX MINTTL = 255). Multihop sockets (`gtsm = false`, RFC 5883
+/// port 4784) skip RX MINTTL so multi-hop BFD packets traversing routers are accepted (REV-7).
+fn bind_bfd_socket_opts(
+    bind_addr: SocketAddr,
+    dual_stack: bool,
+    gtsm: bool,
+) -> anyhow::Result<UdpSocket> {
     let domain = match bind_addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
@@ -291,16 +375,69 @@ fn bind_bfd_socket(bind_addr: SocketAddr) -> anyhow::Result<UdpSocket> {
     let _ = sock.set_reuse_address(true);
     match bind_addr {
         SocketAddr::V4(_) => {
-            let _ = sock.set_ttl_v4(255);
+            if gtsm {
+                let _ = sock.set_ttl_v4(255);
+                #[cfg(target_os = "linux")]
+                enable_rx_gtsm(&sock, false);
+            }
         }
         SocketAddr::V6(_) => {
-            let _ = sock.set_unicast_hops_v6(255);
+            if dual_stack {
+                let _ = sock.set_only_v6(false);
+            }
+            if gtsm {
+                let _ = sock.set_unicast_hops_v6(255);
+                let _ = sock.set_ttl_v4(255);
+                #[cfg(target_os = "linux")]
+                enable_rx_gtsm(&sock, true);
+            }
         }
     }
     sock.set_nonblocking(true)?;
     sock.bind(&bind_addr.into())?;
     let std_sock: std::net::UdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_sock)?)
+}
+
+/// Binds an RFC 5881 §4 ephemeral source-port TX socket in `49152..=65535` (BFD-5).
+fn bind_bfd_tx_socket(bind_addr: SocketAddr, gtsm: bool) -> Option<UdpSocket> {
+    if bind_addr.port() != crate::packet::BFD_DEFAULT_PORT && bind_addr.port() != BFD_MULTIHOP_PORT
+    {
+        return None;
+    }
+    for port in 49152u16..=65535u16 {
+        let tx_addr = SocketAddr::new(bind_addr.ip(), port);
+        if let Ok(sock) = bind_bfd_socket_opts(
+            tx_addr,
+            tx_addr.is_ipv6() && tx_addr.ip().is_unspecified(),
+            gtsm,
+        ) {
+            return Some(sock);
+        }
+    }
+    None
+}
+
+fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+fn target_addr_for_socket(sock_is_v6: bool, peer: SocketAddr) -> SocketAddr {
+    match (sock_is_v6, peer) {
+        (true, SocketAddr::V4(v4)) => SocketAddr::V6(std::net::SocketAddrV6::new(
+            v4.ip().to_ipv6_mapped(),
+            v4.port(),
+            0,
+            0,
+        )),
+        _ => peer,
+    }
 }
 
 #[async_trait]
@@ -331,20 +468,76 @@ impl Protocol for BfdProtocol {
         mut cmd_rx: mpsc::Receiver<ProtoCmd>,
     ) -> anyhow::Result<()> {
         let since = SystemTime::now();
-        let socket = bind_bfd_socket(self.cfg.bind_addr)?;
+        // BFD-1: When binding wildcard `0.0.0.0:port`, prefer dual-stack `[::]:port` (only_v6=false)
+        // so both IPv4 and IPv6 BFD peers are served on a single listener.
+        let effective_bind = if self.cfg.bind_addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
+            SocketAddr::new(
+                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                self.cfg.bind_addr.port(),
+            )
+        } else {
+            self.cfg.bind_addr
+        };
+        let primary_gtsm = self.cfg.bind_addr.port() != BFD_MULTIHOP_PORT;
+        let socket = bind_bfd_socket_opts(
+            effective_bind,
+            effective_bind.is_ipv6() && effective_bind.ip().is_unspecified(),
+            primary_gtsm,
+        )
+        .or_else(|_| bind_bfd_socket_opts(self.cfg.bind_addr, false, primary_gtsm))?;
+        let sock_is_v6 = socket.local_addr()?.is_ipv6();
+        // BFD-5: Use an RFC 5881 ephemeral source port (49152-65535) for TX when bound to port 3784/4784
+        let tx_ephemeral = bind_bfd_tx_socket(socket.local_addr()?, primary_gtsm);
+        let tx_sock = tx_ephemeral.as_ref().unwrap_or(&socket);
+        let tx_is_v6 = tx_sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(sock_is_v6);
+
+        // REV-7 / RFC 5883: When running on the default single-hop port 3784, ALSO open a
+        // multihop listener + TX socket on port 4784 WITHOUT RX GTSM so multihop BGP BFD works!
+        let mh_socket = if self.cfg.bind_addr.port() == crate::packet::BFD_DEFAULT_PORT {
+            let mh_bind = SocketAddr::new(effective_bind.ip(), BFD_MULTIHOP_PORT);
+            bind_bfd_socket_opts(
+                mh_bind,
+                mh_bind.is_ipv6() && mh_bind.ip().is_unspecified(),
+                false,
+            )
+            .or_else(|_| {
+                bind_bfd_socket_opts(
+                    SocketAddr::new(self.cfg.bind_addr.ip(), BFD_MULTIHOP_PORT),
+                    false,
+                    false,
+                )
+            })
+            .ok()
+        } else {
+            None
+        };
+        let mh_tx_ephemeral = mh_socket
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .and_then(|a| bind_bfd_tx_socket(a, false));
+        let send_for_peer = |peer: SocketAddr| -> (&UdpSocket, bool) {
+            if peer.port() == BFD_MULTIHOP_PORT
+                && let Some(ref mhs) = mh_socket
+            {
+                let s = mh_tx_ephemeral.as_ref().unwrap_or(mhs);
+                let v6 = s.local_addr().map(|a| a.is_ipv6()).unwrap_or(sock_is_v6);
+                return (s, v6);
+            }
+            (tx_sock, tx_is_v6)
+        };
         info!(
             protocol = %self.cfg.name,
             bind = %socket.local_addr()?,
+            multihop_4784 = mh_socket.is_some(),
             peers = self.cfg.neighbors.len(),
             "BFD UDP engine started"
         );
 
         let mut sessions: HashMap<SocketAddr, SessionState> = HashMap::new();
         let mut static_peers: HashSet<SocketAddr> = HashSet::new();
-        let mut next_disc = 0x4952_0001u32;
+        let mut disc_seed = init_disc_seed();
         for nb in &self.cfg.neighbors {
-            let my_disc = next_disc;
-            next_disc = next_disc.wrapping_add(1).max(1);
+            let my_disc = next_random_disc(&mut disc_seed);
             static_peers.insert(nb.peer_addr);
             sessions.insert(
                 nb.peer_addr,
@@ -366,8 +559,9 @@ impl Protocol for BfdProtocol {
                 },
             );
         }
+        let mut req_rx = ctx.bfd.subscribe_requests();
         let _ = self
-            .sync_dynamic_requests(&ctx.bfd, &socket, &static_peers, &mut sessions, &mut next_disc)
+            .sync_dynamic_requests(&ctx.bfd, tx_sock, tx_is_v6, &static_peers, &mut sessions, &mut disc_seed)
             .await;
         self.publish_states(&sessions, &static_peers, &ctx.bfd);
 
@@ -382,15 +576,22 @@ impl Protocol for BfdProtocol {
         let tick_ms = (u64::from(min_timer_ms) / 4).clamp(2, 20);
         let mut tick = tokio::time::interval(Duration::from_millis(tick_ms));
         let mut rx_buf = [0u8; 256];
+        let mut mh_rx_buf = [0u8; 256];
 
         loop {
+            let mh_recv_fut = async {
+                match mh_socket.as_ref() {
+                    Some(s) => s.recv_from(&mut mh_rx_buf).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = ctx.cancel.cancelled() => {
                     break;
                 }
-                _ = ctx.bfd.wait_requests_changed() => {
+                Ok(()) = req_rx.changed() => {
                     if self
-                        .sync_dynamic_requests(&ctx.bfd, &socket, &static_peers, &mut sessions, &mut next_disc)
+                        .sync_dynamic_requests(&ctx.bfd, tx_sock, tx_is_v6, &static_peers, &mut sessions, &mut disc_seed)
                         .await
                     {
                         self.publish_states(&sessions, &static_peers, &ctx.bfd);
@@ -413,6 +614,9 @@ impl Protocol for BfdProtocol {
                                     sess.state = BfdState::Down;
                                     sess.diag = 1; // Control Detection Time Expired
                                     sess.your_disc = 0;
+                                    // BFD-4: Reset peer_min_rx_us & last_rx on timeout so TX resumes
+                                    sess.peer_min_rx_us = sess.required_min_rx_us;
+                                    sess.last_rx = None;
                                     if was_up {
                                         ctx.bfd.notify(sess.peer.ip(), false);
                                     }
@@ -422,7 +626,8 @@ impl Protocol for BfdProtocol {
                         // Transmit periodic BFD control packet with RFC 5880 §6.8.7 jitter
                         if now >= sess.next_tx && sess.should_transmit_periodic() {
                             let pkt = sess.build_packet(false).encode();
-                            if let Err(err) = socket.send_to(&pkt, sess.peer).await {
+                            let (s, s_is_v6) = send_for_peer(sess.peer);
+                            if let Err(err) = s.send_to(&pkt, target_addr_for_socket(s_is_v6, sess.peer)).await {
                                 debug!(protocol = %self.cfg.name, peer = %sess.peer, error = %err, "BFD send failed");
                             }
                             sess.schedule_next_tx(now);
@@ -432,42 +637,148 @@ impl Protocol for BfdProtocol {
                         self.publish_states(&sessions, &static_peers, &ctx.bfd);
                     }
                 }
+                recv = mh_recv_fut => {
+                    if let Ok((n, raw_src)) = recv
+                        && let Ok(pkt) = BfdControlPacket::decode(&mh_rx_buf[..n])
+                    {
+                        let src_ip = normalize_peer_ip(raw_src.ip());
+                        let src = SocketAddr::new(src_ip, BFD_MULTIHOP_PORT);
+                        if pkt.your_discriminator == 0
+                            && !matches!(pkt.state, BfdState::Down | BfdState::AdminDown)
+                        {
+                            continue;
+                        }
+                        let sess_key = if pkt.your_discriminator != 0 {
+                            sessions
+                                .iter()
+                                .find(|(_, s)| {
+                                    s.my_disc == pkt.your_discriminator && s.peer.ip() == src_ip
+                                })
+                                .map(|(k, _)| *k)
+                        } else if sessions
+                            .get(&src)
+                            .is_some_and(|s| matches!(s.state, BfdState::Down | BfdState::AdminDown))
+                        {
+                            Some(src)
+                        } else {
+                            sessions
+                                .iter()
+                                .find(|(_, s)| {
+                                    s.peer.ip() == src_ip
+                                        && s.peer.port() == BFD_MULTIHOP_PORT
+                                        && matches!(s.state, BfdState::Down | BfdState::AdminDown)
+                                })
+                                .map(|(k, _)| *k)
+                        };
+                        if let Some(key) = sess_key
+                            && let Some(sess) = sessions.get_mut(&key)
+                        {
+                            if matches!(sess.state, BfdState::Up | BfdState::Init)
+                                && sess.your_disc != 0
+                                && pkt.my_discriminator != sess.your_disc
+                            {
+                                continue;
+                            }
+                            let transition = sess.on_receive(&pkt);
+                            let (s, s_is_v6) = send_for_peer(sess.peer);
+                            if pkt.poll {
+                                let reply = sess.build_packet(true).encode();
+                                let _ = s
+                                    .send_to(&reply, target_addr_for_socket(s_is_v6, sess.peer))
+                                    .await;
+                                sess.schedule_next_tx(Instant::now());
+                            } else if transition.is_some() {
+                                let reply = sess.build_packet(false).encode();
+                                let _ = s
+                                    .send_to(&reply, target_addr_for_socket(s_is_v6, sess.peer))
+                                    .await;
+                                sess.schedule_next_tx(Instant::now());
+                            }
+                            if let Some((prev_state, new_state)) = transition {
+                                info!(
+                                    protocol = %self.cfg.name,
+                                    peer = %sess.peer,
+                                    from = %prev_state,
+                                    to = %new_state,
+                                    "BFD multihop session state changed"
+                                );
+                                if new_state == BfdState::Up {
+                                    ctx.bfd.notify(sess.peer.ip(), true);
+                                } else if prev_state == BfdState::Up {
+                                    ctx.bfd.notify(sess.peer.ip(), false);
+                                }
+                                self.publish_states(&sessions, &static_peers, &ctx.bfd);
+                            }
+                        }
+                    }
+                }
                 recv = socket.recv_from(&mut rx_buf) => {
-                    if let Ok((n, src)) = recv
+                    if let Ok((n, raw_src)) = recv
                         && let Ok(pkt) = BfdControlPacket::decode(&rx_buf[..n]) {
+                            let src_ip = normalize_peer_ip(raw_src.ip());
+                            let src = SocketAddr::new(src_ip, raw_src.port());
                             // RFC 5880 §6.8.6: Your Discriminator == 0 is only valid in Down/AdminDown
                             if pkt.your_discriminator == 0
                                 && !matches!(pkt.state, BfdState::Down | BfdState::AdminDown)
                             {
                                 continue;
                             }
-                            // Demultiplex by Your Discriminator first (supports RFC 5881 ephemeral
-                            // source ports 49152-65535); when 0, fall back to exact src or peer IP.
+                            // P0-10: Strict session demux with source IP verification & Up-session protection:
+                            // - When your_disc != 0: require matching my_disc AND matching source IP.
+                            // - When your_disc == 0: ONLY match a session in Down/AdminDown (never tear down
+                            //   an established Init/Up session with a spoofed your_disc==0 Down packet!).
                             let sess_key = if pkt.your_discriminator != 0 {
                                 sessions
                                     .iter()
-                                    .find(|(_, s)| s.my_disc == pkt.your_discriminator)
+                                    .find(|(_, s)| {
+                                        s.my_disc == pkt.your_discriminator
+                                            && s.peer.ip() == src_ip
+                                    })
                                     .map(|(k, _)| *k)
-                            } else if sessions.contains_key(&src) {
+                            } else if sessions
+                                .get(&src)
+                                .is_some_and(|s| matches!(s.state, BfdState::Down | BfdState::AdminDown))
+                            {
                                 Some(src)
                             } else {
                                 sessions
                                     .iter()
-                                    .find(|(_, s)| s.peer.ip() == src.ip())
+                                    .find(|(_, s)| {
+                                        s.peer.ip() == src_ip
+                                            && matches!(s.state, BfdState::Down | BfdState::AdminDown)
+                                    })
                                     .map(|(k, _)| *k)
                             };
 
                             if let Some(key) = sess_key
                                 && let Some(sess) = sessions.get_mut(&key) {
+                                    // P0-10: When Up/Init and peer discriminator is already known, require it to match
+                                    if matches!(sess.state, BfdState::Up | BfdState::Init)
+                                        && sess.your_disc != 0
+                                        && pkt.my_discriminator != sess.your_disc
+                                    {
+                                        debug!(
+                                            protocol = %self.cfg.name,
+                                            peer = %sess.peer,
+                                            got = pkt.my_discriminator,
+                                            expected = sess.your_disc,
+                                            "dropping BFD packet with mismatched peer discriminator (P0-10)"
+                                        );
+                                        continue;
+                                    }
                                     let transition = sess.on_receive(&pkt);
                                     // RFC 5880 §6.8.7: Poll (P) requires immediate Final (F) reply
                                     if pkt.poll {
                                         let reply = sess.build_packet(true).encode();
-                                        let _ = socket.send_to(&reply, sess.peer).await;
+                                        let _ = tx_sock
+                                            .send_to(&reply, target_addr_for_socket(tx_is_v6, sess.peer))
+                                            .await;
                                         sess.schedule_next_tx(Instant::now());
                                     } else if transition.is_some() {
                                         let reply = sess.build_packet(false).encode();
-                                        let _ = socket.send_to(&reply, sess.peer).await;
+                                        let _ = tx_sock
+                                            .send_to(&reply, target_addr_for_socket(tx_is_v6, sess.peer))
+                                            .await;
                                         sess.schedule_next_tx(Instant::now());
                                     }
 
@@ -513,7 +824,10 @@ impl Protocol for BfdProtocol {
         for sess in sessions.values_mut() {
             sess.state = BfdState::AdminDown;
             let pkt = sess.build_packet(false).encode();
-            let _ = socket.send_to(&pkt, sess.peer).await;
+            let (s, s_is_v6) = send_for_peer(sess.peer);
+            let _ = s
+                .send_to(&pkt, target_addr_for_socket(s_is_v6, sess.peer))
+                .await;
         }
         ctx.bfd.update_snapshots(Vec::new());
 
@@ -668,6 +982,95 @@ mod tests {
         d1.bfd().release_sessions("bgp1");
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(d1.bfd().list_sessions().is_empty());
+
+        d1.shutdown().await;
+        d2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn spoofed_down_packet_cannot_tear_down_up_session() {
+        let p1 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let p2 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+
+        let d1 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), Arc::new(MemoryKernelBackend::new()));
+        let d2 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
+        d1.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        d2.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+
+        let (bfd1, rx1) = BfdProtocol::with_state_watcher(BfdConfig {
+            name: "bfd1".into(),
+            table: "master4".into(),
+            bind_addr: p1,
+            neighbors: vec![BfdNeighborConfig {
+                peer_addr: p2,
+                min_tx_ms: 40,
+                min_rx_ms: 40,
+                multiplier: 3,
+            }],
+        });
+        let bfd2 = BfdProtocol::new(BfdConfig {
+            name: "bfd2".into(),
+            table: "master4".into(),
+            bind_addr: p2,
+            neighbors: vec![BfdNeighborConfig {
+                peer_addr: p1,
+                min_tx_ms: 40,
+                min_rx_ms: 40,
+                multiplier: 3,
+            }],
+        });
+        d1.spawn_protocol(Box::new(bfd1)).await.unwrap();
+        d2.spawn_protocol(Box::new(bfd2)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(rx1.borrow().get(&p2.ip()), Some(&BfdState::Up));
+
+        // P0-10: Attacker sends a Down packet with your_disc=0 and TTL=64 (and even TTL=255!)
+        let attacker = StdUdp::bind("127.0.0.1:0").unwrap();
+        let spoof_zero_disc = BfdControlPacket {
+            version: BFD_VERSION,
+            diag: 0,
+            state: BfdState::Down,
+            poll: false,
+            final_flag: false,
+            control_plane_independent: false,
+            detect_mult: 3,
+            my_discriminator: 0xDEAD_BEEF,
+            your_discriminator: 0,
+            desired_min_tx_us: 100_000,
+            required_min_rx_us: 100_000,
+            required_min_echo_rx_us: 0,
+        }
+        .encode();
+        attacker.set_ttl(64).unwrap();
+        attacker.send_to(&spoof_zero_disc, p1).unwrap();
+        attacker.set_ttl(255).unwrap();
+        attacker.send_to(&spoof_zero_disc, p1).unwrap();
+
+        // Even guessing my_disc with wrong peer my_discriminator MUST be rejected while Up!
+        let local_disc = d1.bfd().list_sessions()[0].local_disc;
+        let spoof_wrong_peer_disc = BfdControlPacket {
+            version: BFD_VERSION,
+            diag: 0,
+            state: BfdState::Down,
+            poll: false,
+            final_flag: false,
+            control_plane_independent: false,
+            detect_mult: 3,
+            my_discriminator: 0xCAFE_BABE,
+            your_discriminator: local_disc,
+            desired_min_tx_us: 100_000,
+            required_min_rx_us: 100_000,
+            required_min_echo_rx_us: 0,
+        }
+        .encode();
+        attacker.send_to(&spoof_wrong_peer_disc, p1).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            rx1.borrow().get(&p2.ip()),
+            Some(&BfdState::Up),
+            "P0-10: spoofed Down packets must NOT tear down Up BFD session"
+        );
 
         d1.shutdown().await;
         d2.shutdown().await;

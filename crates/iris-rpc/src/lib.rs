@@ -298,27 +298,57 @@ pub async fn handle_request(
     }
 }
 
-/// Starts the Linux Unix Domain Socket JSON-line RPC server.
+/// P2-5: Binds the Unix control socket safely — refuses to unlink a socket that another live
+/// `irisd` instance is currently listening on!
+#[cfg(unix)]
+pub async fn bind_unix_socket(socket_path: &Path) -> Result<tokio::net::UnixListener, RpcError> {
+    use tokio::net::{UnixListener, UnixStream};
+    use tracing::info;
+
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if socket_path.exists() {
+        // Probe whether another live daemon owns this socket
+        if UnixStream::connect(socket_path).await.is_ok() {
+            return Err(RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                format!(
+                    "control socket '{}' is already in use by another running irisd instance",
+                    socket_path.display()
+                ),
+            )));
+        }
+        std::fs::remove_file(socket_path)?;
+    }
+    let listener = UnixListener::bind(socket_path)?;
+    info!(socket = %socket_path.display(), "control socket listening");
+    Ok(listener)
+}
+
+/// Starts the Linux Unix Domain Socket JSON-line RPC server (binding the socket first).
 #[cfg(unix)]
 pub async fn serve_unix(
     daemon: Arc<IrisDaemon>,
     reconf: Option<Arc<dyn ReconfigureHandler>>,
     socket_path: &Path,
 ) -> Result<(), RpcError> {
+    let listener = bind_unix_socket(socket_path).await?;
+    serve_unix_listener(daemon, reconf, listener, socket_path).await
+}
+
+/// Runs the Unix Domain Socket JSON-line RPC server on an already-bound `UnixListener` (P2-17).
+#[cfg(unix)]
+pub async fn serve_unix_listener(
+    daemon: Arc<IrisDaemon>,
+    reconf: Option<Arc<dyn ReconfigureHandler>>,
+    listener: tokio::net::UnixListener,
+    socket_path: &Path,
+) -> Result<(), RpcError> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
-    use tracing::{debug, error, info};
-
-    if let Some(parent) = socket_path.parent()
-        && !parent.as_os_str().is_empty() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-    if socket_path.exists() {
-        let _ = std::fs::remove_file(socket_path);
-    }
-
-    let listener = UnixListener::bind(socket_path)?;
-    info!(socket = %socket_path.display(), "control socket listening");
+    use tracing::{debug, error};
 
     let cancel = daemon.cancel_token();
     loop {
@@ -442,6 +472,7 @@ mod tests {
             up: true,
             mtu: 1500,
             addrs: vec![NetAddr::from_str("192.0.2.1/24").unwrap()],
+            peer_addrs: Vec::new(),
         }]));
         let daemon = Arc::new(IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), backend));
         daemon.create_table("master4", AddrFamily::Ipv4).await.unwrap();
