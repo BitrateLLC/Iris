@@ -629,6 +629,7 @@ async fn build_protocol(
                 local_as: b.local_as,
                 peer_as: b.peer_as,
                 peer_addr: b.peer_addr,
+                peer_interface: b.peer_interface.clone(),
                 peer_port: b.peer_port,
                 listen_addr: Some(b.effective_listen_addr()),
                 passive: b.passive,

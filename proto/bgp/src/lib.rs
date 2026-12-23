@@ -59,6 +59,7 @@ mod tests {
             local_as,
             peer_as,
             peer_addr,
+            peer_interface: None,
             peer_port: port,
             listen_addr: None,
             passive: false,

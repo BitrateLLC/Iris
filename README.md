@@ -163,7 +163,7 @@ Planned, in no fixed order and without dates:
 
 - **BGP**
   - Session authentication: TCP MD5 ([RFC 2385](https://www.rfc-editor.org/rfc/rfc2385)) and TCP-AO ([RFC 5925](https://www.rfc-editor.org/rfc/rfc5925))
-  - Several neighbors at once in one `neighbor range`, and neighbors with IPv6 link-local addresses
+  - Several neighbors at once in one `neighbor range`
   - Messages longer than 4096 bytes ([RFC 8654](https://www.rfc-editor.org/rfc/rfc8654))
   - Graceful restart of Iris itself, and long-lived graceful restart ([RFC 9494](https://www.rfc-editor.org/rfc/rfc9494))
   - Flow specification ([RFC 8955](https://www.rfc-editor.org/rfc/rfc8955), [RFC 8956](https://www.rfc-editor.org/rfc/rfc8956))

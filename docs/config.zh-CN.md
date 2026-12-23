@@ -113,6 +113,8 @@ bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
 
 `range` 不写 `as` 时会接受任何 AS，因此同样必须写明 `import` 和 `export`。`local` 地址和邻居地址必须属于同一地址族。
 
+邻居使用链路本地地址时，要在 `%` 后面写上接口名，例如 `neighbor fe80::1%wg0 as 65002;`。它通告的链路本地下一跳也会走这个接口。不同接口上的邻居可以使用相同的链路本地地址。不写接口时，Iris 无法主动连接，只能等对方连过来。
+
 开启 `extended-next-hop` 后，IPv4 路由可以使用 IPv6 下一跳。如果 `ipv4` 设置了 `igp-table`，这类下一跳会依次使用 `ipv6` 块的 `igp-table`、`ipv6` 块的路由表，最后是 `master6`。
 
 `damping`（RFC 2439，默认阈值按 RFC 7196）只能用于 eBGP，默认关闭。路由每被撤销一次，惩罚值加 1000；属性每变化一次，加 500；重新通告和会话断开都不加。惩罚值每过一个 `half-life` 减半。被抑制的路由不参与选路，也不会再通告出去；最后一次抖动后最多过 `max-suppress-time` 就会自动恢复。`irisctl show damping` 列出最近抖动过的路由，`irisctl restart <名称>` 清空该会话的抖动记录。开启 `monitor-only` 后只累计惩罚值，不抑制任何路由，会话状态里显示的是 `would damp:N` 而不是 `damped:N`。用 `irisctl configure` 开关 `damping` 或修改它的选项（包括 `monitor-only`）都不会重启会话；只要没有关闭 `damping`，抖动记录就会保留，按新选项该抑制或该恢复的路由会立即处理。每个会话最多保留 100000 条路由的记录，超出时先丢弃未被抑制、惩罚值最低的。BIRD 没有这个功能，所以 `irisd convert` 不会写出这个选项。

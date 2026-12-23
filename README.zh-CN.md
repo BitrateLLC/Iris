@@ -163,7 +163,7 @@ CI 不允许依赖树中出现 `ring`、`aws-lc`、`openssl`、`boring`、`mbedt
 
 - **BGP**
   - 会话认证：TCP MD5（[RFC 2385](https://www.rfc-editor.org/rfc/rfc2385)）和 TCP-AO（[RFC 5925](https://www.rfc-editor.org/rfc/rfc5925)）
-  - 一个 `neighbor range` 同时接入多个邻居；使用 IPv6 链路本地地址的邻居
+  - 一个 `neighbor range` 同时接入多个邻居
   - 超过 4096 字节的消息（[RFC 8654](https://www.rfc-editor.org/rfc/rfc8654)）
   - Iris 自身的优雅重启，以及长时间优雅重启（[RFC 9494](https://www.rfc-editor.org/rfc/rfc9494)）
   - 流规则 Flowspec（[RFC 8955](https://www.rfc-editor.org/rfc/rfc8955)、[RFC 8956](https://www.rfc-editor.org/rfc/rfc8956)）

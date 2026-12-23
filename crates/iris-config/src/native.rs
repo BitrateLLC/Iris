@@ -891,6 +891,7 @@ impl Builder {
             local_as,
             peer_as: neighbor.asn,
             peer_addr: neighbor.addr,
+            peer_interface: neighbor.interface,
             peer_port: neighbor.port,
             listen_addr,
             // Nobody to dial when the neighbor is a range.
@@ -1604,6 +1605,7 @@ struct BgpChannel {
 
 struct Neighbor {
     addr: IpAddr,
+    interface: Option<String>,
     port: u16,
     /// 0 accepts any AS, which only a range may do.
     asn: u32,
@@ -1663,6 +1665,16 @@ fn damping(b: &mut Block<'_>) -> Result<Option<DampingConfig>> {
     Ok(Some(config))
 }
 
+/// Splits `ADDR[%INTERFACE]`.
+pub(crate) fn split_interface(text: &str) -> Option<(IpAddr, Option<String>)> {
+    let (addr, interface) = match text.split_once('%') {
+        Some((_, "")) => return None,
+        Some((addr, name)) => (addr, Some(name.to_string())),
+        None => (text, None),
+    };
+    Some((addr.parse().ok()?, interface))
+}
+
 fn neighbor(a: &mut Args<'_>) -> Result<Neighbor> {
     if a.eat("range") {
         let range = a.prefix()?;
@@ -1671,18 +1683,23 @@ fn neighbor(a: &mut Args<'_>) -> Result<Neighbor> {
                 NetAddr::V4(n) => IpAddr::V4(n.network()),
                 NetAddr::V6(n) => IpAddr::V6(n.network()),
             },
+            interface: None,
             port: 179,
             asn: if a.eat("as") { a.num(ASN)? } else { 0 },
             range: Some(range),
         });
     }
-    let addr = a.ip()?;
+    const WANT: &str =
+        "an IP address, or a link-local one with its interface, such as fe80::1%eth0";
+    let word = a.word(WANT)?;
+    let (addr, interface) = split_interface(word).ok_or_else(|| a.invalid(word, WANT))?;
     let port = if a.eat("port") { a.num(PORT)? } else { 179 };
     if !a.eat("as") {
         return Err(a.err("expected `neighbor <address> [port <port>] as <asn>;`"));
     }
     Ok(Neighbor {
         addr,
+        interface,
         port,
         asn: a.num(ASN)?,
         range: None,

@@ -294,6 +294,8 @@ pub struct BgpProtoConfig {
     pub local_as: u32,
     pub peer_as: u32,
     pub peer_addr: IpAddr,
+    /// The interface that a link-local `peer_addr` is on.
+    pub peer_interface: Option<String>,
     pub peer_port: u16,
     /// Passive listening socket; see [`BgpProtoConfig::effective_listen_addr`] for the default.
     pub listen_addr: Option<SocketAddr>,
@@ -740,6 +742,14 @@ impl IrisConfig {
                 {
                     return Err(ConfigError::Validation(format!(
                         "bgp '{}' local address {local} and its neighbor must both be IPv4 or both be IPv6",
+                        bgp.name
+                    )));
+                }
+                if bgp.peer_interface.is_some()
+                    && !matches!(bgp.peer_addr, IpAddr::V6(ip) if ip.is_unicast_link_local())
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "bgp '{}' only a link-local neighbor (fe80::/10) can name its interface",
                         bgp.name
                     )));
                 }

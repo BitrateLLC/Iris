@@ -77,12 +77,13 @@ babel l {
     neighbor fe80::2%3 port 7000 { gateway 10.0.0.9; interface eth0; rx-cost 5; }
     ipv6 { preference 131; import all; export all; }
 }
+bgp ll { local fe80::1 as 1; neighbor fe80::2%wg-peer0 port 1790 as 1; ipv4; }
 "#;
 
 #[test]
 fn every_option_survives_being_written_out_and_read_back() {
     let cfg = IrisConfig::from_text(FULL).unwrap();
-    assert_eq!(cfg.protocols.len(), 16);
+    assert_eq!(cfg.protocols.len(), 17);
     let text = emit::emit(&cfg);
     let again = IrisConfig::from_text(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     assert_eq!(convert::differences(&cfg, &again), [""; 0], "{text}");
@@ -114,6 +115,11 @@ fn every_option_survives_being_written_out_and_read_back() {
         panic!("expected ospf")
     };
     assert_eq!(o2.dead_interval_secs, 20, "four hellos by default");
+    let ProtocolConfig::Bgp(ll) = &cfg.protocols[16] else {
+        panic!("expected bgp")
+    };
+    assert_eq!(ll.peer_addr, "fe80::2".parse::<IpAddr>().unwrap());
+    assert_eq!(ll.peer_interface.as_deref(), Some("wg-peer0"));
 }
 
 #[test]
@@ -175,6 +181,16 @@ fn errors_name_the_line_and_the_problem() {
             "bgp x { local 2001:db8::1 as 1; neighbor 10.0.0.2 as 1; ipv4; }".into(),
             2,
             "both be IPv4",
+        ),
+        (
+            "bgp x { local as 1; neighbor 2001:db8::1%eth0 as 1; ipv4; }".into(),
+            2,
+            "only a link-local neighbor",
+        ),
+        (
+            "bgp x { local as 1;\nneighbor fe80::1% as 1; ipv4; }".into(),
+            3,
+            "such as fe80::1%eth0",
         ),
         (
             "template bgp t { ipv4 { import all; } }\nbgp x from t { local as 1;\n\
@@ -318,6 +334,8 @@ protocol bgp ebgp from t {
 protocol bgp ibgp from t { neighbor 10.0.0.3 as 1; ipv4 { table cust; import limit 20 action block; }; }
 protocol bgp direct_ibgp from t { neighbor 10.0.0.4 as 1; direct; ipv4 { import limit 10 action warn; }; graceful restart; # end
 }
+protocol bgp ll1 { local as 1; neighbor fe80::1%wg1 as 2; ipv4 { import all; export all; }; }
+protocol bgp ll2 { local as 1; neighbor fe80::1 as 2; interface "wg2"; ipv4 { import all; export all; }; }
 protocol ospf o {
     area 0 {
         networks { 10.1.0.0/16; }; default cost 5;
@@ -359,8 +377,8 @@ protocol ospf o {
             other => panic!("unexpected {other:?}"),
         }
     }
-    let [ebgp, ibgp, direct] = bgp[..] else {
-        panic!("expected three bgp")
+    let [ebgp, ibgp, direct, ll1, ll2] = bgp[..] else {
+        panic!("expected five bgp")
     };
     assert_eq!(ebgp.hold_time, 240);
     assert_eq!(ebgp.graceful_restart, GracefulRestart::Aware);
@@ -371,6 +389,8 @@ protocol ospf o {
     assert_eq!(ibgp.igp_table.as_deref(), Some("cust"));
     assert!(direct.igp_table.is_none() && direct.multihop.is_none());
     assert_eq!(direct.graceful_restart, GracefulRestart::On);
+    assert_eq!(ll1.peer_interface.as_deref(), Some("wg1"));
+    assert_eq!(ll2.peer_interface.as_deref(), Some("wg2"));
 }
 
 #[test]

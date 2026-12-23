@@ -337,7 +337,14 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
         } else {
             format!(" port {}", c.peer_port)
         };
-        w.line(format!("neighbor {}{port} as {}", c.peer_addr, c.peer_as));
+        let interface = c
+            .peer_interface
+            .as_ref()
+            .map_or_else(String::new, |name| format!("%{name}"));
+        w.line(format!(
+            "neighbor {}{interface}{port} as {}",
+            c.peer_addr, c.peer_as
+        ));
     }
     w.some("listen", c.listen_addr.as_ref().map(endpoint));
     w.flag("passive", c.passive && c.peer_range.is_none());

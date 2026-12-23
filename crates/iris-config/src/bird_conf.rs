@@ -1858,6 +1858,7 @@ fn parse_bgp_proto(
     let mut local_as: Option<u32> = None;
     let mut peer_as: Option<u32> = None;
     let mut peer_addr: Option<IpAddr> = None;
+    let mut peer_interface: Option<String> = None;
     let mut peer_port: u16 = 179;
     let mut listen_addr: Option<SocketAddr> = None;
     let mut passive = false;
@@ -2017,11 +2018,16 @@ fn parse_bgp_proto(
                     } else {
                         let ip_raw = cur.next_word("neighbor ip")?;
                         let ip_str = state.resolve_value(&ip_raw);
-                        peer_addr = Some(IpAddr::from_str(ip_str).map_err(|e| {
-                            ConfigError::BirdConfParse(format!(
-                                "invalid neighbor ip '{ip_str}': {e}"
-                            ))
-                        })?);
+                        let (ip, interface) =
+                            crate::native::split_interface(ip_str).ok_or_else(|| {
+                                ConfigError::BirdConfParse(format!(
+                                    "invalid neighbor ip '{ip_str}'"
+                                ))
+                            })?;
+                        peer_addr = Some(ip);
+                        if interface.is_some() {
+                            peer_interface = interface;
+                        }
                         if cur.eat_word("port") {
                             let p_raw = cur.next_word("neighbor port")?;
                             peer_port = state.resolve_value(&p_raw).parse().map_err(|e| {
@@ -2051,6 +2057,10 @@ fn parse_bgp_proto(
                             "expected 'hold time <secs>;' in bgp protocol".into(),
                         ));
                     }
+                }
+                "interface" => {
+                    peer_interface = Some(cur.next_str_or_word("interface name")?);
+                    cur.expect(&TokKind::Semi)?;
                 }
                 "passive" => {
                     passive = parse_on_off_opt(cur, true);
@@ -2434,6 +2444,15 @@ fn parse_bgp_proto(
     let peer_addr = peer_addr.ok_or_else(|| {
         ConfigError::Validation(format!("bgp '{name}' is missing 'neighbor <ip> as <asn>;'"))
     })?;
+    if peer_interface.is_some()
+        && !matches!(peer_addr, IpAddr::V6(ip) if ip.is_unicast_link_local())
+    {
+        state.info(
+            cur.line(),
+            format!("the interface of bgp '{name}' was left out: its neighbor is not link-local"),
+        );
+        peer_interface = None;
+    }
     let local_as = local_as.ok_or_else(|| {
         ConfigError::Validation(format!("bgp '{name}' is missing 'local as <asn>;'"))
     })?;
@@ -2479,6 +2498,7 @@ fn parse_bgp_proto(
             local_as,
             peer_as,
             peer_addr,
+            peer_interface,
             peer_port,
             listen_addr,
             passive,

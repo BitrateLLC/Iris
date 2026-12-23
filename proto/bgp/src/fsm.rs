@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -21,7 +21,7 @@ use iris_rib::{
 };
 use iris_types::{
     AddrFamily, AsPathSegment, BgpRole, DampingConfig, ExtAttrKey, ExtAttrValue, GracefulRestart,
-    NetAddr, Nexthop, OrfConfig, ProtoClass, RoaStatus, RoaTable, RouteAttrs, RouteDest, RouteEntry,
+    InterfaceInfo, NetAddr, Nexthop, OrfConfig, ProtoClass, RoaStatus, RoaTable, RouteAttrs, RouteDest, RouteEntry,
     RouteSource, RouteSourceId, as_path_first_as, as_path_len, as_path_origin_as, as_path_prepend,
     ext_comm_validation_state,
 };
@@ -80,6 +80,8 @@ pub struct BgpPeerConfig {
     pub local_as: u32,
     pub peer_as: u32,
     pub peer_addr: IpAddr,
+    /// The interface that a link-local `peer_addr` is on.
+    pub peer_interface: Option<String>,
     pub peer_port: u16,
     pub listen_addr: Option<SocketAddr>,
     pub passive: bool,
@@ -152,8 +154,62 @@ pub struct BgpPeerConfig {
 /// listening socket on `:179`), allowing many passive BGP peers and prefix ranges to share
 /// the same `listen_addr`.
 struct SharedListenerRegistry {
-    peers: HashMap<IpAddr, (u64, mpsc::Sender<TcpStream>)>,
+    /// By address and, for link-local ones, interface: many links can share an address.
+    peers: HashMap<(IpAddr, Option<String>), (u64, mpsc::Sender<TcpStream>)>,
     ranges: Vec<(u64, NetAddr, mpsc::Sender<TcpStream>)>,
+}
+
+impl SharedListenerRegistry {
+    fn find(&self, remote: SocketAddr) -> Option<mpsc::Sender<TcpStream>> {
+        let scope = match remote {
+            SocketAddr::V6(a) => a.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        self.peers
+            .iter()
+            .filter(|((ip, ifname), _)| {
+                *ip == remote.ip()
+                    && ifname
+                        .as_deref()
+                        .is_none_or(|name| interface_index(name).is_ok_and(|i| i == scope))
+            })
+            .max_by_key(|((_, ifname), _)| ifname.is_some())
+            .map(|(_, (_, tx))| tx)
+            .or_else(|| {
+                self.ranges
+                    .iter()
+                    .filter(|(_, net, _)| net.contains_ip(remote.ip()))
+                    .max_by_key(|(_, net, _)| net.prefix_len())
+                    .map(|(_, _, tx)| tx)
+            })
+            .cloned()
+    }
+}
+
+/// Looks an interface up each time, as its index changes when it is created again.
+fn interface_index(name: &str) -> std::io::Result<u32> {
+    unsafe extern "C" {
+        fn if_nametoindex(name: *const std::ffi::c_char) -> u32;
+    }
+    let c_name = std::ffi::CString::new(name)?;
+    // SAFETY: `c_name` is a NUL-terminated string that outlives the call.
+    match unsafe { if_nametoindex(c_name.as_ptr()) } {
+        0 => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no interface `{name}`"),
+        )),
+        index => Ok(index),
+    }
+}
+
+/// `ip` with the scope that a link-local address needs.
+fn scoped_addr(ip: IpAddr, port: u16, interface: Option<&str>) -> std::io::Result<SocketAddr> {
+    Ok(match (ip, interface) {
+        (IpAddr::V6(ip), Some(name)) if ip.is_unicast_link_local() => {
+            SocketAddrV6::new(ip, port, 0, interface_index(name)?).into()
+        }
+        _ => SocketAddr::new(ip, port),
+    })
 }
 
 struct SharedListenerEntry {
@@ -174,7 +230,7 @@ fn shared_bgp_listeners() -> &'static Mutex<HashMap<SocketAddr, SharedListenerEn
 struct PassivePeerSubscription {
     id: u64,
     bind_addr: SocketAddr,
-    peer_ip: IpAddr,
+    peer: (IpAddr, Option<String>),
     peer_range: Option<NetAddr>,
     rx: mpsc::Receiver<TcpStream>,
 }
@@ -182,7 +238,7 @@ struct PassivePeerSubscription {
 impl PassivePeerSubscription {
     async fn register(
         bind_addr: SocketAddr,
-        peer_ip: IpAddr,
+        peer: (IpAddr, Option<String>),
         peer_range: Option<NetAddr>,
     ) -> std::io::Result<Self> {
         let mut reg = shared_bgp_listeners().lock().await;
@@ -211,21 +267,7 @@ impl PassivePeerSubscription {
                 loop {
                     match listener.accept().await {
                         Ok((stream, remote)) => {
-                            let tx = {
-                                let guard = state_bg.lock().await;
-                                guard
-                                    .peers
-                                    .get(&remote.ip())
-                                    .map(|(_, tx)| tx.clone())
-                                    .or_else(|| {
-                                        guard
-                                            .ranges
-                                            .iter()
-                                            .filter(|(_, net, _)| net.contains_ip(remote.ip()))
-                                            .max_by_key(|(_, net, _)| net.prefix_len())
-                                            .map(|(_, _, tx)| tx.clone())
-                                    })
-                            };
+                            let tx = state_bg.lock().await.find(remote);
                             if let Some(tx) = tx {
                                 let _ = tx.try_send(stream);
                             } else {
@@ -249,13 +291,13 @@ impl PassivePeerSubscription {
             if let Some(range) = peer_range {
                 guard.ranges.push((id, range, tx));
             } else {
-                guard.peers.insert(peer_ip, (id, tx));
+                guard.peers.insert(peer.clone(), (id, tx));
             }
         }
         Ok(Self {
             id,
             bind_addr,
-            peer_ip,
+            peer,
             peer_range,
             rx,
         })
@@ -273,10 +315,10 @@ impl PassivePeerSubscription {
                 guard.ranges.retain(|(id, _, _)| *id != self.id);
             } else if guard
                 .peers
-                .get(&self.peer_ip)
+                .get(&self.peer)
                 .is_some_and(|(id, _)| *id == self.id)
             {
-                guard.peers.remove(&self.peer_ip);
+                guard.peers.remove(&self.peer);
             }
             guard.peers.is_empty() && guard.ranges.is_empty()
         } else {
@@ -371,10 +413,12 @@ fn apply_bgp_ttl(stream: &TcpStream, ttl: Option<u8>) {
 
 /// Dials a BGP TCP peer while honoring optional `local_addr` source binding and TTL/GTSM.
 async fn dial_bgp_tcp(
-    peer_sock: SocketAddr,
+    (peer_ip, peer_port): (IpAddr, u16),
+    interface: Option<String>,
     local_addr: Option<IpAddr>,
     ttl: Option<u8>,
 ) -> std::io::Result<TcpStream> {
+    let peer_sock = scoped_addr(peer_ip, peer_port, interface.as_deref())?;
     let sock = match peer_sock {
         SocketAddr::V4(_) => TcpSocket::new_v4()?,
         SocketAddr::V6(_) => TcpSocket::new_v6()?,
@@ -392,7 +436,7 @@ async fn dial_bgp_tcp(
     }
     if let Some(src_ip) = local_addr
         && src_ip.is_ipv4() == peer_sock.is_ipv4()
-        && let Err(err) = sock.bind(SocketAddr::new(src_ip, 0))
+        && let Err(err) = sock.bind(scoped_addr(src_ip, 0, interface.as_deref())?)
     {
         // BGP-24: Do not silently fall back to a wrong source IP when `local_addr` was explicitly set
         if !peer_sock.ip().is_loopback() {
@@ -1683,6 +1727,25 @@ impl BgpProtocol {
 
     /// Resolves `raw_nh` via `igp_table` HostCache (per-family when configured) or validates
     /// direct eBGP subnet reachability via cached OS connected subnets (BGP-17 / REV-2 / CFG-5).
+    /// The neighbor's address as written in the configuration.
+    fn peer_label(&self) -> String {
+        match &self.cfg.peer_interface {
+            Some(ifname) => format!("{}%{ifname}", self.cfg.peer_addr),
+            None => self.cfg.peer_addr.to_string(),
+        }
+    }
+
+    /// Whether one of the interfaces in `up` leads to a directly connected neighbor.
+    fn is_peer_link_up(&self, up: &[InterfaceInfo]) -> bool {
+        up.iter().any(|ifi| match &self.cfg.peer_interface {
+            Some(ifname) => ifi.name == *ifname,
+            None => ifi
+                .addrs
+                .iter()
+                .any(|net| net.contains_ip(self.cfg.peer_addr)),
+        })
+    }
+
     async fn resolve_bgp_nexthop(
         &self,
         ctx: &ProtocolContext,
@@ -1691,6 +1754,15 @@ impl BgpProtocol {
         is_ebgp: bool,
         connected_subnets: Option<&[NetAddr]>,
     ) -> (RouteDest, Option<u32>) {
+        // A link-local address only means something on the link that the neighbor is on.
+        if let (IpAddr::V6(ip), Some(ifname)) = (raw_nh, &self.cfg.peer_interface)
+            && ip.is_unicast_link_local()
+        {
+            return (
+                RouteDest::Unicast(vec![Nexthop::via_dev(raw_nh, ifname.clone())]),
+                None,
+            );
+        }
         let nh_family = match raw_nh {
             IpAddr::V4(_) => AddrFamily::Ipv4,
             IpAddr::V6(_) => AddrFamily::Ipv6,
@@ -2442,17 +2514,18 @@ impl BgpProtocol {
     }
 }
 
-async fn fetch_connected_subnets(ctx: &ProtocolContext) -> Option<Vec<NetAddr>> {
-    match ctx.kernel.list_interfaces().await {
-        Ok(ifaces) if !ifaces.is_empty() => Some(
-            ifaces
-                .into_iter()
-                .filter(|ifi| ifi.up)
-                .flat_map(|ifi| ifi.addrs.into_iter())
-                .collect(),
-        ),
-        _ => None,
+/// The interfaces that are up; `None` if the kernel does not tell.
+async fn fetch_up_interfaces(ctx: &ProtocolContext) -> Option<Vec<InterfaceInfo>> {
+    let mut ifaces = ctx.kernel.list_interfaces().await.ok()?;
+    if ifaces.is_empty() {
+        return None;
     }
+    ifaces.retain(|ifi| ifi.up);
+    Some(ifaces)
+}
+
+fn subnets_of(ifaces: Vec<InterfaceInfo>) -> Vec<NetAddr> {
+    ifaces.into_iter().flat_map(|ifi| ifi.addrs).collect()
 }
 
 fn best_route_in_map(paths: &HashMap<Option<RouteSourceId>, OutRoute>) -> Option<OutRoute> {
@@ -2602,11 +2675,15 @@ impl Protocol for BgpProtocol {
         debug!(protocol = %self.cfg.name, state = %BgpFsmState::Idle, "BGP FSM initialized");
 
         let mut passive_sub = if let Some(addr) = self.cfg.listen_addr {
-            match PassivePeerSubscription::register(addr, self.cfg.peer_addr, self.cfg.peer_range)
-                .await
+            match PassivePeerSubscription::register(
+                addr,
+                (self.cfg.peer_addr, self.cfg.peer_interface.clone()),
+                self.cfg.peer_range,
+            )
+            .await
             {
                 Ok(sub) => {
-                    info!(protocol = %self.cfg.name, %addr, peer = %self.cfg.peer_addr, range = ?self.cfg.peer_range, "BGP registered on shared passive listener");
+                    info!(protocol = %self.cfg.name, %addr, peer = %self.peer_label(), range = ?self.cfg.peer_range, "BGP registered on shared passive listener");
                     Some(sub)
                 }
                 Err(err) => {
@@ -2618,7 +2695,6 @@ impl Protocol for BgpProtocol {
             None
         };
 
-        let peer_sock = SocketAddr::new(self.cfg.peer_addr, self.cfg.peer_port);
         let desired_ttl = if self.cfg.ttl_security {
             Some(255u8)
         } else if let Some(hops) = self.cfg.multihop {
@@ -2696,12 +2772,14 @@ impl Protocol for BgpProtocol {
                     && outgoing.is_none()
                     && incoming.is_none()
                 {
+                    let peer = (self.cfg.peer_addr, self.cfg.peer_port);
+                    let interface = self.cfg.peer_interface.clone();
                     let local_addr = self.cfg.local_addr;
                     dialing = Some(Box::pin(async move {
                         tokio::time::sleep_until(next_dial).await;
                         tokio::time::timeout(
                             HANDSHAKE_TIMEOUT,
-                            dial_bgp_tcp(peer_sock, local_addr, desired_ttl),
+                            dial_bgp_tcp(peer, interface, local_addr, desired_ttl),
                         )
                         .await
                         .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
@@ -2794,7 +2872,7 @@ impl Protocol for BgpProtocol {
                                     class: ProtoClass::Bgp,
                                     table: self.cfg.table.clone(),
                                     state: ProtoState::Start,
-                                    info: format!("{fsm_state}{gr_tag} peer={} AS{}", self.cfg.peer_addr, self.cfg.peer_as),
+                                    info: format!("{fsm_state}{gr_tag} peer={} AS{}", self.peer_label(), self.cfg.peer_as),
                                     since,
                                 });
                             }
@@ -2811,7 +2889,7 @@ impl Protocol for BgpProtocol {
                         match started {
                             Ok(hs) => outgoing = Some(hs),
                             Err(err) => {
-                                debug!(protocol = %self.cfg.name, %peer_sock, error = %err, delay_secs = retry_delay.as_secs(), "BGP connect failed, retrying with backoff");
+                                debug!(protocol = %self.cfg.name, peer = %self.peer_label(), error = %err, delay_secs = retry_delay.as_secs(), "BGP connect failed, retrying with backoff");
                                 next_dial = tokio::time::Instant::now() + retry_delay;
                                 retry_delay = (retry_delay * 2).min(MAX_CONNECT_RETRY);
                             }
@@ -3003,7 +3081,7 @@ impl Protocol for BgpProtocol {
             // REV-2: Cache OS connected subnets once per session and refresh only on interface events
             let mut connected_subnets: Option<Vec<NetAddr>> =
                 if session_is_ebgp && self.cfg.multihop.is_none() {
-                    fetch_connected_subnets(&ctx).await
+                    fetch_up_interfaces(&ctx).await.map(subnets_of)
                 } else {
                     None
                 };
@@ -3807,18 +3885,14 @@ impl Protocol for BgpProtocol {
                         // BGP-16 / REV-2: Refresh cached connected subnets on OS interface events and
                         // tear down direct eBGP immediately when the peering interface goes down.
                         if iface_ev.is_some() {
-                            connected_subnets = fetch_connected_subnets(&ctx).await;
-                            if !self.cfg.peer_addr.is_loopback()
-                                && let Some(ref subnets) = connected_subnets
-                            {
-                                let peer_reachable = subnets
-                                    .iter()
-                                    .any(|net| net.contains_ip(self.cfg.peer_addr));
-                                if !peer_reachable {
-                                    warn!(protocol = %self.cfg.name, peer = %self.cfg.peer_addr, "BGP-16: peering interface went down -> tearing down direct eBGP session immediately");
-                                    clean_shutdown = true;
-                                    break;
-                                }
+                            let up = fetch_up_interfaces(&ctx).await;
+                            let peer_reachable = self.cfg.peer_addr.is_loopback()
+                                || up.as_ref().is_none_or(|up| self.is_peer_link_up(up));
+                            connected_subnets = up.map(subnets_of);
+                            if !peer_reachable {
+                                warn!(protocol = %self.cfg.name, peer = %self.cfg.peer_addr, "BGP-16: peering interface went down -> tearing down direct eBGP session immediately");
+                                clean_shutdown = true;
+                                break;
                             }
                         } else {
                             iface_events = None;
@@ -4412,5 +4486,38 @@ mod tx_queue_tests {
         assert_eq!(batch.len(), 46);
         assert_eq!(q.queued_bytes(), 0);
         assert!(q.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    fn scoped(ip: &str, scope: u32) -> SocketAddr {
+        SocketAddrV6::new(ip.parse().unwrap(), 9, 0, scope).into()
+    }
+
+    #[test]
+    fn neighbors_with_the_same_link_local_address_are_told_apart_by_interface() {
+        let ip: IpAddr = "fe80::1".parse().unwrap();
+        let lo = interface_index("lo").unwrap();
+        let from = |scope| scoped("fe80::1", scope);
+        let (on_lo, _rx1) = mpsc::channel(1);
+        let (elsewhere, _rx2) = mpsc::channel(1);
+        let mut reg = SharedListenerRegistry {
+            peers: HashMap::from([
+                ((ip, Some("lo".into())), (1, on_lo.clone())),
+                ((ip, Some("no-such-link".into())), (2, elsewhere)),
+            ]),
+            ranges: Vec::new(),
+        };
+        assert!(reg.find(from(lo)).unwrap().same_channel(&on_lo));
+        assert!(reg.find(from(lo + 1)).is_none());
+
+        // Without an interface, the neighbor may be on any that no other one claims.
+        let (anywhere, _rx3) = mpsc::channel(1);
+        reg.peers.insert((ip, None), (3, anywhere.clone()));
+        assert!(reg.find(from(lo)).unwrap().same_channel(&on_lo));
+        assert!(reg.find(from(lo + 1)).unwrap().same_channel(&anywhere));
     }
 }

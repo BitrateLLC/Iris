@@ -1769,7 +1769,13 @@ fn decode_mp_reach(data: &[u8], opts: BgpCodecOpts) -> Result<PathAttribute, Bgp
             let mut ll = [0u8; 16];
             global.copy_from_slice(&nh_slice[0..16]);
             ll.copy_from_slice(&nh_slice[16..32]);
-            (IpAddr::V6(Ipv6Addr::from(global)), Some(Ipv6Addr::from(ll)))
+            let (global, ll) = (Ipv6Addr::from(global), Ipv6Addr::from(ll));
+            // BIRD sends this if it only has a link-local address.
+            if global.is_unspecified() && ll.is_unicast_link_local() {
+                (IpAddr::V6(ll), None)
+            } else {
+                (IpAddr::V6(global), Some(ll))
+            }
         }
         _ => {
             return Err(BgpCodecError::Malformed(format!(
@@ -2056,6 +2062,21 @@ mod tests {
         let raw = encode_message(&upd, true).unwrap();
         let decoded = decode_body(raw[18], &raw[19..], true).unwrap();
         assert_eq!(upd, decoded);
+    }
+
+    #[test]
+    fn link_local_nexthop_replaces_an_unspecified_global_one() {
+        // IPv4 unicast, 32-byte next hop `::` and `fe80::1`, reserved byte, 10.0.0.0/8
+        let mut data = vec![0, 1, 1, 32];
+        data.extend(Ipv6Addr::UNSPECIFIED.octets());
+        data.extend("fe80::1".parse::<Ipv6Addr>().unwrap().octets());
+        data.extend([0, 8, 10]);
+        let decoded = decode_mp_reach(&data, BgpCodecOpts::new(true, false)).unwrap();
+        assert!(matches!(
+            decoded,
+            PathAttribute::MpReachNlri { nexthop, nexthop_ll: None, .. }
+                if nexthop.to_string() == "fe80::1"
+        ));
     }
 
     #[test]
