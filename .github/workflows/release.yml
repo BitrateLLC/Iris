@@ -18,13 +18,15 @@ env:
 
 jobs:
   test:
-    name: Test Workspace (21 crates)
+    name: Clippy, Tests & Pure-Rust Check
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable
+      - name: Install Rust stable with clippy
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: actions/cache@v4
@@ -38,8 +40,8 @@ jobs:
           restore-keys: |
             iris-test-${{ runner.os }}-
 
-      - name: Check all workspace targets (-D warnings)
-        run: cargo check --workspace --all-targets
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run full workspace test suite
         run: cargo test --workspace
