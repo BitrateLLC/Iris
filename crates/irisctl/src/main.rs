@@ -527,6 +527,31 @@ fn print_route_details(r: &RouteEntry) {
     }
 }
 
+/// Lays rows out in columns as wide as their longest cell.
+fn format_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String {
+    let header = header.map(str::to_string);
+    let mut widths = [0; N];
+    for row in std::iter::once(&header).chain(rows) {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in std::iter::once(&header).chain(rows) {
+        let mut line = String::new();
+        for (cell, width) in row.iter().zip(widths) {
+            line.push_str(&format!("{cell:<width$}  "));
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn print_table<const N: usize>(header: [&str; N], rows: impl Iterator<Item = [String; N]>) {
+    print!("{}", format_table(header, &rows.collect::<Vec<_>>()));
+}
+
 fn print_response(resp: RpcResponse, show_all: bool) {
     match resp {
         RpcResponse::Status(s) => {
@@ -534,97 +559,96 @@ fn print_response(resp: RpcResponse, show_all: bool) {
             println!("Router ID: {}", s.router_id);
             println!("Uptime:    {}", format_elapsed(s.started_at));
         }
-        RpcResponse::Protocols(protos) => {
-            println!(
-                "{:<16} {:<10} {:<18} {:<8} {:<10} Info",
-                "Name", "Proto", "Table", "State", "Since"
-            );
-            for p in protos {
-                println!(
-                    "{:<16} {:<10} {:<18} {:<8} {:<10} {}",
+        RpcResponse::Protocols(protos) => print_table(
+            ["Name", "Proto", "Table", "State", "Since", "Info"],
+            protos.into_iter().map(|p| {
+                [
                     p.name,
-                    p.class,
+                    p.class.to_string(),
                     p.table,
-                    p.state,
+                    p.state.to_string(),
                     format_elapsed(p.since),
-                    p.info
-                );
-            }
-        }
-        RpcResponse::Tables(tables) => {
-            println!(
-                "{:<14} {:<8} {:<10} {:<8} {:<10} {:<12} HostCache",
-                "Table", "Family", "Prefixes", "Routes", "Channels", "SharedAttrs"
-            );
-            for t in tables {
-                println!(
-                    "{:<14} {:<8} {:<10} {:<8} {:<10} {:<12} {}",
+                    p.info,
+                ]
+            }),
+        ),
+        RpcResponse::Tables(tables) => print_table(
+            [
+                "Table",
+                "Family",
+                "Prefixes",
+                "Routes",
+                "Channels",
+                "SharedAttrs",
+                "HostCache",
+            ],
+            tables.into_iter().map(|t| {
+                [
                     t.name,
-                    t.family,
-                    t.prefix_count,
-                    t.route_count,
-                    t.channel_count,
-                    t.interned_attrs,
-                    t.hostcache_entries
-                );
-            }
-        }
-        RpcResponse::Interfaces(ifaces) => {
-            println!("{:<16} {:<6} {:<6} Addresses", "Interface", "State", "MTU");
-            for iface in ifaces {
-                let state = if iface.up { "UP" } else { "DOWN" };
+                    t.family.to_string(),
+                    t.prefix_count.to_string(),
+                    t.route_count.to_string(),
+                    t.channel_count.to_string(),
+                    t.interned_attrs.to_string(),
+                    t.hostcache_entries.to_string(),
+                ]
+            }),
+        ),
+        RpcResponse::Interfaces(ifaces) => print_table(
+            ["Interface", "State", "MTU", "Addresses"],
+            ifaces.into_iter().map(|iface| {
                 let addrs: Vec<String> = iface.addrs.iter().map(ToString::to_string).collect();
-                println!(
-                    "{:<16} {:<6} {:<6} {}",
+                [
                     iface.name,
-                    state,
-                    iface.mtu,
+                    if iface.up { "UP" } else { "DOWN" }.to_string(),
+                    iface.mtu.to_string(),
                     if addrs.is_empty() {
                         "(none)".to_string()
                     } else {
                         addrs.join(", ")
-                    }
-                );
-            }
-        }
-        RpcResponse::BfdSessions(sessions) => {
-            println!(
-                "{:<22} {:<10} {:<10} {:<10} {:<10} {:<6} Mode",
-                "Peer", "State", "LocalDisc", "RemoteDisc", "Tx/Rx(ms)", "Mult"
-            );
-            for s in sessions {
-                let mode = if s.dynamic { "dynamic" } else { "static" };
-                println!(
-                    "{:<22} {:<10} {:<10} {:<10} {:<10} {:<6} {}",
-                    s.peer,
-                    s.state,
-                    s.local_disc,
-                    s.remote_disc,
+                    },
+                ]
+            }),
+        ),
+        RpcResponse::BfdSessions(sessions) => print_table(
+            [
+                "Peer",
+                "State",
+                "LocalDisc",
+                "RemoteDisc",
+                "Tx/Rx(ms)",
+                "Mult",
+                "Mode",
+            ],
+            sessions.into_iter().map(|s| {
+                [
+                    s.peer.to_string(),
+                    s.state.to_string(),
+                    s.local_disc.to_string(),
+                    s.remote_disc.to_string(),
                     format!("{}/{}", s.min_tx_ms, s.min_rx_ms),
-                    s.multiplier,
-                    mode
-                );
-            }
-        }
-        RpcResponse::Damping(routes) => {
-            println!(
-                "{:<16} {:<24} {:<8} {:<8} {:<6} {:<15} Reuse in",
-                "Protocol", "Prefix", "Path ID", "Penalty", "Flaps", "State"
-            );
-            for r in routes {
-                println!(
-                    "{:<16} {:<24} {:<8} {:<8} {:<6} {:<15} {}",
+                    s.multiplier.to_string(),
+                    if s.dynamic { "dynamic" } else { "static" }.to_string(),
+                ]
+            }),
+        ),
+        RpcResponse::Damping(routes) => print_table(
+            [
+                "Protocol", "Prefix", "Path ID", "Penalty", "Flaps", "State", "Reuse in",
+            ],
+            routes.into_iter().map(|r| {
+                [
                     r.protocol,
                     r.prefix.to_string(),
-                    r.path_id,
-                    r.penalty,
-                    r.flaps,
-                    r.state,
+                    r.path_id.to_string(),
+                    r.penalty.to_string(),
+                    r.flaps.to_string(),
+                    r.state.to_string(),
                     r.reuse_in_secs
                         .map_or_else(|| "-".into(), |s| format!("{}m{:02}s", s / 60, s % 60)),
-                );
-            }
-        }
+                ]
+            }),
+        ),
         RpcResponse::Memory(m) => {
             println!("Iris daemon summary:");
             println!("  Routing tables:    {}", m.tables);
@@ -643,6 +667,18 @@ fn print_response(resp: RpcResponse, show_all: bool) {
                     println!("  (empty)");
                     continue;
                 }
+                let tag = |r: &RouteEntry| {
+                    let flag = match (r.flags.filtered, r.flags.stale) {
+                        (true, _) => " [filtered]",
+                        (false, true) => " [stale]",
+                        (false, false) => "",
+                    };
+                    format!("[{} pref={}{flag}]", r.source, r.attrs.preference)
+                };
+                let pfx_width = entries.iter().map(|pr| pr.prefix.to_string().len()).max();
+                let pfx_width = pfx_width.unwrap_or(0);
+                let tag_width = entries.iter().flat_map(|pr| &pr.routes);
+                let tag_width = tag_width.map(|r| tag(r).len()).max().unwrap_or(0);
                 for pr in entries {
                     for (idx, r) in pr.routes.iter().enumerate() {
                         let best_mark = if idx == 0 && r.is_valid() { "*" } else { " " };
@@ -651,14 +687,10 @@ fn print_response(resp: RpcResponse, show_all: bool) {
                         } else {
                             String::new()
                         };
-                        let flag_tag = match (r.flags.filtered, r.flags.stale) {
-                            (true, _) => " [filtered]",
-                            (false, true) => " [stale]",
-                            (false, false) => "",
-                        };
                         println!(
-                            "  {:<22} {:<1} [{} pref={}{}] {}",
-                            pfx_col, best_mark, r.source, r.attrs.preference, flag_tag, r.attrs.dest
+                            "  {pfx_col:<pfx_width$} {best_mark} {:<tag_width$} {}",
+                            tag(r),
+                            r.attrs.dest
                         );
                         if show_all {
                             print_route_details(r);
@@ -697,12 +729,16 @@ fn print_response(resp: RpcResponse, show_all: bool) {
                     .unwrap_or_else(|| "n/a".to_string())
             );
         }
-        RpcResponse::Roa(roas) => {
-            println!("{:<26} {:<10} OriginASN", "Prefix", "MaxLen");
-            for r in roas {
-                println!("{:<26} {:<10} AS{}", r.prefix, r.max_len, r.asn);
-            }
-        }
+        RpcResponse::Roa(roas) => print_table(
+            ["Prefix", "MaxLen", "OriginASN"],
+            roas.into_iter().map(|r| {
+                [
+                    r.prefix.to_string(),
+                    r.max_len.to_string(),
+                    format!("AS{}", r.asn),
+                ]
+            }),
+        ),
         RpcResponse::RoaCheck {
             prefix,
             asn,
@@ -722,6 +758,21 @@ fn print_response(resp: RpcResponse, show_all: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_columns_fit_their_longest_cell() {
+        let rows = [
+            ["a-rather-long-protocol-name", "bgp", "up"],
+            ["k4", "kernel", ""],
+        ]
+        .map(|row| row.map(str::to_string));
+        assert_eq!(
+            format_table(["Name", "Proto", "Info"], &rows),
+            "Name                         Proto   Info\n\
+             a-rather-long-protocol-name  bgp     up\n\
+             k4                           kernel\n"
+        );
+    }
 
     #[test]
     fn repl_parses_route_prefix_all_and_lifecycle_commands() {
