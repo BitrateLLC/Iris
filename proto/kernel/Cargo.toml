@@ -1,5 +1,5 @@
 [package]
-name = "iris-proto-kernel"
+name = "iris-kernel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

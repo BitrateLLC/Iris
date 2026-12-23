@@ -1,5 +1,5 @@
 [package]
-name = "iris-proto-static"
+name = "iris-static"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

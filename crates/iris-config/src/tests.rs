@@ -32,7 +32,8 @@ bgp up {
     neighbor 192.0.2.2 port 1790 as 65002;
     listen 192.0.2.1 port 1179; passive; hold-time 30; multihop 3; ttl-security; role rs-client;
     rr-cluster-id 1.2.3.4; enforce-first-as; allow-local-as 2; graceful-restart off;
-    graceful-restart-time 60; graceful-shutdown; honor-graceful-shutdown; bfd; rpki-reload;
+    graceful-restart-time 60; graceful-shutdown; honor-graceful-shutdown; honor-blackhole; bfd; rpki-reload;
+    damping { suppress 5000; reuse 700; half-life 10m; max-suppress-time 40m; monitor-only; }
     extended-next-hop;
     ipv4 {
         preference 120; next-hop-self; next-hop-keep; igp-table cust4; add-paths both;
@@ -40,13 +41,15 @@ bgp up {
     }
     ipv6 {
         preference 90; next-hop-address 2001:db8::1; igp-table master6; add-paths rx;
+        orf-send ::/0 max 48; orf-send 2001:db8::/32;
         import-limit 5 action warn; import filter { if net.len > 48 then reject; accept; } export none;
     }
 }
 bgp dyn {
     local as 1;//no space before this comment
     neighbor range 192.0.2.0/24; rs-client; rr-client; graceful-restart aware;
-    ipv6 { import none; export none; } ipv4 { import none; export none; }
+    graceful-notification;
+    ipv6 { import none; export none; orf-receive; } ipv4 { import none; export none; }
 }
 ospf o2 {
     transport raw 10.0.0.1 interface eth0; area 1; stub-area; default-cost 25; hello-interval 5;
@@ -59,11 +62,16 @@ ospf o3 { version 3; transport udp fe80::1%2 port 10089; area 0; dead-interval 9
 bfd b { listen :: port 3785; neighbor 10.0.0.2 { min-tx 300ms; min-rx 1s; multiplier 5; } }
 rpki r { server 192.0.2.9; refresh 60; retry 10; roa 203.0.113.0/24 as 0; roa 10.0.0.0/8 max 24 as 1; }
 mrt m { table cust4; file "/tmp/%Y.mrt"; interval 1h; local-as 1; }
-bmp t { table master4; collector 192.0.2.9 port 11019; system-name "core 1"; local-as 1; }
+bmp t { table master4; collector 192.0.2.9 port 11019; system-name "core 1"; local-as 1; loc-rib; }
 aggregate a {
     local-as 1; summary 10.0.0.0/8 { preference 5; as-set; summary-only; min-contributors 2; }
     ipv4 { preference 191; import all; export all; }
 }
+vrrp v4 {
+    interface eth0.10; vrid 5; address 10.0.0.1 10.0.0.2; address 10.0.0.3; priority 255;
+    interval 2s; preempt off; version 2;
+}
+vrrp v6 { interface eth0.10; vrid 5; address 2001:db8::1; interval 250ms; }
 babel l {
     listen ::; hello-interval 2; update-interval 8;
     neighbor fe80::2%3 port 7000 { gateway 10.0.0.9; interface eth0; rx-cost 5; }
@@ -74,7 +82,7 @@ babel l {
 #[test]
 fn every_option_survives_being_written_out_and_read_back() {
     let cfg = IrisConfig::from_text(FULL).unwrap();
-    assert_eq!(cfg.protocols.len(), 14);
+    assert_eq!(cfg.protocols.len(), 16);
     let text = emit::emit(&cfg);
     let again = IrisConfig::from_text(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
     assert_eq!(convert::differences(&cfg, &again), [""; 0], "{text}");
@@ -124,7 +132,27 @@ fn errors_name_the_line_and_the_problem() {
         ),
         (bgp("hold-time 99999; ipv4;"), 4, "`99999` is not"),
         (bgp("hold-time 2; ipv4;"), 2, "RFC 4271"),
+        (bgp("damping; ipv4;"), 2, "only works with eBGP"),
+        (
+            "bgp x { local as 1; neighbor 10.0.0.2 as 2; ipv4 { import all; export none; }\n\
+             damping { suppress 12001; } }"
+                .into(),
+            2,
+            "`suppress` can be at most 12000",
+        ),
         (bgp("passive;"), 2, "needs an `ipv4` or `ipv6` block"),
+        (
+            "vrrp x { interface eth0; vrid 1; address 10.0.0.1 2001:db8::1; }".into(),
+            2,
+            "a `vrrp` block for each family",
+        ),
+        (
+            "vrrp x { interface eth0; vrid 1; address 10.0.0.1; }\n\
+             vrrp y { interface eth0; vrid 1; address 10.0.0.2; }"
+                .into(),
+            2,
+            "same interface, vrid and family",
+        ),
         (bgp("ipv4 {\nimport filter nope; }"), 5, "no filter `nope`"),
         (bgp("ipv4 {\nimport where\nbogus = 1; }"), 6, "bogus"),
         (

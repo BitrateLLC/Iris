@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -14,7 +14,9 @@ use iris_rib::{
     TableStats, spawn_routing_table,
 };
 use iris_sys::KernelBackend;
-use iris_types::{AddrFamily, InterfaceInfo, NetAddr, ProtoClass, RoaTable, RouteEntry};
+use iris_types::{
+    AddrFamily, DampingConfig, InterfaceInfo, NetAddr, ProtoClass, RoaTable, RouteEntry,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
@@ -129,7 +131,7 @@ impl TableRegistry {
     }
 }
 
-/// Shared BFD liveness event published by `iris-proto-bfd` and subscribed to by BGP/OSPF.
+/// Shared BFD liveness event published by `iris-bfd` and subscribed to by BGP/OSPF.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BfdEvent {
     pub peer: IpAddr,
@@ -276,7 +278,7 @@ pub struct BgpSessionInfo {
     pub recv_open: Vec<u8>,
 }
 
-/// BGP session lifecycle event published by `iris-proto-bgp` and consumed by `iris-proto-bmp`.
+/// BGP session lifecycle event published by `iris-bgp` and consumed by `iris-bmp`.
 #[derive(Debug, Clone)]
 pub enum BgpSessionEvent {
     Up(BgpSessionInfo),
@@ -353,6 +355,77 @@ impl BgpSessionRegistry {
     }
 }
 
+/// How route flap damping treats a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DampingState {
+    /// Flapped recently, but still in use.
+    Watched,
+    Suppressed,
+    /// Would be suppressed without `monitor-only`.
+    WouldSuppress,
+}
+
+impl std::fmt::Display for DampingState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(match self {
+            Self::Watched => "watched",
+            Self::Suppressed => "suppressed",
+            Self::WouldSuppress => "would suppress",
+        })
+    }
+}
+
+/// A path that flapped recently (for `irisctl show damping`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DampedRoute {
+    pub protocol: String,
+    pub prefix: NetAddr,
+    pub path_id: u32,
+    pub penalty: u32,
+    pub flaps: u32,
+    pub state: DampingState,
+    pub reuse_in_secs: Option<u64>,
+}
+
+/// Flap history of a running protocol.
+pub trait DampingSource: Send + Sync {
+    fn damped_routes(&self) -> Vec<DampedRoute>;
+    /// Applies new parameters, or turns damping off, without touching the session.
+    fn configure(&self, cfg: Option<DampingConfig>);
+}
+
+/// The protocols that do route flap damping. Each entry lasts as long as its protocol runs.
+#[derive(Clone, Default)]
+pub struct DampingRegistry {
+    sources: Arc<StdMutex<BTreeMap<String, Weak<dyn DampingSource>>>>,
+}
+
+impl DampingRegistry {
+    pub fn register(&self, protocol: &str, source: Weak<dyn DampingSource>) {
+        let mut sources = self.sources.lock().expect("damping lock poisoned");
+        sources.retain(|_, s| s.strong_count() > 0);
+        sources.insert(protocol.to_string(), source);
+    }
+
+    pub fn list(&self) -> Vec<DampedRoute> {
+        let sources: Vec<_> = {
+            let sources = self.sources.lock().expect("damping lock poisoned");
+            sources.values().filter_map(Weak::upgrade).collect()
+        };
+        sources.iter().flat_map(|s| s.damped_routes()).collect()
+    }
+
+    /// Returns false if the protocol is not running.
+    pub fn configure(&self, protocol: &str, cfg: Option<DampingConfig>) -> bool {
+        let source = {
+            let sources = self.sources.lock().expect("damping lock poisoned");
+            sources.get(protocol).and_then(Weak::upgrade)
+        };
+        source.map(|s| s.configure(cfg)).is_some()
+    }
+}
+
 /// Runtime context provided to every protocol instance on startup.
 pub struct ProtocolContext {
     pub router_id: Ipv4Addr,
@@ -362,11 +435,12 @@ pub struct ProtocolContext {
     pub roa_table: RoaTable,
     pub bfd: BfdRegistry,
     pub bgp_sessions: BgpSessionRegistry,
+    pub damping: DampingRegistry,
     pub kernel: Arc<dyn KernelBackend>,
     pub cancel: CancellationToken,
 }
 
-/// Trait implemented by every routing protocol crate (`iris-proto-*`).
+/// Trait implemented by every routing protocol crate under `proto/`.
 /// Analogous to BIRD's `struct protocol`.
 #[async_trait]
 pub trait Protocol: Send + 'static {
@@ -407,6 +481,7 @@ pub struct IrisDaemon {
     roa_table: RoaTable,
     bfd: BfdRegistry,
     bgp_sessions: BgpSessionRegistry,
+    damping: DampingRegistry,
     kernel: Arc<dyn KernelBackend>,
     cancel: CancellationToken,
     tables: TableRegistry,
@@ -422,6 +497,7 @@ impl IrisDaemon {
             roa_table: RoaTable::new(),
             bfd: BfdRegistry::new(),
             bgp_sessions: BgpSessionRegistry::new(),
+            damping: DampingRegistry::default(),
             kernel,
             cancel: CancellationToken::new(),
             tables: TableRegistry::new(),
@@ -431,6 +507,10 @@ impl IrisDaemon {
 
     pub fn bfd(&self) -> BfdRegistry {
         self.bfd.clone()
+    }
+
+    pub fn damping(&self) -> &DampingRegistry {
+        &self.damping
     }
 
     pub fn bgp_sessions(&self) -> BgpSessionRegistry {
@@ -585,6 +665,7 @@ impl IrisDaemon {
             roa_table: self.roa_table.clone(),
             bfd: self.bfd.clone(),
             bgp_sessions: self.bgp_sessions.clone(),
+            damping: self.damping.clone(),
             kernel: Arc::clone(&self.kernel),
             cancel: proto_cancel.clone(),
         };

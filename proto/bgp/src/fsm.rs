@@ -7,7 +7,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
@@ -20,9 +20,10 @@ use iris_rib::{
     TableChangeEvent,
 };
 use iris_types::{
-    AddrFamily, AsPathSegment, BgpRole, ExtAttrKey, ExtAttrValue, GracefulRestart, NetAddr, Nexthop, ProtoClass,
-    RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId, as_path_first_as, as_path_len,
-    as_path_prepend,
+    AddrFamily, AsPathSegment, BgpRole, DampingConfig, ExtAttrKey, ExtAttrValue, GracefulRestart,
+    NetAddr, Nexthop, OrfConfig, ProtoClass, RoaStatus, RoaTable, RouteAttrs, RouteDest, RouteEntry,
+    RouteSource, RouteSourceId, as_path_first_as, as_path_len, as_path_origin_as, as_path_prepend,
+    ext_comm_validation_state,
 };
 use socket2::SockRef;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -31,17 +32,19 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::damping::{ATTRIBUTE_CHANGE, Damper, WITHDRAWAL};
+use crate::orf::{self, PrefixOrf};
 use crate::packet::{
     ADD_PATH_RX, ADD_PATH_TX, AFI_IPV4, AFI_IPV6, AS_TRANS, ATTR_AGGREGATOR, ATTR_AS_PATH,
     ATTR_AS4_AGGREGATOR, ATTR_AS4_PATH, ATTR_ATOMIC_AGGREGATE, ATTR_CLUSTER_LIST, ATTR_COMMUNITIES,
     ATTR_EXT_COMMUNITIES, ATTR_FLAG_OPTIONAL, ATTR_FLAG_PARTIAL, ATTR_FLAG_TRANSITIVE,
     ATTR_LARGE_COMMUNITIES, ATTR_LOCAL_PREF, ATTR_MED, ATTR_MP_REACH_NLRI, ATTR_MP_UNREACH_NLRI,
     ATTR_NEXT_HOP, ATTR_ORIGIN, ATTR_ORIGINATOR_ID, ATTR_OTC, BGP_VERSION, BgpCapability,
-    BgpCodecError, BgpCodecOpts, BgpMessage, BgpOrigin, COMM_GRACEFUL_SHUTDOWN, COMM_NO_ADVERTISE,
-    COMM_NO_EXPORT,
-    COMM_NO_EXPORT_SUBCONFED, NotificationMessage, OpenMessage, PathAttribute, RR_SUBTYPE_BORR,
-    RR_SUBTYPE_EORR, RR_SUBTYPE_NORMAL, SAFI_UNICAST, UpdateMessage, pack_announce_updates,
-    pack_withdraw_updates, read_message_opts, write_message,
+    BgpCodecError, BgpCodecOpts, BgpMessage, BgpOrigin, CEASE_BFD_DOWN, COMM_BLACKHOLE,
+    COMM_GRACEFUL_SHUTDOWN, COMM_NO_ADVERTISE, COMM_NO_EXPORT, COMM_NO_EXPORT_SUBCONFED,
+    NOTIFY_CEASE, NotificationMessage, ORF_RECEIVE, ORF_SEND, OpenMessage, PathAttribute,
+    RR_SUBTYPE_BORR, RR_SUBTYPE_EORR, RR_SUBTYPE_NORMAL, SAFI_UNICAST, UpdateMessage,
+    pack_announce_updates, pack_withdraw_updates, read_message_opts, write_message,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +100,16 @@ pub struct BgpPeerConfig {
     pub gr_time: u16,
     pub bfd: bool,
     pub rpki_reload: bool,
+    /// RFC 8538: handle NOTIFICATION messages like a restart (needs `graceful_restart`).
+    pub graceful_notification: bool,
+    /// RFC 7999: discard traffic to prefixes that the neighbor tags with BLACKHOLE.
+    pub honor_blackhole: bool,
+    /// RFC 8097: tell iBGP neighbors the origin validation state of routes.
+    pub send_validation_state: bool,
+    pub orf: OrfConfig,
+    pub secondary_orf: OrfConfig,
+    /// Route flap damping (eBGP only).
+    pub damping: Option<DampingConfig>,
     pub keep_filtered: bool,
     pub add_path_rx: bool,
     pub add_path_tx: bool,
@@ -823,11 +836,66 @@ fn has_4byte_asn(segments: &[AsPathSegment]) -> bool {
         .any(|seg| seg.asns().iter().any(|&asn| asn > u32::from(u16::MAX)))
 }
 
+/// A route as it is sent to the neighbor.
+#[derive(Debug, Clone, PartialEq)]
+struct OutRoute {
+    /// Exactly as the table has it, which also shares the attributes with the table.
+    entry: RouteEntry,
+    /// The validation state to send in place of the one in the attributes, if any.
+    validation_state: Option<RoaStatus>,
+}
+
+impl OutRoute {
+    /// Whether the neighbor would notice no difference.
+    fn same_as(&self, other: &Self) -> bool {
+        self.entry.source == other.entry.source
+            && self.entry.attrs == other.entry.attrs
+            && self.validation_state == other.validation_state
+    }
+}
+
+/// `prefix -> (optional source -> route)`, see `BgpProtocol::run`.
+type AdjRibOut = HashMap<NetAddr, HashMap<Option<RouteSourceId>, OutRoute>>;
+
+fn orf_flags(cfg: &OrfConfig) -> u8 {
+    let receive = if cfg.receive { ORF_RECEIVE } else { 0 };
+    let send = if cfg.send.is_empty() { 0 } else { ORF_SEND };
+    receive | send
+}
+
+fn orf_permits(orfs: &HashMap<u16, PrefixOrf>, prefix: NetAddr) -> bool {
+    orfs.get(&afi_of(prefix)).is_none_or(|orf| orf.permits(prefix))
+}
+
+fn afi_of(prefix: NetAddr) -> u16 {
+    match prefix {
+        NetAddr::V4(_) => AFI_IPV4,
+        NetAddr::V6(_) => AFI_IPV6,
+    }
+}
+
+/// The type of the RFC 8097 extended community, which all its values share.
+fn is_validation_state(community: u64) -> bool {
+    community >> 48 == 0x4300
+}
+
+/// RFC 8097 §2: only the highest state counts, unknown ones and those from other networks do not.
+fn sanitize_validation_state(communities: &mut Vec<u64>, is_ebgp: bool) {
+    let state = communities
+        .extract_if(.., |c| is_validation_state(*c))
+        .map(|c| c as u8)
+        .filter(|&state| !is_ebgp && state <= 2)
+        .max();
+    communities.extend(state.map(|s| 0x4300 << 48 | u64::from(s)));
+}
+
 /// Stored Adj-RIB-In entry retaining the raw BGP NEXT_HOP IP for reactive IGP NHU re-resolution.
 #[derive(Debug, Clone)]
 struct ImportedBgpRoute {
     raw_nexthop: IpAddr,
     base_entry: RouteEntry,
+    /// Not announced again since the peer began an enhanced route refresh (RFC 7313).
+    refresh_pending: bool,
 }
 
 pub struct BgpProtocol {
@@ -1008,7 +1076,8 @@ impl BgpProtocol {
         *slot = None;
     }
 
-    fn build_open(&self, router_id: Ipv4Addr) -> BgpMessage {
+    /// `forwarding`: an earlier session was lost, but this router kept forwarding all along.
+    fn build_open(&self, router_id: Ipv4Addr, forwarding: bool) -> BgpMessage {
         let my_as_16 = u16::try_from(self.cfg.local_as).unwrap_or(AS_TRANS);
         let mut caps = vec![
             BgpCapability::Multiprotocol {
@@ -1028,13 +1097,14 @@ impl BgpProtocol {
         if self.cfg.graceful_restart != GracefulRestart::Off {
             let mut afis = Vec::new();
             if self.cfg.graceful_restart == GracefulRestart::On {
-                afis.push((self.afi(), SAFI_UNICAST, false));
+                afis.push((self.afi(), SAFI_UNICAST, forwarding));
                 if let Some(sec_afi) = self.secondary_afi() {
-                    afis.push((sec_afi, SAFI_UNICAST, false));
+                    afis.push((sec_afi, SAFI_UNICAST, forwarding));
                 }
             }
             caps.push(BgpCapability::GracefulRestart {
                 restart_time: self.cfg.gr_time,
+                notification: self.cfg.graceful_notification,
                 // RFC 4724: Forwarding State bit MUST be 0 on cold start (process restart without kernel persistence)
                 afis,
             });
@@ -1075,6 +1145,14 @@ impl BgpProtocol {
         if let Some(role) = self.cfg.local_role {
             caps.push(BgpCapability::Role(role));
         }
+        let orf: Vec<_> = self
+            .orf_configs()
+            .map(|(afi, c)| (afi, SAFI_UNICAST, orf_flags(c)))
+            .filter(|&(_, _, flags)| flags != 0)
+            .collect();
+        if !orf.is_empty() {
+            caps.push(BgpCapability::PrefixOrf(orf));
+        }
         BgpMessage::Open(OpenMessage {
             version: BGP_VERSION,
             my_as: my_as_16,
@@ -1082,6 +1160,88 @@ impl BgpProtocol {
             bgp_id: router_id,
             capabilities: caps,
         })
+    }
+
+    fn orf_configs(&self) -> impl Iterator<Item = (u16, &OrfConfig)> {
+        let secondary = self.secondary_afi().map(|afi| (afi, &self.cfg.secondary_orf));
+        std::iter::once((self.afi(), &self.cfg.orf)).chain(secondary)
+    }
+
+    /// Whether traffic for a received route is discarded because of the BLACKHOLE community.
+    fn is_blackholed(&self, communities: &[(u16, u16)]) -> bool {
+        self.cfg.honor_blackhole && communities.contains(&COMM_BLACKHOLE)
+    }
+
+    /// The origin validation state (RFC 8097) to send with a route, unless it already has it.
+    fn validation_state(&self, route: &RouteEntry, roa_table: &RoaTable) -> Option<RoaStatus> {
+        // Without any ROA, leave what another router found out.
+        if !self.cfg.send_validation_state || roa_table.is_empty() {
+            return None;
+        }
+        let ext_attrs = &route.attrs.ext_attrs;
+        let origin = match ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+            Some(ExtAttrValue::AsPath(path)) if !path.is_empty() => {
+                as_path_origin_as(path).unwrap_or(0)
+            }
+            _ => self.cfg.local_as,
+        };
+        let state = roa_table.validate(route.prefix, origin);
+        let received = match ext_attrs.get(&ExtAttrKey::BgpExtCommunity) {
+            Some(ExtAttrValue::ExtCommunities(list)) => list.as_slice(),
+            _ => &[],
+        };
+        let received = received.iter().copied().filter(|&c| is_validation_state(c));
+        (!received.eq([ext_comm_validation_state(state)])).then_some(state)
+    }
+
+    /// Records a change of the best route in the Adj-RIB-Out.
+    fn update_adj_rib_out(
+        &self,
+        roa_table: &RoaTable,
+        adj_rib_out: &mut AdjRibOut,
+        prefix: NetAddr,
+        new: Option<RouteEntry>,
+        old: Option<&RouteEntry>,
+        add_path: bool,
+    ) {
+        let subkey = |route: &RouteEntry| add_path.then(|| route.source.clone());
+        if let Some(entry) = new {
+            let key = subkey(&entry);
+            let route = OutRoute {
+                validation_state: self.validation_state(&entry, roa_table),
+                entry,
+            };
+            adj_rib_out.entry(prefix).or_default().insert(key, route);
+        } else if let Some(old) = old {
+            if let Some(paths) = adj_rib_out.get_mut(&prefix) {
+                paths.remove(&subkey(old));
+                if paths.is_empty() {
+                    adj_rib_out.remove(&prefix);
+                }
+            }
+        } else {
+            adj_rib_out.remove(&prefix);
+        }
+    }
+
+    /// Returns the prefixes whose validation state is another one now.
+    fn revalidate(&self, roa_table: &RoaTable, adj_rib_out: &mut AdjRibOut) -> Vec<NetAddr> {
+        if !self.cfg.send_validation_state {
+            return Vec::new();
+        }
+        let mut changed = Vec::new();
+        for (&prefix, paths) in adj_rib_out {
+            let mut any = false;
+            for route in paths.values_mut() {
+                let state = self.validation_state(&route.entry, roa_table);
+                any |= state != route.validation_state;
+                route.validation_state = state;
+            }
+            if any {
+                changed.push(prefix);
+            }
+        }
+        changed
     }
 
     fn build_end_of_rib_for(afi: u16) -> UpdateMessage {
@@ -1109,7 +1269,7 @@ impl BgpProtocol {
     #[allow(clippy::too_many_arguments)]
     fn build_announce_update(
         &self,
-        route: &RouteEntry,
+        route: &OutRoute,
         path_id: u32,
         local_sock_ip: IpAddr,
         router_id: Ipv4Addr,
@@ -1117,6 +1277,8 @@ impl BgpProtocol {
         opts: BgpCodecOpts,
         extended_next_hop: bool,
     ) -> Option<UpdateMessage> {
+        let validation_state = route.validation_state;
+        let route = &route.entry;
         let use_4byte_asn = opts.use_4byte_asn;
         let is_ebgp = session_peer_as != self.cfg.local_as;
         // 1. Never bounce a route back to the peer that sent it
@@ -1347,22 +1509,20 @@ impl BgpProtocol {
             attrs.push(PathAttribute::Communities(out_comms));
         }
 
-        if let Some(ExtAttrValue::ExtCommunities(ecomms)) =
-            route.attrs.ext_attrs.get(&ExtAttrKey::BgpExtCommunity)
-        {
+        let mut ecomms = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpExtCommunity) {
+            Some(ExtAttrValue::ExtCommunities(ecomms)) => ecomms.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(state) = validation_state {
+            ecomms.retain(|&c| !is_validation_state(c));
+            ecomms.push(ext_comm_validation_state(state));
+        }
+        if is_ebgp {
             // RFC 4360 §2: bit 6 (0x40) of high-order type octet = 1 means non-transitive -> strip on eBGP
-            let filtered: Vec<u64> = if is_ebgp {
-                ecomms
-                    .iter()
-                    .copied()
-                    .filter(|ec| (((ec >> 56) as u8) & 0x40) == 0)
-                    .collect()
-            } else {
-                ecomms.clone()
-            };
-            if !filtered.is_empty() {
-                attrs.push(PathAttribute::ExtCommunities(filtered));
-            }
+            ecomms.retain(|ec| (((ec >> 56) as u8) & 0x40) == 0);
+        }
+        if !ecomms.is_empty() {
+            attrs.push(PathAttribute::ExtCommunities(ecomms));
         }
 
         if let Some(ExtAttrValue::LargeCommunities(lcomms)) =
@@ -1575,19 +1735,22 @@ impl BgpProtocol {
         connected_subnets: Option<&[NetAddr]>,
         adj_rib_in: &mut HashMap<(NetAddr, u32), ImportedBgpRoute>,
         gr_refreshed: Option<&mut HashSet<(NetAddr, u32)>>,
+        damper: Option<&Damper>,
     ) -> Result<(), (u8, u8)> {
         let mut gr_refreshed = gr_refreshed;
         let is_ebgp = session_peer_as != self.cfg.local_as;
 
-        for (idx, v4) in upd.withdrawn_routes.into_iter().enumerate() {
-            let pfx = NetAddr::V4(v4);
-            let pid = upd.withdrawn_path_ids.get(idx).copied().unwrap_or(0);
-            if adj_rib_in.remove(&(pfx, pid)).is_some()
-                && let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
-        }
+        let mut withdrawn: Vec<(NetAddr, u32)> = upd
+            .withdrawn_routes
+            .into_iter()
+            .enumerate()
+            .map(|(idx, v4)| {
+                (
+                    NetAddr::V4(v4),
+                    upd.withdrawn_path_ids.get(idx).copied().unwrap_or(0),
+                )
+            })
+            .collect();
 
         let v4_announced: Vec<(NetAddr, u32)> = upd
             .nlri
@@ -1703,19 +1866,14 @@ impl BgpProtocol {
                 PathAttribute::MpUnreachNlri {
                     afi,
                     safi,
-                    withdrawn,
+                    withdrawn: mp_withdrawn,
                     path_ids,
                 } if (afi == self.afi() || Some(afi) == self.secondary_afi())
                     && safi == SAFI_UNICAST =>
                 {
-                    for (idx, pfx) in withdrawn.into_iter().enumerate() {
+                    for (idx, pfx) in mp_withdrawn.into_iter().enumerate() {
                         let pid = path_ids.get(idx).copied().unwrap_or(0);
-                        if adj_rib_in.remove(&(pfx, pid)).is_some()
-                            && let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                                let source_id =
-                                    RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                                let _ = ch.withdraw(pfx, source_id).await;
-                            }
+                        withdrawn.push((pfx, pid));
                     }
                 }
                 PathAttribute::MalformedKnown { type_code, reason } => {
@@ -1769,22 +1927,19 @@ impl BgpProtocol {
             all_announced.push((pfx, pid, mp_nexthop));
         }
 
+        // RFC 4271 §4.3: a path that the same UPDATE also announces does not count as withdrawn.
+        if !withdrawn.is_empty() && !all_announced.is_empty() {
+            let announced: HashSet<_> = all_announced.iter().map(|&(p, id, _)| (p, id)).collect();
+            withdrawn.retain(|path| !announced.contains(path));
+        }
+        for path in withdrawn {
+            self.withdraw_path(path, ctx, secondary_ch, adj_rib_in, damper)
+                .await;
+        }
+
         if all_announced.is_empty() {
             return Ok(());
         }
-
-        // P0-4: Helper removing from Adj-RIB-In; callers withdraw through `self.channel_for(pfx, ...)`
-        let withdraw_all = |adj: &mut HashMap<(NetAddr, u32), ImportedBgpRoute>,
-                            prefixes: &[(NetAddr, u32, Option<IpAddr>)]|
-         -> Vec<(NetAddr, u32)> {
-            let mut removed = Vec::new();
-            for &(pfx, pid, _) in prefixes {
-                if adj.remove(&(pfx, pid)).is_some() {
-                    removed.push((pfx, pid));
-                }
-            }
-            removed
-        };
 
         if let Some(reason) = treat_as_withdraw_reason {
             warn!(
@@ -1793,11 +1948,9 @@ impl BgpProtocol {
                 prefixes = all_announced.len(),
                 "RFC 7606 treat-as-withdraw applied to malformed UPDATE"
             );
-            for (pfx, pid) in withdraw_all(adj_rib_in, &all_announced) {
-                if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+            for &(pfx, pid, _) in &all_announced {
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
             }
             return Ok(());
         }
@@ -1807,11 +1960,9 @@ impl BgpProtocol {
                 protocol = %self.cfg.name,
                 "RFC 7606 treat-as-withdraw: UPDATE missing mandatory ORIGIN/AS_PATH"
             );
-            for (pfx, pid) in withdraw_all(adj_rib_in, &all_announced) {
-                if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+            for &(pfx, pid, _) in &all_announced {
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
             }
             return Ok(());
         };
@@ -1844,11 +1995,9 @@ impl BgpProtocol {
                 got = ?as_path_first_as(&as_path),
                 "RFC 7606 treat-as-withdraw: eBGP UPDATE leftmost AS does not match peer_as"
             );
-            for (pfx, pid) in withdraw_all(adj_rib_in, &all_announced) {
-                if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+            for &(pfx, pid, _) in &all_announced {
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
             }
             return Ok(());
         }
@@ -1867,11 +2016,9 @@ impl BgpProtocol {
                 allowed = self.cfg.allow_local_as,
                 "dropping/withdrawing BGP update due to AS_PATH loop"
             );
-            for (pfx, pid) in withdraw_all(adj_rib_in, &all_announced) {
-                if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+            for &(pfx, pid, _) in &all_announced {
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
             }
             return Ok(());
         }
@@ -1884,22 +2031,18 @@ impl BgpProtocol {
         // RFC 4456 Route Reflection loop detection (iBGP only; BGP-7 ignores RR attrs on eBGP)
         if !is_ebgp && originator_id == Some(ctx.router_id) {
             debug!(protocol = %self.cfg.name, "dropping/withdrawing BGP update: ORIGINATOR_ID equals local router_id");
-            for (pfx, pid) in withdraw_all(adj_rib_in, &all_announced) {
-                if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+            for &(pfx, pid, _) in &all_announced {
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
             }
             return Ok(());
         }
         let my_cluster = self.cfg.rr_cluster_id.unwrap_or(ctx.router_id);
         if !is_ebgp && cluster_list.contains(&my_cluster) {
             debug!(protocol = %self.cfg.name, %my_cluster, "dropping/withdrawing BGP update: CLUSTER_LIST loop");
-            for (pfx, pid) in withdraw_all(adj_rib_in, &all_announced) {
-                if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+            for &(pfx, pid, _) in &all_announced {
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
             }
             return Ok(());
         }
@@ -1927,11 +2070,9 @@ impl BgpProtocol {
                         ?otc,
                         "RFC 9234 route leak detected (unexpected OTC) -> withdrawing"
                     );
-                    for (pfx, pid) in withdraw_all(adj_rib_in, &all_announced) {
-                        if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
-                            let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                            let _ = ch.withdraw(pfx, source_id).await;
-                        }
+                    for &(pfx, pid, _) in &all_announced {
+                        self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                            .await;
                     }
                     return Ok(());
                 }
@@ -1940,15 +2081,22 @@ impl BgpProtocol {
                 }
             }
 
+        // RFC 7999 §3.2: a blackhole is for this network only.
+        let blackholed = self.is_blackholed(&communities);
+        if blackholed
+            && !communities
+                .iter()
+                .any(|c| matches!(*c, COMM_NO_EXPORT | COMM_NO_ADVERTISE))
+        {
+            communities.push(COMM_NO_EXPORT);
+        }
+        sanitize_validation_state(&mut ext_communities, is_ebgp);
+
         let has_external_as = is_ebgp || !as_path.is_empty();
         for (pfx, pid, maybe_nh) in all_announced {
             let Some(nh) = maybe_nh else {
-                if adj_rib_in.remove(&(pfx, pid)).is_some()
-                    && let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch)
-                {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
                 continue;
             };
             let nh_invalid = nh.is_unspecified()
@@ -1958,12 +2106,8 @@ impl BgpProtocol {
                 || self.cfg.secondary_local_addr == Some(nh);
             if nh_invalid {
                 warn!(protocol = %self.cfg.name, %pfx, %nh, "withdrawing BGP route with invalid NEXT_HOP");
-                if adj_rib_in.remove(&(pfx, pid)).is_some()
-                    && let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch)
-                {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
                 continue;
             }
 
@@ -1983,14 +2127,16 @@ impl BgpProtocol {
                 && !matches!(dest, RouteDest::Unicast(_))
             {
                 warn!(protocol = %self.cfg.name, %pfx, %nh, "BGP-17: eBGP NEXT_HOP not on connected subnet -> withdrawing");
-                if adj_rib_in.remove(&(pfx, pid)).is_some()
-                    && let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch)
-                {
-                    let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
-                    let _ = ch.withdraw(pfx, source_id).await;
-                }
+                self.withdraw_path((pfx, pid), ctx, secondary_ch, adj_rib_in, damper)
+                    .await;
                 continue;
             }
+
+            let (dest, igp_metric) = if blackholed {
+                (RouteDest::Blackhole, None)
+            } else {
+                (dest, igp_metric)
+            };
 
             let eff_pref = if is_sec_pfx {
                 self.cfg.secondary_preference.unwrap_or(100)
@@ -2096,12 +2242,24 @@ impl BgpProtocol {
             };
             let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(pid));
             let entry = RouteEntry::new(pfx, source_id, Arc::clone(&shared_attrs));
-            if ch.update(entry.clone()).await.is_ok() {
+            // The next hop as resolved here is not something the peer changed.
+            let changed = adj_rib_in
+                .get(&(pfx, pid))
+                .is_some_and(|old| old.base_entry.attrs.ext_attrs != shared_attrs.ext_attrs);
+            if let Some(d) = damper
+                && changed
+                && d.flap((pfx, pid), ATTRIBUTE_CHANGE)
+            {
+                let _ = ch.withdraw(pfx, entry.source.clone()).await;
+            }
+            let held = damper.is_some_and(|d| d.holds((pfx, pid)));
+            if held || ch.update(entry.clone()).await.is_ok() {
                 adj_rib_in.insert(
                     (pfx, pid),
                     ImportedBgpRoute {
                         raw_nexthop: nh,
                         base_entry: entry,
+                        refresh_pending: false,
                     },
                 );
                 if let Some(ref mut set) = gr_refreshed {
@@ -2112,7 +2270,64 @@ impl BgpProtocol {
         Ok(())
     }
 
+    /// Drops a path that the peer withdrew or replaced with one that cannot be used.
+    async fn withdraw_path(
+        &self,
+        path: (NetAddr, u32),
+        ctx: &ProtocolContext,
+        secondary_ch: Option<&ChannelHandle>,
+        adj_rib_in: &mut HashMap<(NetAddr, u32), ImportedBgpRoute>,
+        damper: Option<&Damper>,
+    ) {
+        if adj_rib_in.remove(&path).is_none() {
+            return;
+        }
+        if let Some(d) = damper {
+            d.flap(path, WITHDRAWAL);
+        }
+        self.remove_from_table(path, ctx, secondary_ch).await;
+    }
+
+    async fn remove_from_table(
+        &self,
+        path: (NetAddr, u32),
+        ctx: &ProtocolContext,
+        secondary_ch: Option<&ChannelHandle>,
+    ) {
+        if let Some(ch) = self.channel_for(path.0, &ctx.channel, secondary_ch) {
+            let source_id = RouteSourceId::new(self.cfg.name.clone(), u64::from(path.1));
+            let _ = ch.withdraw(path.0, source_id).await;
+        }
+    }
+
+    /// Takes paths out of the routing table or puts them back after their suppression changed.
+    async fn apply_damping(
+        &self,
+        ctx: &ProtocolContext,
+        secondary_ch: Option<&ChannelHandle>,
+        adj_rib_in: &HashMap<(NetAddr, u32), ImportedBgpRoute>,
+        gr_refreshed: Option<&HashSet<(NetAddr, u32)>>,
+        damper: &Damper,
+    ) {
+        for path in damper.take_changed() {
+            let Some(imp) = adj_rib_in.get(&path) else {
+                continue;
+            };
+            if damper.holds(path) {
+                self.remove_from_table(path, ctx, secondary_ch).await;
+            } else if gr_refreshed.is_none_or(|refreshed| refreshed.contains(&path))
+                // After a graceful restart, wait until the peer has announced the path again:
+                // End-of-RIB would not remove it from the table, because the update clears its
+                // stale mark.
+                && let Some(ch) = self.channel_for(path.0, &ctx.channel, secondary_ch)
+            {
+                let _ = ch.update(imp.base_entry.clone()).await;
+            }
+        }
+    }
+
     /// Re-resolves all Adj-RIB-In routes against `igp_table` / `secondary_igp_table` (BIRD `rt_schedule_nhu`, P0-4 / BGP-22).
+    #[allow(clippy::too_many_arguments)]
     async fn refresh_recursive_nexthops(
         &self,
         ctx: &ProtocolContext,
@@ -2121,6 +2336,7 @@ impl BgpProtocol {
         connected_subnets: Option<&[NetAddr]>,
         adj_rib_in: &mut HashMap<(NetAddr, u32), ImportedBgpRoute>,
         gr_refreshed: Option<&HashSet<(NetAddr, u32)>>,
+        damper: Option<&Damper>,
     ) {
         if (self.cfg.igp_table.is_none() && self.cfg.secondary_igp_table.is_none())
             || adj_rib_in.is_empty()
@@ -2134,6 +2350,12 @@ impl BgpProtocol {
             // don't accidentally clear their stale flag and leave orphaned routes behind!
             if let Some(refreshed) = gr_refreshed
                 && !refreshed.contains(&(pfx, pid))
+            {
+                continue;
+            }
+            if let Some(ExtAttrValue::Communities(c)) =
+                imp.base_entry.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity)
+                && self.is_blackholed(c)
             {
                 continue;
             }
@@ -2155,7 +2377,8 @@ impl BgpProtocol {
                 attrs.igp_metric = new_metric;
                 updated.attrs = ctx.interner.intern_arc(updated.attrs);
                 imp.base_entry = updated.clone();
-                if let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
+                if !damper.is_some_and(|d| d.holds((pfx, pid)))
+                    && let Some(ch) = self.channel_for(pfx, &ctx.channel, secondary_ch) {
                     let _ = ch.update(updated).await;
                 }
             }
@@ -2232,15 +2455,15 @@ async fn fetch_connected_subnets(ctx: &ProtocolContext) -> Option<Vec<NetAddr>> 
     }
 }
 
-fn best_route_in_map(paths: &HashMap<Option<RouteSourceId>, RouteEntry>) -> Option<RouteEntry> {
+fn best_route_in_map(paths: &HashMap<Option<RouteSourceId>, OutRoute>) -> Option<OutRoute> {
     if paths.is_empty() {
         return None;
     }
     if paths.len() == 1 {
         return paths.values().next().cloned();
     }
-    let mut refs: Vec<&RouteEntry> = paths.values().collect();
-    iris_rib::best_path::sort_prefix_routes(&mut refs, |r| *r);
+    let mut refs: Vec<&OutRoute> = paths.values().collect();
+    iris_rib::best_path::sort_prefix_routes(&mut refs, |r| &r.entry);
     refs.first().map(|r| (*r).clone())
 }
 
@@ -2299,16 +2522,20 @@ impl Protocol for BgpProtocol {
         // - Add-Path TX retains and advertises all paths cleanly.
         // - REV-9: Non-Add-Path peers always select the true best path in O(k log k) per prefix!
         type OutKey = (NetAddr, Option<RouteSourceId>);
-        let subkey_of = |src: &RouteSourceId, multi: bool| -> Option<RouteSourceId> {
-            if multi { Some(src.clone()) } else { None }
-        };
         let sec_add_path_rx_cfg = self.cfg.secondary_add_path_rx.unwrap_or(false);
         let sec_add_path_tx_cfg = self.cfg.secondary_add_path_tx.unwrap_or(false);
 
-        let mut adj_rib_out: HashMap<NetAddr, HashMap<Option<RouteSourceId>, RouteEntry>> =
-            HashMap::new();
+        let mut adj_rib_out = AdjRibOut::new();
         let mut adj_rib_in: HashMap<(NetAddr, u32), ImportedBgpRoute> = HashMap::new();
+        // Also without `damping`, which can be turned on while the session is up.
+        let damper = Arc::new(Damper::new(&self.cfg.name, self.cfg.damping));
+        let damping_source: Weak<Damper> = Arc::downgrade(&damper);
+        ctx.damping.register(&self.cfg.name, damping_source);
         let mut gr_deadline: Option<tokio::time::Instant> = None;
+        /// Longest time that routes of a peer which never completes a session are kept.
+        const MAX_STALE_TIME: Duration = Duration::from_secs(360);
+        let mut stale_since = tokio::time::Instant::now();
+        let mut was_established = false;
         let mut bfd_rx = ctx.bfd.subscribe();
         if self.cfg.bfd {
             // BGP-27: Multihop BGP uses RFC 5883 BFD port 4784; single-hop uses RFC 5881 port 3784
@@ -2324,7 +2551,6 @@ impl Protocol for BgpProtocol {
                 },
             );
         }
-        let mut last_roa_gen = ctx.roa_table.generation();
 
         // Attach optional secondary RIB channel for dual-stack single-session MP-BGP (REV-15: isolated options)
         let mut secondary_ch: Option<ChannelHandle> =
@@ -2419,7 +2645,10 @@ impl Protocol for BgpProtocol {
             debug!(protocol = %self.cfg.name, state = %fsm_state, "BGP state transition");
 
             // --- Phase 1: TCP transport and OPEN / KEEPALIVE handshake ---
-            let open_msg = self.build_open(ctx.router_id);
+            let open_msg = self.build_open(
+                ctx.router_id,
+                self.cfg.graceful_notification && was_established,
+            );
             let mut dialing: Option<DialFuture> = None;
             let mut outgoing: Option<Handshake> = None;
             let mut incoming: Option<Handshake> = if let Some(gr_stream) = pending_gr_stream.take() {
@@ -2530,49 +2759,27 @@ impl Protocol for BgpProtocol {
                     }
                     ev = sec_ev_fut => {
                         if let Some(RouteEvent::RouteChanged { prefix, new, old }) = ev {
-                            match new {
-                                Some(r) => {
-                                    let sk = subkey_of(&r.source, sec_add_path_tx_cfg);
-                                    adj_rib_out.entry(prefix).or_default().insert(sk, r);
-                                }
-                                None => {
-                                    if let Some(old_r) = old {
-                                        let sk = subkey_of(&old_r.source, sec_add_path_tx_cfg);
-                                        if let Some(paths) = adj_rib_out.get_mut(&prefix) {
-                                            paths.remove(&sk);
-                                            if paths.is_empty() {
-                                                adj_rib_out.remove(&prefix);
-                                            }
-                                        }
-                                    } else {
-                                        adj_rib_out.remove(&prefix);
-                                    }
-                                }
-                            }
+                            self.update_adj_rib_out(
+                                &ctx.roa_table,
+                                &mut adj_rib_out,
+                                prefix,
+                                new,
+                                old.as_ref(),
+                                sec_add_path_tx_cfg,
+                            );
                         }
                     }
                     ev = ctx.channel.recv_event() => {
                         match ev {
                             Some(RouteEvent::RouteChanged { prefix, new, old }) => {
-                                match new {
-                                    Some(r) => {
-                                        let sk = subkey_of(&r.source, self.cfg.add_path_tx);
-                                        adj_rib_out.entry(prefix).or_default().insert(sk, r);
-                                    }
-                                    None => {
-                                        if let Some(old_r) = old {
-                                            let sk = subkey_of(&old_r.source, self.cfg.add_path_tx);
-                                            if let Some(paths) = adj_rib_out.get_mut(&prefix) {
-                                                paths.remove(&sk);
-                                                if paths.is_empty() {
-                                                    adj_rib_out.remove(&prefix);
-                                                }
-                                            }
-                                        } else {
-                                            adj_rib_out.remove(&prefix);
-                                        }
-                                    }
-                                }
+                                self.update_adj_rib_out(
+                                    &ctx.roa_table,
+                                    &mut adj_rib_out,
+                                    prefix,
+                                    new,
+                                    old.as_ref(),
+                                    self.cfg.add_path_tx,
+                                );
                             }
                             None => break 'outer,
                             _ => {}
@@ -2746,6 +2953,13 @@ impl Protocol for BgpProtocol {
                 }
             };
             let peer_gr_time = peer_open.graceful_restart_time();
+            was_established = true;
+            // RFC 8538: only a Hard Reset ends the session for good.
+            let graceful_notify =
+                self.cfg.graceful_notification && peer_open.supports_graceful_notification();
+            let final_notify = |n: NotificationMessage| {
+                BgpMessage::Notification(if graceful_notify { n.into_hard_reset() } else { n })
+            };
             let peer_gr_fwd_preserved =
                 peer_open.graceful_restart_fwd_preserved(self.afi(), SAFI_UNICAST);
             let peer_sec_gr_fwd_preserved = sec_afi_negotiated
@@ -2779,12 +2993,12 @@ impl Protocol for BgpProtocol {
             // Track advertised `(OutKey -> tx_path_id)` over this TCP session so Withdraws are exact
             let mut advertised_to_peer: HashMap<OutKey, u32> = HashMap::new();
             // REV-9: For non-Add-Path prefixes, track which best RouteEntry is currently advertised
-            let mut advertised_best: HashMap<NetAddr, RouteEntry> = HashMap::new();
+            let mut advertised_best: HashMap<NetAddr, OutRoute> = HashMap::new();
             // REV-37: For Add-Path TX prefixes, O(1) per-prefix index of advertised `(subkey -> (pid, route))`
             // so coalesced dirty-prefix reconciliation never scans the full table.
             let mut advertised_add_path: HashMap<
                 NetAddr,
-                HashMap<Option<RouteSourceId>, (u32, RouteEntry)>,
+                HashMap<Option<RouteSourceId>, (u32, OutRoute)>,
             > = HashMap::new();
             // REV-2: Cache OS connected subnets once per session and refresh only on interface events
             let mut connected_subnets: Option<Vec<NetAddr>> =
@@ -2845,6 +3059,12 @@ impl Protocol for BgpProtocol {
                 None
             };
 
+            // RFC 2439: suppressing iBGP routes can cause forwarding loops.
+            let damper = session_is_ebgp.then_some(&*damper);
+            if let Some(d) = damper {
+                d.start_session(remote_sock_ip);
+            }
+
             // REV-30: Publish true BGP session Up state (with real wire OPENs & TCP ports) for BMP
             ctx.bgp_sessions.report_up(BgpSessionInfo {
                 proto_name: self.cfg.name.clone(),
@@ -2873,17 +3093,40 @@ impl Protocol for BgpProtocol {
             let mut writer_idle: Option<OwnedWriteHalf> = Some(writer);
             let mut writing: Option<WriteFuture> = None;
 
+            // RFC 5291 §6: a peer that is going to send a filter gets no routes before it does.
+            let mut orfs: HashMap<u16, PrefixOrf> = HashMap::new();
+            for (afi, cfg) in self.orf_configs() {
+                let peer = peer_open.prefix_orf_flags(afi, SAFI_UNICAST);
+                if cfg.receive && peer & ORF_SEND != 0 {
+                    orfs.insert(afi, PrefixOrf::default());
+                }
+                if peer & ORF_RECEIVE != 0 && !cfg.send.is_empty() {
+                    for msg in orf::request(afi, &cfg.send) {
+                        let _ = enqueue_bgp_msg(&mut tx_queue, &msg, tx_opts, false);
+                    }
+                }
+            }
+            let mut orf_awaited: HashSet<u16> = orfs.keys().copied().collect();
+
+            // Before the first announcement: ROAs may have changed while there was no session.
+            let mut last_roa_gen = ctx.roa_table.generation();
+            self.revalidate(&ctx.roa_table, &mut adj_rib_out);
+
             // REV-35: Prepare streaming initial Adj-RIB-Out dump without encoding upfront
             let initial_prefixes: Vec<NetAddr> = adj_rib_out
                 .keys()
                 .copied()
-                .filter(|prefix| is_afi_negotiated(*prefix))
+                .filter(|prefix| {
+                    is_afi_negotiated(*prefix) && !orf_awaited.contains(&afi_of(*prefix))
+                })
                 .collect();
             let mut initial_markers = Vec::new();
-            if primary_afi_negotiated {
+            if primary_afi_negotiated && !orf_awaited.contains(&self.afi()) {
                 initial_markers.push(BgpMessage::Update(self.build_end_of_rib()));
             }
-            if let Some(sa) = sec_afi_negotiated {
+            if let Some(sa) = sec_afi_negotiated
+                && !orf_awaited.contains(&sa)
+            {
                 initial_markers.push(BgpMessage::Update(Self::build_end_of_rib_for(sa)));
             }
             let mut active_dump: Option<PendingDump> =
@@ -2932,7 +3175,10 @@ impl Protocol for BgpProtocol {
                     } else {
                         AddrFamily::Ipv6
                     };
-                    if peer_enhanced_rr
+                    // The first dump of a family that waited for the peer's filter.
+                    let is_initial = orf_awaited.remove(&rr_afi);
+                    let enhanced = peer_enhanced_rr && !is_initial;
+                    if enhanced
                         && enqueue_bgp_msg(
                             &mut tx_queue,
                             &BgpMessage::RouteRefresh {
@@ -2952,7 +3198,7 @@ impl Protocol for BgpProtocol {
                             .copied()
                             .filter(|prefix| prefix.family() == target_family)
                             .collect();
-                        let end_marker = if peer_enhanced_rr {
+                        let end_marker = if enhanced {
                             BgpMessage::RouteRefresh {
                                 afi: rr_afi,
                                 subtype: RR_SUBTYPE_EORR,
@@ -2964,8 +3210,17 @@ impl Protocol for BgpProtocol {
                         active_dump = Some(PendingDump {
                             remaining_prefixes: rr_prefixes,
                             trailing_markers: vec![end_marker],
-                            is_refresh: true,
+                            is_refresh: !is_initial,
                         });
+                        // The dump leaves out what a new filter rejects, so withdraw it.
+                        for (prefix, _) in advertised_to_peer.keys() {
+                            if prefix.family() == target_family
+                                && !orf_permits(&orfs, *prefix)
+                                && dirty_prefix_set.insert(*prefix)
+                            {
+                                dirty_prefixes.push_back(*prefix);
+                            }
+                        }
                     }
                 }
 
@@ -2991,21 +3246,21 @@ impl Protocol for BgpProtocol {
                         let chunk_prefixes = dump.remaining_prefixes.split_off(split_at);
                         let is_refresh = dump.is_refresh;
                         let mut chunk_updates = Vec::new();
-                        let mut chunk_keys: Vec<(OutKey, u32, RouteEntry, bool)> = Vec::new();
+                        let mut chunk_keys: Vec<(OutKey, u32, OutRoute, bool)> = Vec::new();
                         for prefix in chunk_prefixes {
                             let Some(paths) = adj_rib_out.get(&prefix) else {
                                 continue;
                             };
+                            if !orf_permits(&orfs, prefix) {
+                                continue;
+                            }
                             if add_path_tx_for(prefix) {
                                 for (sk, route) in paths {
                                     if !is_refresh
                                         && advertised_add_path
                                             .get(&prefix)
                                             .and_then(|m| m.get(sk))
-                                            .is_some_and(|(_, prev)| {
-                                                prev.source == route.source
-                                                    && prev.attrs == route.attrs
-                                            })
+                                            .is_some_and(|(_, prev)| prev.same_as(route))
                                     {
                                         continue;
                                     }
@@ -3026,9 +3281,7 @@ impl Protocol for BgpProtocol {
                                 }
                             } else if let Some(best) = best_route_in_map(paths) {
                                 if !is_refresh
-                                    && advertised_best.get(&prefix).is_some_and(|prev| {
-                                        prev.source == best.source && prev.attrs == best.attrs
-                                    })
+                                    && advertised_best.get(&prefix).is_some_and(|prev| prev.same_as(&best))
                                 {
                                     continue;
                                 }
@@ -3090,26 +3343,14 @@ impl Protocol for BgpProtocol {
                             ctx.channel.try_recv_batch(want, &mut ready_evs);
                             for ev in ready_evs.drain(..) {
                                 if let RouteEvent::RouteChanged { prefix, new, old } = ev {
-                                    match new {
-                                        Some(route) => {
-                                            let sk = subkey_of(&route.source, self.cfg.add_path_tx);
-                                            adj_rib_out.entry(prefix).or_default().insert(sk, route);
-                                        }
-                                        None => {
-                                            if let Some(old_r) = old {
-                                                let sk =
-                                                    subkey_of(&old_r.source, self.cfg.add_path_tx);
-                                                if let Some(paths) = adj_rib_out.get_mut(&prefix) {
-                                                    paths.remove(&sk);
-                                                    if paths.is_empty() {
-                                                        adj_rib_out.remove(&prefix);
-                                                    }
-                                                }
-                                            } else {
-                                                adj_rib_out.remove(&prefix);
-                                            }
-                                        }
-                                    }
+                                    self.update_adj_rib_out(
+                                        &ctx.roa_table,
+                                        &mut adj_rib_out,
+                                        prefix,
+                                        new,
+                                        old.as_ref(),
+                                        self.cfg.add_path_tx,
+                                    );
                                     if dirty_prefix_set.insert(prefix) {
                                         dirty_prefixes.push_back(prefix);
                                     }
@@ -3122,34 +3363,14 @@ impl Protocol for BgpProtocol {
                                 sec.try_recv_batch(want_sec, &mut ready_evs);
                                 for ev in ready_evs.drain(..) {
                                     if let RouteEvent::RouteChanged { prefix, new, old } = ev {
-                                        match new {
-                                            Some(route) => {
-                                                let sk =
-                                                    subkey_of(&route.source, sec_add_path_tx_cfg);
-                                                adj_rib_out
-                                                    .entry(prefix)
-                                                    .or_default()
-                                                    .insert(sk, route);
-                                            }
-                                            None => {
-                                                if let Some(old_r) = old {
-                                                    let sk = subkey_of(
-                                                        &old_r.source,
-                                                        sec_add_path_tx_cfg,
-                                                    );
-                                                    if let Some(paths) =
-                                                        adj_rib_out.get_mut(&prefix)
-                                                    {
-                                                        paths.remove(&sk);
-                                                        if paths.is_empty() {
-                                                            adj_rib_out.remove(&prefix);
-                                                        }
-                                                    }
-                                                } else {
-                                                    adj_rib_out.remove(&prefix);
-                                                }
-                                            }
-                                        }
+                                        self.update_adj_rib_out(
+                                            &ctx.roa_table,
+                                            &mut adj_rib_out,
+                                            prefix,
+                                            new,
+                                            old.as_ref(),
+                                            sec_add_path_tx_cfg,
+                                        );
                                         if dirty_prefix_set.insert(prefix) {
                                             dirty_prefixes.push_back(prefix);
                                         }
@@ -3165,7 +3386,7 @@ impl Protocol for BgpProtocol {
                         // never blow `MAX_TX_QUEUE_BYTES` and mass withdrawals pack to 4096B PDUs.
                         let mut chunk_withdraws: Vec<UpdateMessage> = Vec::new();
                         let mut chunk_announces: Vec<UpdateMessage> = Vec::new();
-                        let mut chunk_keys: Vec<(OutKey, u32, RouteEntry, bool)> = Vec::new();
+                        let mut chunk_keys: Vec<(OutKey, u32, OutRoute, bool)> = Vec::new();
                         while chunk_announces.len() < TX_STREAM_CHUNK_ROUTES
                             && chunk_withdraws.len() < TX_STREAM_WITHDRAW_CHUNK
                         {
@@ -3173,7 +3394,9 @@ impl Protocol for BgpProtocol {
                                 break;
                             };
                             dirty_prefix_set.remove(&prefix);
-                            let afi_ok = is_afi_negotiated(prefix);
+                            let afi_ok = is_afi_negotiated(prefix)
+                                && !orf_awaited.contains(&afi_of(prefix))
+                                && orf_permits(&orfs, prefix);
                             if add_path_tx_for(prefix) {
                                 // 1. Withdraw any previously advertised subkey no longer present
                                 //    (or whose AFI is not negotiated)
@@ -3211,10 +3434,7 @@ impl Protocol for BgpProtocol {
                                         let unchanged = advertised_add_path
                                             .get(&prefix)
                                             .and_then(|m| m.get(sk))
-                                            .is_some_and(|(_, prev)| {
-                                                prev.source == route.source
-                                                    && prev.attrs == route.attrs
-                                            });
+                                            .is_some_and(|(_, prev)| prev.same_as(route));
                                         if unchanged {
                                             continue;
                                         }
@@ -3261,11 +3481,8 @@ impl Protocol for BgpProtocol {
                                 let new_best = adj_rib_out.get(&prefix).and_then(best_route_in_map);
                                 match new_best {
                                     Some(best) => {
-                                        let unchanged =
-                                            advertised_best.get(&prefix).is_some_and(|prev| {
-                                                prev.source == best.source
-                                                    && prev.attrs == best.attrs
-                                            });
+                                        let unchanged = afi_ok
+                                            && advertised_best.get(&prefix).is_some_and(|prev| prev.same_as(&best));
                                         if !unchanged {
                                             let upd = if afi_ok {
                                                 self.build_announce_update(
@@ -3411,7 +3628,7 @@ impl Protocol for BgpProtocol {
                     down_reason = 1;
                     down_notify_pdu = crate::packet::encode_message_opts(&msg, tx_opts).ok();
                     send_shutdown_notify(&mut writer_idle, &mut writing, &msg, tx_opts).await;
-                    clean_shutdown = true;
+                    clean_shutdown = !graceful_notify;
                     break;
                 }
                 // REV-26: Arm concurrent TCP write of up to 64 KiB batched BGP frames whenever idle
@@ -3455,6 +3672,12 @@ impl Protocol for BgpProtocol {
                         None => std::future::pending::<()>().await,
                     }
                 };
+                let damping_fut = async {
+                    match damper {
+                        Some(d) => d.changed().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 let sec_ev_fut = async {
                     match secondary_ch.as_mut() {
                         Some(ch) => ch.recv_event().await,
@@ -3488,7 +3711,7 @@ impl Protocol for BgpProtocol {
                 )> = None;
                 tokio::select! {
                     _ = ctx.cancel.cancelled() => {
-                        let msg = BgpMessage::Notification(NotificationMessage {
+                        let msg = final_notify(NotificationMessage {
                             code: 6,
                             subcode: 2,
                             data: Vec::new(),
@@ -3570,7 +3793,7 @@ impl Protocol for BgpProtocol {
                             down_notify_pdu = crate::packet::encode_message_opts(&msg, tx_opts).ok();
                             send_shutdown_notify(&mut writer_idle, &mut writing, &msg, tx_opts).await;
                             // BGP-10: Hold timer expiry triggers clean teardown (do not enter GR stale)
-                            clean_shutdown = true;
+                            clean_shutdown = !graceful_notify;
                             break;
                         }
                     }
@@ -3695,14 +3918,34 @@ impl Protocol for BgpProtocol {
                             connected_subnets.as_deref(),
                             &mut adj_rib_in,
                             gr_refreshed.as_ref(),
+                            damper,
                         )
                         .await;
                     }
-                    _ = rpki_poll.tick(), if self.cfg.rpki_reload => {
+                    () = damping_fut => {
+                        if let Some(d) = damper {
+                            self.apply_damping(
+                                &ctx,
+                                secondary_ch.as_ref(),
+                                &adj_rib_in,
+                                gr_refreshed.as_ref(),
+                                d,
+                            )
+                            .await;
+                        }
+                    }
+                    _ = rpki_poll.tick(), if self.cfg.rpki_reload || self.cfg.send_validation_state => {
                         let cur_gen = ctx.roa_table.generation();
                         if cur_gen != last_roa_gen {
                             last_roa_gen = cur_gen;
-                            if peer_route_refresh {
+                            for prefix in self.revalidate(&ctx.roa_table, &mut adj_rib_out) {
+                                if dirty_prefix_set.insert(prefix) {
+                                    dirty_prefixes.push_back(prefix);
+                                }
+                            }
+                            if !self.cfg.rpki_reload {
+                                // Only the neighbor needed to know.
+                            } else if peer_route_refresh {
                                 info!(protocol = %self.cfg.name, roa_gen = cur_gen, "RPKI ROA table changed -> triggering BGP Route-Refresh");
                                 if primary_afi_negotiated {
                                     let _ = enqueue_bgp_msg(
@@ -3737,6 +3980,16 @@ impl Protocol for BgpProtocol {
                         if let Ok(ev) = bfd_ev
                             && ev.peer == self.cfg.peer_addr && !ev.up {
                                 warn!(protocol = %self.cfg.name, peer = %ev.peer, "BFD signaled peer Down -> tearing down BGP immediately");
+                                // First, as sending to a dead peer can take a while.
+                                self.flush_adj_rib_in(&ctx, secondary_ch.as_ref(), &mut adj_rib_in).await;
+                                let msg = final_notify(NotificationMessage {
+                                    code: NOTIFY_CEASE,
+                                    subcode: CEASE_BFD_DOWN,
+                                    data: Vec::new(),
+                                });
+                                down_reason = 1;
+                                down_notify_pdu = crate::packet::encode_message_opts(&msg, tx_opts).ok();
+                                send_shutdown_notify(&mut writer_idle, &mut writing, &msg, tx_opts).await;
                                 clean_shutdown = true;
                                 break;
                             }
@@ -3758,13 +4011,14 @@ impl Protocol for BgpProtocol {
                     cmd = cmd_rx.recv() => {
                         match cmd {
                             Some(ProtoCmd::GetStatus(reply)) => {
+                                let damped = damper.map(Damper::summary).unwrap_or_default();
                                 let _ = reply.send(ProtoStatus {
                                     name: self.cfg.name.clone(),
                                     class: ProtoClass::Bgp,
                                     table: self.cfg.table.clone(),
                                     state: ProtoState::Up,
                                     info: format!(
-                                        "{fsm_state} AS{} (rx:{}, tx:{})",
+                                        "{fsm_state} AS{} (rx:{}, tx:{}{damped})",
                                         session_peer_as,
                                         adj_rib_in.len(),
                                         advertised_to_peer.len()
@@ -3811,7 +4065,7 @@ impl Protocol for BgpProtocol {
                                     2,
                                     "Iris administrative shutdown",
                                 );
-                                let msg = BgpMessage::Notification(cease);
+                                let msg = final_notify(cease);
                                 down_reason = 1;
                                 down_notify_pdu = crate::packet::encode_message_opts(&msg, tx_opts).ok();
                                 send_shutdown_notify(&mut writer_idle, &mut writing, &msg, tx_opts).await;
@@ -3889,6 +4143,7 @@ impl Protocol for BgpProtocol {
                                         connected_subnets.as_deref(),
                                         &mut adj_rib_in,
                                         gr_refreshed.as_mut(),
+                                        damper,
                                     )
                                     .await
                             {
@@ -3903,8 +4158,24 @@ impl Protocol for BgpProtocol {
                                 send_shutdown_notify(&mut writer_idle, &mut writing, &msg, tx_opts)
                                     .await;
                                 // BGP-10: Local NOTIFICATION must NOT preserve GR stale routes
-                                clean_shutdown = true;
+                                clean_shutdown = !graceful_notify;
                                 break;
+                            }
+                        }
+                        Ok(BgpMessage::OrfRefresh { afi, safi, immediate, changes }) => {
+                            if keepalive_enabled {
+                                hold_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + hold_duration);
+                            }
+                            if safi == SAFI_UNICAST
+                                && let Some(orf) = orfs.get_mut(&afi)
+                            {
+                                debug!(protocol = %self.cfg.name, afi, immediate, changes = changes.len(), "received RFC 5291 outbound route filter");
+                                orf.apply(changes);
+                                if immediate && !pending_rr_afis.contains(&afi) {
+                                    pending_rr_afis.push_back(afi);
+                                }
                             }
                         }
                         Ok(BgpMessage::RouteRefresh { afi, subtype, safi }) => {
@@ -3915,6 +4186,11 @@ impl Protocol for BgpProtocol {
                             }
                             let is_primary_rr = afi == self.afi() && primary_afi_negotiated;
                             let is_sec_rr = sec_afi_negotiated == Some(afi);
+                            let rr_family = if is_primary_rr {
+                                Some(self.cfg.family)
+                            } else {
+                                self.cfg.secondary_family
+                            };
                             if (is_primary_rr || is_sec_rr) && safi == SAFI_UNICAST {
                                 match subtype {
                                     RR_SUBTYPE_NORMAL => {
@@ -3926,18 +4202,25 @@ impl Protocol for BgpProtocol {
                                     }
                                     RR_SUBTYPE_BORR => {
                                         debug!(protocol = %self.cfg.name, afi, "received RFC 7313 BoRR -> marking Adj-RIB-In stale");
-                                        if is_primary_rr {
-                                            let _ = ctx.channel.begin_refresh().await;
-                                        } else if let Some(ref sec) = secondary_ch {
-                                            let _ = sec.begin_refresh().await;
+                                        for (_, imp) in adj_rib_in
+                                            .iter_mut()
+                                            .filter(|(key, _)| Some(key.0.family()) == rr_family)
+                                        {
+                                            imp.refresh_pending = true;
                                         }
                                     }
                                     RR_SUBTYPE_EORR => {
                                         debug!(protocol = %self.cfg.name, afi, "received RFC 7313 EoRR -> sweeping stale routes");
-                                        if is_primary_rr {
-                                            let _ = ctx.channel.end_refresh().await;
-                                        } else if let Some(ref sec) = secondary_ch {
-                                            let _ = sec.end_refresh().await;
+                                        // Not left to the stale marks of the table: a next-hop change
+                                        // clears them, and suppressed routes are not in the table.
+                                        let gone: Vec<_> = adj_rib_in
+                                            .extract_if(|key, imp| {
+                                                imp.refresh_pending && Some(key.0.family()) == rr_family
+                                            })
+                                            .map(|(key, _)| key)
+                                            .collect();
+                                        for path in gone {
+                                            self.remove_from_table(path, &ctx, secondary_ch.as_ref()).await;
                                         }
                                     }
                                     other => {
@@ -3947,16 +4230,18 @@ impl Protocol for BgpProtocol {
                             }
                         }
                         Ok(BgpMessage::Notification(n)) => {
-                            if let Some(reason) = n.shutdown_comm() {
-                                warn!(protocol = %self.cfg.name, code = n.code, subcode = n.subcode, reason, "received BGP NOTIFICATION");
+                            let cause = n.reason();
+                            let hard_reset = n.is_hard_reset();
+                            if let Some(reason) = cause.shutdown_comm() {
+                                warn!(protocol = %self.cfg.name, code = cause.code, subcode = cause.subcode, hard_reset, reason, "received BGP NOTIFICATION");
                             } else {
-                                warn!(protocol = %self.cfg.name, code = n.code, subcode = n.subcode, "received BGP NOTIFICATION");
+                                warn!(protocol = %self.cfg.name, code = cause.code, subcode = cause.subcode, hard_reset, "received BGP NOTIFICATION");
                             }
                             down_reason = 3; // RFC 7854 §4.9: Remote system closed with notification
                             down_notify_pdu =
                                 crate::packet::encode_message_opts(&BgpMessage::Notification(n), rx_opts)
                                     .ok();
-                            clean_shutdown = true;
+                            clean_shutdown = !graceful_notify || hard_reset;
                             break;
                         }
                         Ok(BgpMessage::Open(_)) => {
@@ -3971,7 +4256,7 @@ impl Protocol for BgpProtocol {
                                 crate::packet::encode_message_opts(&msg, tx_opts).ok();
                             send_shutdown_notify(&mut writer_idle, &mut writing, &msg, tx_opts)
                                 .await;
-                            clean_shutdown = true;
+                            clean_shutdown = !graceful_notify;
                             break;
                         }
                         Err(err) => {
@@ -3998,7 +4283,7 @@ impl Protocol for BgpProtocol {
                                     tx_opts,
                                 )
                                 .await;
-                                clean_shutdown = true;
+                                clean_shutdown = !graceful_notify;
                             }
                             warn!(protocol = %self.cfg.name, error = %err, "BGP TCP session closed");
                             break;
@@ -4017,25 +4302,14 @@ impl Protocol for BgpProtocol {
                     } else {
                         self.cfg.add_path_tx
                     };
-                    match new {
-                        Some(route) => {
-                            let sk = subkey_of(&route.source, channel_multi);
-                            adj_rib_out.entry(prefix).or_default().insert(sk, route);
-                        }
-                        None => {
-                            if let Some(old_r) = old {
-                                let sk = subkey_of(&old_r.source, channel_multi);
-                                if let Some(paths) = adj_rib_out.get_mut(&prefix) {
-                                    paths.remove(&sk);
-                                    if paths.is_empty() {
-                                        adj_rib_out.remove(&prefix);
-                                    }
-                                }
-                            } else {
-                                adj_rib_out.remove(&prefix);
-                            }
-                        }
-                    }
+                    self.update_adj_rib_out(
+                        &ctx.roa_table,
+                        &mut adj_rib_out,
+                        prefix,
+                        new,
+                        old.as_ref(),
+                        channel_multi,
+                    );
                     if dirty_prefix_set.insert(prefix) {
                         dirty_prefixes.push_back(prefix);
                     }
@@ -4045,6 +4319,23 @@ impl Protocol for BgpProtocol {
             // REV-30: Publish true BGP session Down state for BMP
             ctx.bgp_sessions
                 .report_down(&self.cfg.name, down_reason, down_notify_pdu.take());
+
+            // RFC 4724 §4.2 / RFC 8538 §4.1: routes still stale from the previous restart do not
+            // survive another one, except for a while if both sides expect frequent restarts.
+            if let Some(refreshed) = &gr_refreshed {
+                if !graceful_notify || stale_since.elapsed() > MAX_STALE_TIME {
+                    stale_since = tokio::time::Instant::now();
+                    let stale: Vec<_> = adj_rib_in
+                        .extract_if(|key, _| !refreshed.contains(key))
+                        .map(|(key, _)| key)
+                        .collect();
+                    for path in stale {
+                        self.remove_from_table(path, &ctx, secondary_ch.as_ref()).await;
+                    }
+                }
+            } else {
+                stale_since = tokio::time::Instant::now();
+            }
 
             if !clean_shutdown
                 && self.cfg.graceful_restart != GracefulRestart::Off
@@ -4056,6 +4347,10 @@ impl Protocol for BgpProtocol {
                 let _ = ctx.channel.begin_refresh().await;
                 if let Some(ref sec) = secondary_ch {
                     let _ = sec.begin_refresh().await;
+                }
+                // A route refresh ends with its session.
+                for imp in adj_rib_in.values_mut() {
+                    imp.refresh_pending = false;
                 }
                 gr_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(gr_secs));
             } else {

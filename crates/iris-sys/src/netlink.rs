@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use ipnet::{Ipv4Net, Ipv6Net};
 use iris_types::{AddrFamily, InterfaceInfo, NetAddr, Nexthop, RouteDest};
-use netlink_packet_route::address::AddressAttribute;
+use netlink_packet_route::address::{AddressAttribute, AddressHeaderFlag};
 use netlink_packet_route::link::{LinkAttribute, LinkFlag};
 use netlink_packet_route::route::{
     RouteAddress, RouteAttribute, RouteFlag, RouteMessage, RouteNextHop, RouteNextHopFlag,
@@ -22,15 +22,19 @@ use rtnetlink::constants::{
     RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK,
 };
 use rtnetlink::{Handle, IpVersion, new_connection};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
-use crate::{KernelBackend, KernelRoute, RTPROT_IRIS, SysError};
+use crate::{KernelBackend, KernelRoute, RTPROT_IRIS, SysError, VirtualLink};
 
 pub struct LinuxNetlinkBackend {
     handle: Handle,
     /// REV-27: Linux RTNETLINK allows only one in-flight `NLM_F_DUMP` per socket; serialize
     /// all dump queries across concurrent protocol tasks so callers never hit `-EBUSY`.
     dump_lock: tokio::sync::Mutex<()>,
+    /// A connection of its own for interfaces and addresses, so that nobody who asks for them has
+    /// to wait until a large routing table has been read.
+    links: Handle,
+    links_lock: tokio::sync::Mutex<()>,
     ifindex_cache: RwLock<HashMap<String, u32>>,
 }
 
@@ -45,21 +49,26 @@ fn is_transient_netlink_err(err: &str) -> bool {
 impl LinuxNetlinkBackend {
     /// Opens an RTNETLINK socket and spawns the background netlink connection driver on Tokio.
     pub fn connect() -> Result<Self, SysError> {
-        let (connection, handle, _) =
-            new_connection().map_err(|e| SysError::Netlink(e.to_string()))?;
-        tokio::spawn(connection);
+        let connect = || {
+            let (connection, handle, _) =
+                new_connection().map_err(|e| SysError::Netlink(e.to_string()))?;
+            tokio::spawn(connection);
+            Ok::<_, SysError>(handle)
+        };
         Ok(Self {
-            handle,
+            handle: connect()?,
             dump_lock: tokio::sync::Mutex::new(()),
+            links: connect()?,
+            links_lock: tokio::sync::Mutex::new(()),
             ifindex_cache: RwLock::new(HashMap::new()),
         })
     }
 
     /// Resolves an interface name to its live kernel `ifindex` without stale caching (KRT-9).
     async fn resolve_ifindex(&self, name: &str) -> Result<u32, SysError> {
-        let _guard = self.dump_lock.lock().await;
+        let _guard = self.links_lock.lock().await;
         let mut links = self
-            .handle
+            .links
             .link()
             .get()
             .match_name(name.to_string())
@@ -108,7 +117,7 @@ impl LinuxNetlinkBackend {
 
     async fn list_interfaces_once(&self) -> Result<Vec<InterfaceInfo>, SysError> {
         let mut by_idx: HashMap<u32, InterfaceInfo> = HashMap::new();
-        let mut links = self.handle.link().get().execute();
+        let mut links = self.links.link().get().execute();
         while let Some(link) = links
             .try_next()
             .await
@@ -116,6 +125,7 @@ impl LinuxNetlinkBackend {
         {
             let index = link.header.index;
             let up = link.header.flags.contains(&LinkFlag::Up);
+            let carrier = link.header.flags.contains(&LinkFlag::LowerUp);
             let mut name = format!("if{index}");
             let mut mtu = 1500;
             for attr in link.attributes {
@@ -132,13 +142,14 @@ impl LinuxNetlinkBackend {
                     name,
                     up,
                     mtu,
+                    carrier,
                     addrs: Vec::new(),
                     peer_addrs: Vec::new(),
                 },
             );
         }
 
-        let mut addrs = self.handle.address().get().execute();
+        let mut addrs = self.links.address().get().execute();
         while let Some(addr_msg) = addrs
             .try_next()
             .await
@@ -211,6 +222,62 @@ impl LinuxNetlinkBackend {
         Ok(routes)
     }
 
+    async fn build_virtual_link(&self, link: &VirtualLink) -> Result<(), SysError> {
+        let failed = |e: rtnetlink::Error| {
+            SysError::Netlink(format!("cannot create {} on {}: {e}", link.name, link.parent))
+        };
+
+        // Otherwise the parent also answers for the virtual addresses, with its own MAC address,
+        // and announces them with it when it looks for a neighbor.
+        raise_sysctl(&link.parent, "arp_ignore", 1);
+        raise_sysctl(&link.parent, "arp_announce", 2);
+
+        // In bridge mode, the parent still gets packets that come from the same virtual MAC.
+        let mut req = self.links.link().add().macvlan(
+            link.name.clone(),
+            link.parent_index,
+            MACVLAN_MODE_BRIDGE,
+        );
+        let msg = req.message_mut();
+        msg.header.flags.clear(); // Not up yet
+        msg.attributes.push(LinkAttribute::Address(link.mac.to_vec()));
+        req.execute().await.map_err(failed)?;
+
+        for (family, key, value) in [
+            ("ipv4", "arp_ignore", 1),
+            // Packets come in here, but the way back is through the parent.
+            ("ipv4", "rp_filter", 2),
+            ("ipv6", "accept_ra", 0),
+            ("ipv6", "accept_dad", 0),
+            // No address derived from the MAC address, which other routers have, too
+            ("ipv6", "addr_gen_mode", 1),
+        ] {
+            set_sysctl(family, &link.name, key, value);
+        }
+
+        let index = self.resolve_ifindex(&link.name).await?;
+        self.links
+            .link()
+            .set(index)
+            .up()
+            .execute()
+            .await
+            .map_err(failed)?;
+        for addr in &link.addrs {
+            let (ip, prefix_len) = match addr {
+                NetAddr::V4(n) => (IpAddr::V4(n.addr()), n.prefix_len()),
+                NetAddr::V6(n) => (IpAddr::V6(n.addr()), n.prefix_len()),
+            };
+            let mut req = self.links.address().add(index, ip, prefix_len);
+            if ip.is_ipv6() {
+                // The address may be in use by the router that is being replaced.
+                req.message_mut().header.flags.push(AddressHeaderFlag::Nodad);
+            }
+            req.execute().await.map_err(failed)?;
+        }
+        Ok(())
+    }
+
     fn subscribe_groups(
         &self,
         groups: u32,
@@ -263,7 +330,7 @@ impl KernelBackend for LinuxNetlinkBackend {
     async fn list_interfaces(&self) -> Result<Vec<InterfaceInfo>, SysError> {
         for attempt in 0..4u32 {
             let res = {
-                let _guard = self.dump_lock.lock().await;
+                let _guard = self.links_lock.lock().await;
                 self.list_interfaces_once().await
             };
             match res {
@@ -546,12 +613,74 @@ impl KernelBackend for LinuxNetlinkBackend {
             .map_err(|e| SysError::Netlink(e.to_string()))
     }
 
+    async fn create_virtual_link(&self, link: &VirtualLink) -> Result<(), SysError> {
+        self.delete_virtual_link(&link.name).await?;
+        let result = self.build_virtual_link(link).await;
+        if result.is_err() {
+            let _ = self.delete_virtual_link(&link.name).await;
+        }
+        result
+    }
+
+    async fn delete_virtual_link(&self, name: &str) -> Result<(), SysError> {
+        let failed =
+            |e: rtnetlink::Error| SysError::Netlink(format!("cannot delete {name}: {e}"));
+        let found = {
+            let _guard = self.links_lock.lock().await;
+            let mut links = self.links.link().get().match_name(name.into()).execute();
+            links.try_next().await
+        };
+        let index = match found {
+            Ok(Some(link)) => link.header.index,
+            Ok(None) => return Ok(()),
+            Err(e) if errno(&e) == Some(ENODEV) => return Ok(()),
+            Err(e) => return Err(failed(e)),
+        };
+        match self.links.link().del(index).execute().await {
+            Err(e) if errno(&e) != Some(ENODEV) => Err(failed(e)),
+            _ => Ok(()),
+        }
+    }
+
     fn subscribe_interface_events(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
         self.subscribe_groups(RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR, false)
     }
 
     fn subscribe_route_events(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
         self.subscribe_groups(RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE, true)
+    }
+}
+
+const MACVLAN_MODE_BRIDGE: u32 = 4;
+const ENODEV: i32 = 19;
+
+fn errno(err: &rtnetlink::Error) -> Option<i32> {
+    match err {
+        rtnetlink::Error::NetlinkError(msg) => msg.code.map(|code| -code.get()),
+        _ => None,
+    }
+}
+
+fn sysctl_path(family: &str, link: &str, key: &str) -> String {
+    format!("/proc/sys/net/{family}/conf/{link}/{key}")
+}
+
+/// Best effort: `/proc/sys` can be read-only in containers, and IPv6 may be turned off.
+fn set_sysctl(family: &str, link: &str, key: &str, value: u8) {
+    let path = sysctl_path(family, link, key);
+    match std::fs::write(&path, value.to_string()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            warn!(path, value, error = %e, "cannot change a kernel setting");
+        }
+        _ => {}
+    }
+}
+
+fn raise_sysctl(link: &str, key: &str, value: u8) {
+    let current = std::fs::read_to_string(sysctl_path("ipv4", link, key));
+    if current.is_ok_and(|c| c.trim().parse::<u8>().is_ok_and(|c| c < value)) {
+        info!(link, key, value, "changing a kernel setting for virtual addresses");
+        set_sysctl("ipv4", link, key, value);
     }
 }
 

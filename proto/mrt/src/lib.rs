@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
-use iris_proto_bgp::packet::{
+use iris_bgp::packet::{
     ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, BgpOrigin, PathAttribute, UpdateMessage,
     encode_message,
 };
@@ -291,7 +291,7 @@ fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Option<Vec<u8>> 
         }
     }
     // Reuse BGP UPDATE encoder to get exact RFC 4271 attribute wire bytes
-    let dummy_upd = iris_proto_bgp::BgpMessage::Update(UpdateMessage {
+    let dummy_upd = iris_bgp::BgpMessage::Update(UpdateMessage {
         withdrawn_routes: Vec::new(),
         withdrawn_path_ids: Vec::new(),
         attributes: attrs,

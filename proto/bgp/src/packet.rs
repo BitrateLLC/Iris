@@ -24,6 +24,8 @@ pub const COMM_GRACEFUL_SHUTDOWN: (u16, u16) = (0xFFFF, 0x0000);
 pub const COMM_NO_EXPORT: (u16, u16) = (0xFFFF, 0xFF01);
 pub const COMM_NO_ADVERTISE: (u16, u16) = (0xFFFF, 0xFF02);
 pub const COMM_NO_EXPORT_SUBCONFED: (u16, u16) = (0xFFFF, 0xFF03);
+/// RFC 7999: the neighbor asks to discard traffic to the prefix.
+pub const COMM_BLACKHOLE: (u16, u16) = (0xFFFF, 0x029A);
 
 // Message type codes
 pub const MSG_OPEN: u8 = 1;
@@ -35,12 +37,28 @@ pub const MSG_ROUTE_REFRESH: u8 = 5;
 // Capability codes
 pub const CAP_MULTIPROTOCOL: u8 = 1;
 pub const CAP_ROUTE_REFRESH: u8 = 2;
+pub const CAP_ORF: u8 = 3;
 pub const CAP_EXTENDED_NEXT_HOP: u8 = 5;
 pub const CAP_BGP_ROLE: u8 = 9;
 pub const CAP_GRACEFUL_RESTART: u8 = 64;
 pub const CAP_FOUR_OCTET_ASN: u8 = 65;
 pub const CAP_ADD_PATH: u8 = 69;
 pub const CAP_ENHANCED_ROUTE_REFRESH: u8 = 70;
+
+/// RFC 8538 "N" bit of the Graceful Restart capability.
+const GR_FLAG_NOTIFICATION: u16 = 0x4000;
+
+// RFC 5291 / RFC 5292
+pub const ORF_RECEIVE: u8 = 1;
+pub const ORF_SEND: u8 = 2;
+const ORF_TYPE_PREFIX: u8 = 64;
+const ORF_IMMEDIATE: u8 = 1;
+const ORF_DEFER: u8 = 2;
+
+// RFC 4486 / RFC 8538 / RFC 9384 Cease subcodes
+pub const NOTIFY_CEASE: u8 = 6;
+pub const CEASE_HARD_RESET: u8 = 9;
+pub const CEASE_BFD_DOWN: u8 = 10;
 
 // RFC 7911 Add-Path send/receive capability flags
 pub const ADD_PATH_RX: u8 = 1;
@@ -134,8 +152,12 @@ pub enum BgpCapability {
     Multiprotocol { afi: u16, safi: u8 },
     RouteRefresh,
     EnhancedRouteRefresh,
+    /// RFC 5291: list of `(afi, safi, send_receive_flags)` for Address Prefix ORFs.
+    PrefixOrf(Vec<(u16, u8, u8)>),
     GracefulRestart {
         restart_time: u16,
+        /// RFC 8538: a NOTIFICATION other than a Hard Reset is handled like a restart, too.
+        notification: bool,
         /// Per-AFI `(afi, safi, forwarding_state_preserved)`. Cold start sets `false`.
         afis: Vec<(u16, u8, bool)>,
     },
@@ -232,13 +254,32 @@ impl OpenMessage {
     /// family, which means it only helps others to restart (RFC 4724 §3).
     pub fn graceful_restart_time(&self) -> Option<u16> {
         for cap in &self.capabilities {
-            if let BgpCapability::GracefulRestart { restart_time, afis } = cap
+            if let BgpCapability::GracefulRestart { restart_time, afis, .. } = cap
                 && !afis.is_empty()
             {
                 return Some(*restart_time);
             }
         }
         None
+    }
+
+    pub fn supports_graceful_notification(&self) -> bool {
+        self.capabilities.iter().any(|c| {
+            matches!(c, BgpCapability::GracefulRestart { notification: true, .. })
+        })
+    }
+
+    /// What the sender wants to do with Address Prefix ORFs: [`ORF_RECEIVE`], [`ORF_SEND`] or both.
+    pub fn prefix_orf_flags(&self, afi: u16, safi: u8) -> u8 {
+        self.capabilities
+            .iter()
+            .filter_map(|c| match c {
+                BgpCapability::PrefixOrf(entries) => Some(entries),
+                _ => None,
+            })
+            .flatten()
+            .find(|&&(a, s, _)| (a, s) == (afi, safi))
+            .map_or(0, |&(_, _, flags)| flags)
     }
 
     /// Returns `true` if peer advertised Graceful Restart with the Forwarding State bit (`F=1`)
@@ -410,6 +451,34 @@ impl NotificationMessage {
         }
     }
 
+    /// RFC 8538: wraps the message in a Hard Reset, which ends the session for good even if both
+    /// sides handle other NOTIFICATION messages like a restart.
+    pub fn into_hard_reset(self) -> Self {
+        let mut data = vec![self.code, self.subcode];
+        data.extend(self.data);
+        Self {
+            code: NOTIFY_CEASE,
+            subcode: CEASE_HARD_RESET,
+            data,
+        }
+    }
+
+    pub fn is_hard_reset(&self) -> bool {
+        (self.code, self.subcode) == (NOTIFY_CEASE, CEASE_HARD_RESET)
+    }
+
+    /// The message inside a Hard Reset, else the message itself.
+    pub fn reason(&self) -> Self {
+        match self.data[..] {
+            [code, subcode, ref data @ ..] if self.is_hard_reset() => Self {
+                code,
+                subcode,
+                data: data.to_vec(),
+            },
+            _ => self.clone(),
+        }
+    }
+
     /// RFC 8203 / RFC 9003: extracts the UTF-8 Administrative Shutdown Communication if present.
     pub fn shutdown_comm(&self) -> Option<&str> {
         if self.code != 6 || (self.subcode != 2 && self.subcode != 4) || self.data.is_empty() {
@@ -430,6 +499,116 @@ pub enum BgpMessage {
     Notification(NotificationMessage),
     Keepalive,
     RouteRefresh { afi: u16, subtype: u8, safi: u8 },
+    /// ROUTE-REFRESH that changes the receiver's outbound route filter (RFC 5291).
+    OrfRefresh {
+        afi: u16,
+        safi: u8,
+        /// Whether to announce the routes again now, not only after the next ROUTE-REFRESH.
+        immediate: bool,
+        /// Changes to the Address Prefix ORF. Empty if the message only has ORFs of other types.
+        changes: Vec<OrfChange>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrfChange {
+    Add(OrfEntry),
+    Remove(OrfEntry),
+    RemoveAll,
+}
+
+/// Address Prefix ORF entry (RFC 5292). A length limit of 0 is unspecified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrfEntry {
+    pub seq: u32,
+    pub permit: bool,
+    pub prefix: NetAddr,
+    pub min_len: u8,
+    pub max_len: u8,
+}
+
+fn encode_orf_changes(changes: &[OrfChange]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for change in changes {
+        let (action, e) = match change {
+            OrfChange::Add(e) => (0, e),
+            OrfChange::Remove(e) => (1, e),
+            OrfChange::RemoveAll => {
+                out.push(2 << 6);
+                continue;
+            }
+        };
+        out.push(action << 6 | u8::from(!e.permit) << 5);
+        out.extend_from_slice(&e.seq.to_be_bytes());
+        let len = e.prefix.prefix_len();
+        out.extend_from_slice(&[e.min_len, e.max_len, len]);
+        let octets = match e.prefix {
+            NetAddr::V4(n) => n.network().octets().to_vec(),
+            NetAddr::V6(n) => n.network().octets().to_vec(),
+        };
+        out.extend_from_slice(&octets[..usize::from(len).div_ceil(8)]);
+    }
+    out
+}
+
+/// `None` if an entry has an unknown or invalid value, or is cut off.
+fn decode_orf_changes(afi: u16, mut body: &[u8]) -> Option<Vec<OrfChange>> {
+    let mut changes = Vec::new();
+    while let [common, rest @ ..] = body {
+        let action = common >> 6;
+        if action == 2 {
+            changes.push(OrfChange::RemoveAll);
+            body = rest;
+            continue;
+        }
+        let (fixed, rest) = rest.split_first_chunk::<7>()?;
+        let [s0, s1, s2, s3, min_len, max_len, len] = *fixed;
+        let (octets, rest) = rest.split_at_checked(usize::from(len).div_ceil(8))?;
+        let prefix = if afi == AFI_IPV4 {
+            let mut buf = [0; 4];
+            buf.get_mut(..octets.len())?.copy_from_slice(octets);
+            NetAddr::V4(Ipv4Net::new(buf.into(), len).ok()?.trunc())
+        } else {
+            let mut buf = [0; 16];
+            buf.get_mut(..octets.len())?.copy_from_slice(octets);
+            NetAddr::V6(Ipv6Net::new(buf.into(), len).ok()?.trunc())
+        };
+        let entry = OrfEntry {
+            seq: u32::from_be_bytes([s0, s1, s2, s3]),
+            permit: common & 0x20 == 0,
+            prefix,
+            min_len,
+            max_len,
+        };
+        changes.push(match action {
+            0 => OrfChange::Add(entry),
+            1 => OrfChange::Remove(entry),
+            _ => return None,
+        });
+        body = rest;
+    }
+    Some(changes)
+}
+
+fn decode_orf_refresh(afi: u16, safi: u8, body: &[u8]) -> Option<BgpMessage> {
+    let (&when, mut body) = body.split_first()?;
+    let mut changes = Vec::new();
+    while !body.is_empty() {
+        let (&[orf_type, l0, l1], rest) = body.split_first_chunk::<3>()?;
+        let (entries, rest) = rest.split_at_checked(u16::from_be_bytes([l0, l1]).into())?;
+        if orf_type == ORF_TYPE_PREFIX {
+            // RFC 5291 §6: an invalid entry removes everything received so far.
+            changes
+                .extend(decode_orf_changes(afi, entries).unwrap_or_else(|| vec![OrfChange::RemoveAll]));
+        }
+        body = rest;
+    }
+    Some(BgpMessage::OrfRefresh {
+        afi,
+        safi,
+        immediate: when != ORF_DEFER,
+        changes,
+    })
 }
 
 pub async fn read_message<R: AsyncRead + Unpin>(
@@ -505,6 +684,22 @@ pub fn encode_message_opts(msg: &BgpMessage, opts: BgpCodecOpts) -> Result<Vec<u
             b.push(*safi);
             (MSG_ROUTE_REFRESH, b)
         }
+        BgpMessage::OrfRefresh {
+            afi,
+            safi,
+            immediate,
+            changes,
+        } => {
+            let entries = encode_orf_changes(changes);
+            let len = u16::try_from(entries.len())
+                .map_err(|_| BgpCodecError::InvalidLength(u16::MAX))?
+                .to_be_bytes();
+            let when = if *immediate { ORF_IMMEDIATE } else { ORF_DEFER };
+            let mut b = afi.to_be_bytes().to_vec();
+            b.extend_from_slice(&[0, *safi, when, ORF_TYPE_PREFIX, len[0], len[1]]);
+            b.extend(entries);
+            (MSG_ROUTE_REFRESH, b)
+        }
     };
 
     let total_len = BGP_HEADER_LEN + body.len();
@@ -555,18 +750,35 @@ pub fn decode_body_opts(
             Ok(BgpMessage::Keepalive)
         }
         MSG_ROUTE_REFRESH => {
-            if body.len() != 4 {
-                return Err(BgpCodecError::InvalidLength(
-                    (BGP_HEADER_LEN + body.len()) as u16,
-                ));
+            let invalid = || BgpCodecError::InvalidLength((BGP_HEADER_LEN + body.len()) as u16);
+            let (&[a0, a1, subtype, safi], rest) =
+                body.split_first_chunk::<4>().ok_or_else(invalid)?;
+            let afi = u16::from_be_bytes([a0, a1]);
+            if rest.is_empty() {
+                Ok(BgpMessage::RouteRefresh { afi, subtype, safi })
+            } else if subtype == RR_SUBTYPE_NORMAL && matches!(afi, AFI_IPV4 | AFI_IPV6) {
+                decode_orf_refresh(afi, safi, rest).ok_or_else(invalid)
+            } else {
+                Err(invalid())
             }
-            let afi = u16::from_be_bytes([body[0], body[1]]);
-            let subtype = body[2];
-            let safi = body[3];
-            Ok(BgpMessage::RouteRefresh { afi, subtype, safi })
         }
         other => Err(BgpCodecError::UnknownMessageType(other)),
     }
+}
+
+fn decode_orf_capability(mut data: &[u8]) -> Option<Vec<(u16, u8, u8)>> {
+    let mut entries = Vec::new();
+    while !data.is_empty() {
+        let (&[a0, a1, _, safi, count], rest) = data.split_first_chunk::<5>()?;
+        let (types, rest) = rest.split_at_checked(usize::from(count) * 2)?;
+        for &[orf_type, flags] in types.as_chunks::<2>().0 {
+            if orf_type == ORF_TYPE_PREFIX {
+                entries.push((u16::from_be_bytes([a0, a1]), safi, flags));
+            }
+        }
+        data = rest;
+    }
+    Some(entries)
 }
 
 fn encode_open(open: &OpenMessage) -> Result<Vec<u8>, BgpCodecError> {
@@ -589,11 +801,24 @@ fn encode_open(open: &OpenMessage) -> Result<Vec<u8>, BgpCodecError> {
                 cap_bytes.push(CAP_ENHANCED_ROUTE_REFRESH);
                 cap_bytes.push(0);
             }
-            BgpCapability::GracefulRestart { restart_time, afis } => {
+            BgpCapability::PrefixOrf(entries) => {
+                cap_bytes.push(CAP_ORF);
+                cap_bytes.push((entries.len() * 7) as u8);
+                for &(afi, safi, flags) in entries {
+                    cap_bytes.extend_from_slice(&afi.to_be_bytes());
+                    cap_bytes.extend_from_slice(&[0, safi, 1, ORF_TYPE_PREFIX, flags]);
+                }
+            }
+            BgpCapability::GracefulRestart {
+                restart_time,
+                notification,
+                afis,
+            } => {
                 let clen = 2 + afis.len() * 4;
                 cap_bytes.push(CAP_GRACEFUL_RESTART);
                 cap_bytes.push(clen as u8);
-                cap_bytes.extend_from_slice(&(restart_time & 0x0FFF).to_be_bytes());
+                let flags = if *notification { GR_FLAG_NOTIFICATION } else { 0 };
+                cap_bytes.extend_from_slice(&(restart_time & 0x0FFF | flags).to_be_bytes());
                 for &(afi, safi, fwd_preserved) in afis {
                     cap_bytes.extend_from_slice(&afi.to_be_bytes());
                     cap_bytes.push(safi);
@@ -698,7 +923,7 @@ fn decode_open(body: &[u8]) -> Result<OpenMessage, BgpCodecError> {
                     (CAP_ROUTE_REFRESH, 0) => BgpCapability::RouteRefresh,
                     (CAP_ENHANCED_ROUTE_REFRESH, 0) => BgpCapability::EnhancedRouteRefresh,
                     (CAP_GRACEFUL_RESTART, n) if n >= 2 && (n - 2) % 4 == 0 => {
-                        let restart_time = u16::from_be_bytes([cdata[0], cdata[1]]) & 0x0FFF;
+                        let flags_and_time = u16::from_be_bytes([cdata[0], cdata[1]]);
                         let mut afis = Vec::new();
                         for chunk in cdata[2..].as_chunks::<4>().0 {
                             afis.push((
@@ -707,8 +932,19 @@ fn decode_open(body: &[u8]) -> Result<OpenMessage, BgpCodecError> {
                                 (chunk[3] & 0x80) != 0,
                             ));
                         }
-                        BgpCapability::GracefulRestart { restart_time, afis }
+                        BgpCapability::GracefulRestart {
+                            restart_time: flags_and_time & 0x0FFF,
+                            notification: flags_and_time & GR_FLAG_NOTIFICATION != 0,
+                            afis,
+                        }
                     }
+                    (CAP_ORF, _) => match decode_orf_capability(cdata) {
+                        Some(entries) => BgpCapability::PrefixOrf(entries),
+                        None => BgpCapability::Unknown {
+                            code,
+                            data: cdata.to_vec(),
+                        },
+                    },
                     (CAP_FOUR_OCTET_ASN, 4) => BgpCapability::FourOctetAsn(u32::from_be_bytes([
                         cdata[0], cdata[1], cdata[2], cdata[3],
                     ])),
@@ -1710,8 +1946,10 @@ mod tests {
                     safi: SAFI_UNICAST,
                 },
                 BgpCapability::RouteRefresh,
+                BgpCapability::PrefixOrf(vec![(AFI_IPV6, SAFI_UNICAST, ORF_SEND)]),
                 BgpCapability::GracefulRestart {
                     restart_time: 120,
+                    notification: true,
                     afis: vec![(AFI_IPV4, SAFI_UNICAST, false)],
                 },
                 BgpCapability::FourOctetAsn(4200000001),
@@ -1727,6 +1965,9 @@ mod tests {
             panic!("expected OPEN")
         };
         assert_eq!(open.graceful_restart_time(), Some(120));
+        assert!(open.supports_graceful_notification());
+        assert_eq!(open.prefix_orf_flags(AFI_IPV6, SAFI_UNICAST), ORF_SEND);
+        assert_eq!(open.prefix_orf_flags(AFI_IPV4, SAFI_UNICAST), 0);
         for cap in &mut open.capabilities {
             if let BgpCapability::GracefulRestart { afis, .. } = cap {
                 afis.clear();

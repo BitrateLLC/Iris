@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use iris_rib::{ChannelLimit, LimitAction};
 use iris_sys::{KRT_DEFAULT_METRIC, RT_TABLE_MAIN};
-use iris_types::{AddrFamily, BgpRole, GracefulRestart};
+use iris_types::{AddrFamily, BgpRole, DampingConfig, GracefulRestart, OrfConfig};
 
 use crate::*;
 
@@ -224,6 +224,7 @@ fn protocol(w: &mut Writer, cfg: &IrisConfig, p: &ProtocolConfig) {
         ProtocolConfig::Bmp(_) => "bmp",
         ProtocolConfig::Aggregator(_) => "aggregate",
         ProtocolConfig::Babel(_) => "babel",
+        ProtocolConfig::Vrrp(_) => "vrrp",
         ProtocolConfig::Kernel(_) => "kernel",
     };
     let header = format!("{kind} {}", p.name());
@@ -242,6 +243,7 @@ fn protocol(w: &mut Writer, cfg: &IrisConfig, p: &ProtocolConfig) {
             ProtocolConfig::Bmp(c) => bmp(w, c),
             ProtocolConfig::Aggregator(c) => aggregate(w, cfg, c),
             ProtocolConfig::Babel(c) => babel(w, cfg, c),
+            ProtocolConfig::Vrrp(c) => vrrp(w, c),
             ProtocolConfig::Kernel(c) => kernel(w, cfg, c),
         }
     });
@@ -363,10 +365,27 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
         GracefulRestart::On => {}
     }
     w.opt("graceful-restart-time", c.gr_time, 120);
+    w.flag("graceful-notification", c.graceful_notification);
     w.flag("graceful-shutdown", c.graceful_shutdown);
     w.flag("honor-graceful-shutdown", c.graceful_shutdown_auto_lp);
+    w.flag("honor-blackhole", c.honor_blackhole);
     w.flag("bfd", c.bfd);
     w.flag("rpki-reload", c.rpki_reload);
+    w.flag("send-validation-state", c.send_validation_state);
+    if let Some(d) = &c.damping {
+        let default = DampingConfig::default();
+        w.block("damping", |w| {
+            w.opt("suppress", d.suppress, default.suppress);
+            w.opt("reuse", d.reuse, default.reuse);
+            w.opt("half-life", d.half_life_secs, default.half_life_secs);
+            w.opt(
+                "max-suppress-time",
+                d.max_suppress_secs,
+                default.max_suppress_secs,
+            );
+            w.flag("monitor-only", d.monitor_only);
+        });
+    }
     w.flag("extended-next-hop", c.extended_next_hop);
     w.channel(cfg, &c.table, |w| {
         w.opt("preference", c.preference, 100);
@@ -377,6 +396,7 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
         add_paths(w, c.add_path_rx, c.add_path_tx);
         w.flag("keep-filtered", c.keep_filtered);
         w.import_limit(c.import_limit);
+        orf(w, &c.orf);
         w.policy(cfg, "import", &c.import_filter);
         w.policy(cfg, "export", &c.export_filter);
     });
@@ -394,9 +414,23 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
             add_paths(w, on(c.secondary_add_path_rx), on(c.secondary_add_path_tx));
             w.flag("keep-filtered", on(c.secondary_keep_filtered));
             w.import_limit(c.secondary_import_limit);
+            orf(w, &c.secondary_orf);
             w.policy(cfg, "import", &c.secondary_import_filter);
             w.policy(cfg, "export", &c.secondary_export_filter);
         });
+    }
+}
+
+fn orf(w: &mut Writer, c: &OrfConfig) {
+    w.flag("orf-receive", c.receive);
+    for p in &c.send {
+        let limit = |key, len: Option<u8>| len.map_or_else(String::new, |n| format!(" {key} {n}"));
+        w.line(format!(
+            "orf-send {}{}{}",
+            p.prefix,
+            limit("min", p.min_len),
+            limit("max", p.max_len)
+        ));
     }
 }
 
@@ -494,6 +528,7 @@ fn bmp(w: &mut Writer, c: &BmpProtoConfig) {
     w.line(format!("collector {}", endpoint(&c.collector)));
     w.opt("system-name", quote(&c.sys_name), quote("irisd"));
     w.some("local-as", c.local_as);
+    w.flag("loc-rib", c.loc_rib);
 }
 
 fn aggregate(w: &mut Writer, cfg: &IrisConfig, c: &AggregatorProtoConfig) {
@@ -511,6 +546,18 @@ fn aggregate(w: &mut Writer, cfg: &IrisConfig, c: &AggregatorProtoConfig) {
         w.policy(cfg, "import", &c.import_filter);
         w.policy(cfg, "export", &c.export_filter);
     });
+}
+
+fn vrrp(w: &mut Writer, c: &VrrpProtoConfig) {
+    w.line(format!("interface {}", word(&c.interface)));
+    w.line(format!("vrid {}", c.vrid));
+    for addr in &c.addresses {
+        w.line(format!("address {addr}"));
+    }
+    w.opt("priority", c.priority, 100);
+    w.opt("interval", format!("{}ms", c.interval_ms), "1000ms".into());
+    w.flag("preempt off", !c.preempt);
+    w.opt("version", c.version, 3);
 }
 
 fn babel(w: &mut Writer, cfg: &IrisConfig, c: &BabelProtoConfig) {

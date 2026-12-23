@@ -253,7 +253,7 @@ pub struct OspfConfig {
     pub broadcast: bool,
     /// Optional explicit subnet mask for broadcast Hello validation & Network-LSA origination.
     pub network_mask: Option<Ipv4Addr>,
-    /// Subscribe to `iris-proto-bfd` for millisecond neighbor down detection.
+    /// Subscribe to `iris-bfd` for millisecond neighbor down detection.
     pub bfd: bool,
     /// RFC 2328 §3.6 Stub Area: clears Options E-bit (0x02), rejects mismatched Hellos,
     /// and suppresses Type-5 AS-External LSAs.

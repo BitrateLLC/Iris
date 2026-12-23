@@ -1,5 +1,5 @@
 [package]
-name = "iris-proto-bfd"
+name = "iris-bfd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

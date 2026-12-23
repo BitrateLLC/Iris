@@ -63,6 +63,13 @@ bgp upstream {
     role customer;                       # provider、customer、peer、rs-server、rs-client（RFC 9234）
     bfd;
     rpki-reload;
+    damping {                            # 路由抖动抑制；只写 `damping;` 就使用下面这些默认值
+        suppress 6000;                   # 惩罚值达到多少就抑制
+        reuse 750;                       # 惩罚值降到多少就恢复使用
+        half-life 15m;                   # 惩罚值减半所需的时间
+        max-suppress-time 1h;
+        # monitor-only;                  # 只报告哪些路由会被抑制，不真的抑制
+    }
     rs-client;
     rr-client;
     rr-cluster-id 10.0.0.1;
@@ -71,8 +78,11 @@ bgp upstream {
     extended-next-hop;
     graceful-restart aware;              # on（默认）、off 或 aware：只协助邻居重启
     graceful-restart-time 120;
+    graceful-notification;               # 收发大多数 NOTIFICATION 后也保留路由（RFC 8538）
     graceful-shutdown;                   # 给导出的路由打标
     honor-graceful-shutdown;             # 收到打标的路由时把 LOCAL_PREF 设为 0
+    honor-blackhole;                     # 丢弃发往带 BLACKHOLE 标记的路由的流量（RFC 7999）
+    # send-validation-state;             # 仅限 iBGP：把 RPKI 验证状态告诉邻居（RFC 8097）
 
     ipv4 {
         import filter upstream-in;       # eBGP 必须写明 import 和 export
@@ -83,6 +93,8 @@ bgp upstream {
         next-hop-keep;
         igp-table master4;               # 通过这张表解析下一跳
         add-paths both;                  # rx, tx, both, off
+        orf-receive;                     # 允许邻居决定向它发送哪些路由（RFC 5291）
+        orf-send 10.0.0.0/8 max 24;      # 请邻居只发这些前缀；可以写多条
     }
     ipv6 {
         next-hop-address 2001:db8::1;    # 只能用在写在后面的那个地址族
@@ -102,6 +114,18 @@ bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
 `range` 不写 `as` 时会接受任何 AS，因此同样必须写明 `import` 和 `export`。`local` 地址和邻居地址必须属于同一地址族。
 
 开启 `extended-next-hop` 后，IPv4 路由可以使用 IPv6 下一跳。如果 `ipv4` 设置了 `igp-table`，这类下一跳会依次使用 `ipv6` 块的 `igp-table`、`ipv6` 块的路由表，最后是 `master6`。
+
+`damping`（RFC 2439，默认阈值按 RFC 7196）只能用于 eBGP，默认关闭。路由每被撤销一次，惩罚值加 1000；属性每变化一次，加 500；重新通告和会话断开都不加。惩罚值每过一个 `half-life` 减半。被抑制的路由不参与选路，也不会再通告出去；最后一次抖动后最多过 `max-suppress-time` 就会自动恢复。`irisctl show damping` 列出最近抖动过的路由，`irisctl restart <名称>` 清空该会话的抖动记录。开启 `monitor-only` 后只累计惩罚值，不抑制任何路由，会话状态里显示的是 `would damp:N` 而不是 `damped:N`。用 `irisctl configure` 开关 `damping` 或修改它的选项（包括 `monitor-only`）都不会重启会话；只要没有关闭 `damping`，抖动记录就会保留，按新选项该抑制或该恢复的路由会立即处理。每个会话最多保留 100000 条路由的记录，超出时先丢弃未被抑制、惩罚值最低的。BIRD 没有这个功能，所以 `irisd convert` 不会写出这个选项。
+
+`graceful-notification`（RFC 8538）要求双方都开启 graceful restart，且邻居支持该功能。开启后，hold timer 超时和大多数导致会话中断的错误也不会清掉路由。以下情况仍会立即删除路由：执行 `irisctl disable` 或 `restart`、BFD 断开、邻居明确要求彻底断开（Hard Reset）。
+
+`honor-blackhole` 会把收到的带 `65535:666` 团体字的路由装成黑洞路由，并加上 `no-export`。**导入策略必须只接受属于该邻居的前缀**，否则它可以让任何人断网；同时要放行 /32、/128 这样的长前缀。
+
+`send-validation-state` 会给发出的每条路由附上源验证状态，ROA 变化时自动更新；本机没有任何 ROA 时，收到的状态原样转发。过滤器里可以用 `(ovs, ROA_VALID)`、`(ovs, ROA_UNKNOWN)`、`(ovs, ROA_INVALID)` 判断或设置，例如 `if (ovs, ROA_INVALID) ~ bgp_ext_community then reject;`。从 eBGP 收到的状态一律删除。
+
+`orf-send 前缀 [min N] [max N]` 请邻居只通告匹配的路由，省去先发送再拒绝的开销。这只是请求：邻居没有开启 `orf-receive`（RFC 5291 和 5292）时会忽略它，所以导入策略仍然要拒绝不需要的路由。不写 `min` 和 `max` 时只匹配该前缀本身；写了 `max` 就包含不超过该长度的更长前缀。开启 `orf-receive` 后，如果邻居声明要发过滤条件，在收到之前不会向它发送任何路由。
+
+这五个选项 BIRD 都没有，所以 `irisd convert` 不会写出它们。
 
 两个地址族的选项互不影响：`ipv4` 里的设置不会用到 `ipv6` 上。
 
@@ -144,6 +168,38 @@ bfd peers {
     neighbor 10.0.0.2 { min-tx 300ms; min-rx 300ms; multiplier 3; }
 }
 ```
+
+## VRRP
+
+一组路由器共用虚拟地址，主机把它当作网关（RFC 9568）。仅支持 Linux。
+
+```
+vrrp gw4 {
+    interface eth0;
+    vrid 5;                                 # 1 到 255，同组路由器必须一致
+    address 10.0.2.1;                       # 可以写多个；一个块只能用一种地址族
+    priority 150;                           # 默认 100；255 总是抢占
+    interval 1s;                            # 默认 1s；10ms 到 40.95s
+    preempt off;                            # 不抢占优先级更低的路由器
+    version 2;                              # RFC 3768，仅 IPv4；默认是 3
+}
+vrrp gw6 { interface eth0; vrid 5; address 2001:db8:2::1; }
+```
+
+- 路由器处于 Active 时，Iris 把这些地址放在自己创建的接口 `iris4-…` 或 `iris6-…` 上，并使用虚拟 MAC
+  地址；其他路由器接管后会删除该接口。不要自己把这些地址加到 `eth0` 上。`direct` 会忽略这些接口，除非
+  `interfaces` 中的模式匹配到它们。
+- `eth0` 必须有自己的地址；IPv6 需要的是链路本地地址。没有写虚拟链路本地地址时，会自动加上
+  `fe80::200:5eff:fe00:2XX`（XX 是十六进制的 VRID）。
+- Iris 会把 `eth0` 的 `arp_ignore` 设为 1、`arp_announce` 设为 2，之后不会恢复。
+- IP 转发需要自己打开。Iris 不发送 IPv6 路由器通告：请在主机上把虚拟链路本地地址配置为网关，或者用
+  radvd 之类的程序通告。
+- 同组路由器的 `version`、`address` 必须一致，`version 2` 还要求 `interval` 一致；不一致时会写日志。
+  不支持认证。
+- 对于 IPv4 上的版本 3，FRR 和 Keepalived 的校验和包含伪首部，而 RFC 9568 规定不包含。Iris 两种都接受，
+  发送时采用收到的第一台路由器的格式。
+- 修改运行中的 `vrrp` 块的选项会重启它，期间其他路由器会短暂接管。
+- 如果 Iris 被 `SIGKILL` 杀死，该接口会一直保留到 Iris 再次运行。
 
 ## 静态、直连、内核、管道和聚合
 
@@ -203,8 +259,11 @@ bmp monitor {
     collector 192.0.2.20 port 11019;
     system-name "core1";
     local-as $MY_AS;
+    loc-rib;                             # 同时上报路由表本身（RFC 9069）
 }
 ```
+
+`bmp` 默认上报最优的 BGP 路由，每条归在来源邻居名下。`loc-rib` 会额外上报该表里所有来源的最优路由，归在一个单独的对等体（类型 3）名下；它要求设置 `local-as`。
 
 ## 从 BIRD 转换
 

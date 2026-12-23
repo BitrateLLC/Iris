@@ -85,6 +85,8 @@ enum ShowTarget {
     Interfaces,
     /// List active BFD sessions and negotiated timers
     Bfd,
+    /// List BGP routes that flapped recently and the ones suppressed for it
+    Damping,
     /// Display daemon RIB/ROA/HostCache memory & object counts
     Memory,
     /// Display routes in RIB tables
@@ -167,6 +169,9 @@ fn command_to_request(command: Command) -> Result<(RpcRequest, bool)> {
         Command::Show {
             target: ShowTarget::Bfd,
         } => (RpcRequest::ShowBfdSessions, false),
+        Command::Show {
+            target: ShowTarget::Damping,
+        } => (RpcRequest::ShowDamping, false),
         Command::Show {
             target: ShowTarget::Memory,
         } => (RpcRequest::ShowMemory, false),
@@ -338,6 +343,7 @@ fn parse_repl_request(parts: &[&str]) -> Result<(RpcRequest, bool), String> {
         ["show", "tables"] => RpcRequest::ShowTables,
         ["show", "interfaces"] => RpcRequest::ShowInterfaces,
         ["show", "bfd"] | ["show", "bfd", "sessions"] => RpcRequest::ShowBfdSessions,
+        ["show", "damping"] => RpcRequest::ShowDamping,
         ["show", "memory"] => RpcRequest::ShowMemory,
         ["show", "roa"] => RpcRequest::ShowRoa,
         ["show", "roa", "check", pfx, asn] => RpcRequest::CheckRoa {
@@ -597,6 +603,25 @@ fn print_response(resp: RpcResponse, show_all: bool) {
                     format!("{}/{}", s.min_tx_ms, s.min_rx_ms),
                     s.multiplier,
                     mode
+                );
+            }
+        }
+        RpcResponse::Damping(routes) => {
+            println!(
+                "{:<16} {:<24} {:<8} {:<8} {:<6} {:<15} Reuse in",
+                "Protocol", "Prefix", "Path ID", "Penalty", "Flaps", "State"
+            );
+            for r in routes {
+                println!(
+                    "{:<16} {:<24} {:<8} {:<8} {:<6} {:<15} {}",
+                    r.protocol,
+                    r.prefix.to_string(),
+                    r.path_id,
+                    r.penalty,
+                    r.flaps,
+                    r.state,
+                    r.reuse_in_secs
+                        .map_or_else(|| "-".into(), |s| format!("{}m{:02}s", s / 60, s % 60)),
                 );
             }
         }

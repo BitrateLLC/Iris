@@ -14,26 +14,25 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use ipnet::{Ipv4Net, Ipv6Net};
+use iris_aggregator::{AggregateRule, AggregatorConfig, AggregatorProtocol};
+use iris_babel::{BabelConfig, BabelPeerConfig, BabelProtocol};
+use iris_bfd::{BfdConfig, BfdNeighborConfig, BfdProtocol};
+use iris_bgp::{BgpPeerConfig, BgpProtocol};
+use iris_bmp::{BmpConfig, BmpProtocol};
 use iris_config::{IrisConfig, ProtocolConfig};
 use iris_core::{IrisDaemon, Protocol};
-use iris_proto_aggregator::{AggregateRule, AggregatorConfig, AggregatorProtocol};
-use iris_proto_babel::{BabelConfig, BabelPeerConfig, BabelProtocol};
-use iris_proto_bfd::{BfdConfig, BfdNeighborConfig, BfdProtocol};
-use iris_proto_bgp::{BgpPeerConfig, BgpProtocol};
-use iris_proto_bmp::{BmpConfig, BmpProtocol};
-use iris_proto_direct::DirectProtocol;
-use iris_proto_kernel::KernelProtocol;
-use iris_proto_mrt::{MrtConfig, MrtProtocol};
-use iris_proto_ospf::{
-    OspfConfig, OspfPeerConfig, OspfProtocol, OspfStubConfig, OspfTransportMode,
-};
-use iris_proto_pipe::PipeProtocol;
-use iris_proto_rpki::{RpkiConfig, RpkiProtocol};
-use iris_proto_static::{StaticProtocol, StaticRouteSpec};
+use iris_direct::DirectProtocol;
+use iris_kernel::KernelProtocol;
+use iris_mrt::{MrtConfig, MrtProtocol};
+use iris_ospf::{OspfConfig, OspfPeerConfig, OspfProtocol, OspfStubConfig, OspfTransportMode};
+use iris_pipe::PipeProtocol;
 use iris_rpc::ReconfigureHandler;
+use iris_rpki::{RpkiConfig, RpkiProtocol};
+use iris_static::{StaticProtocol, StaticRouteSpec};
 use iris_sys::KernelBackend;
 use iris_sys::memory::MemoryKernelBackend;
-use iris_types::NetAddr;
+use iris_types::{DampingConfig, NetAddr};
+use iris_vrrp::{VrrpConfig, VrrpProtocol};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
@@ -297,6 +296,8 @@ async fn apply_config(
         secondary_in_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
         secondary_out_filter: Option<Arc<dyn iris_filter::RouteFilter>>,
         trigger_proto_reload: bool,
+        /// Set for BGP sessions only.
+        damping: Option<Option<DampingConfig>>,
         new_fp: String,
         new_core_fp: String,
     }
@@ -312,7 +313,7 @@ async fn apply_config(
                 unchanged += 1;
             }
             Some((_, old_core_fp)) if !old_core_fp.is_empty() && old_core_fp == new_core_fp => {
-                // Only filter definitions changed -> stage hitless channel filter swap (no session flap!)
+                // Only filter definitions or `damping` changed -> stage hitless swap (no session flap!)
                 let roa = Some(daemon.roa_table());
                 let mut sec_tbl = None;
                 let mut sec_in = None;
@@ -395,6 +396,10 @@ async fn apply_config(
                     secondary_in_filter: sec_in,
                     secondary_out_filter: sec_out,
                     trigger_proto_reload: trigger_reload,
+                    damping: match proto_cfg {
+                        ProtocolConfig::Bgp(b) => Some(b.damping),
+                        _ => None,
+                    },
                     new_fp: new_fp.clone(),
                     new_core_fp: new_core_fp.clone(),
                 });
@@ -478,13 +483,20 @@ async fn apply_config(
                     .await;
             }
         }
+        if let Some(damping) = item.damping
+            && !daemon.damping().configure(&item.name, damping)
+        {
+            // Keeps the old fingerprint, so that the next `configure` tries again.
+            warn!(protocol = %item.name, "protocol is not ready, could not apply its damping options");
+            continue;
+        }
         daemon
             .update_protocol_fingerprints(&item.name, item.new_fp, item.new_core_fp)
             .await;
         if item.trigger_proto_reload {
             let _ = daemon.reload_protocol(&item.name).await;
         }
-        info!(protocol = %item.name, "reloaded protocol filters hitlessly");
+        info!(protocol = %item.name, "reloaded protocol options hitlessly");
         reloaded += 1;
     }
 
@@ -634,6 +646,12 @@ async fn build_protocol(
                 gr_time: b.gr_time,
                 bfd: b.bfd,
                 rpki_reload: b.rpki_reload,
+                graceful_notification: b.graceful_notification,
+                honor_blackhole: b.honor_blackhole,
+                send_validation_state: b.send_validation_state,
+                orf: b.orf.clone(),
+                secondary_orf: b.secondary_orf.clone(),
+                damping: b.damping,
                 keep_filtered: b.keep_filtered,
                 add_path_rx: b.add_path_rx,
                 add_path_tx: b.add_path_tx,
@@ -675,7 +693,7 @@ async fn build_protocol(
                     .with_context(|| format!("ospfv3 '{}' requires bind_addr", o.name))?;
                 let mut stubs = Vec::with_capacity(o.stubs.len());
                 for s in &o.stubs {
-                    stubs.push(iris_proto_ospf::v3::OspfV3StubConfig {
+                    stubs.push(iris_ospf::v3::OspfV3StubConfig {
                         prefix: Ipv6Net::from_str(&s.prefix)?,
                         cost: s.cost,
                     });
@@ -688,7 +706,7 @@ async fn build_protocol(
                             anyhow::bail!("ospfv3 '{}' peer gateway must be IPv6", o.name);
                         }
                     };
-                    peers.push(iris_proto_ospf::v3::OspfV3PeerConfig {
+                    peers.push(iris_ospf::v3::OspfV3PeerConfig {
                         peer_router_id: p.peer_router_id,
                         peer_endpoint: p.peer_endpoint,
                         gateway: gw,
@@ -696,8 +714,8 @@ async fn build_protocol(
                         cost: p.cost,
                     });
                 }
-                return Ok(Box::new(iris_proto_ospf::v3::OspfV3Protocol::new(
-                    iris_proto_ospf::v3::OspfV3Config {
+                return Ok(Box::new(iris_ospf::v3::OspfV3Protocol::new(
+                    iris_ospf::v3::OspfV3Config {
                         name: o.name.clone(),
                         table: o.table.clone(),
                         area_id: o.area_id,
@@ -737,12 +755,12 @@ async fn build_protocol(
                 });
             }
             let auth = match (&o.auth_password, o.auth_key_id) {
-                (Some(key), Some(key_id)) => iris_proto_ospf::packet::OspfAuth::Cryptographic {
+                (Some(key), Some(key_id)) => iris_ospf::packet::OspfAuth::Cryptographic {
                     key_id,
                     key: key.clone(),
                 },
-                (Some(pw), None) => iris_proto_ospf::packet::OspfAuth::Simple(pw.clone()),
-                _ => iris_proto_ospf::packet::OspfAuth::None,
+                (Some(pw), None) => iris_ospf::packet::OspfAuth::Simple(pw.clone()),
+                _ => iris_ospf::packet::OspfAuth::None,
             };
             let mut peers = Vec::with_capacity(o.peers.len());
             for p in &o.peers {
@@ -783,6 +801,17 @@ async fn build_protocol(
                 export_filter,
             })))
         }
+        ProtocolConfig::Vrrp(v) => Ok(Box::new(VrrpProtocol::new(VrrpConfig {
+            name: v.name.clone(),
+            table: v.table.clone(),
+            interface: v.interface.clone(),
+            vrid: v.vrid,
+            addresses: v.addresses.clone(),
+            priority: v.priority,
+            interval: (v.interval_ms / 10) as u16,
+            preempt: v.preempt,
+            version: v.version,
+        }))),
         ProtocolConfig::Bfd(b) => {
             let neighbors = b
                 .neighbors
@@ -836,6 +865,7 @@ async fn build_protocol(
             collector: b.collector,
             sys_name: b.sys_name.clone(),
             local_as: b.local_as,
+            loc_rib: b.loc_rib,
         }))),
         ProtocolConfig::Aggregator(a) => {
             let in_filter = cfg.build_filter(a.import_filter.as_deref(), roa.clone())?;

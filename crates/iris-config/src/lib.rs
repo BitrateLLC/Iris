@@ -19,7 +19,8 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use iris_filter::{AcceptAllFilter, DslFilter, FilterAction, RejectAllFilter, RouteFilter};
 use iris_rib::ChannelLimit;
 use iris_types::{
-    AddrFamily, BgpRole, GracefulRestart, NetAddr, Nexthop, RoaRecord, RoaTable, RouteDest,
+    AddrFamily, BgpRole, DampingConfig, GracefulRestart, NetAddr, Nexthop, OrfConfig, RoaRecord,
+    RoaTable, RouteDest,
 };
 use thiserror::Error;
 
@@ -73,7 +74,7 @@ pub enum ProtocolConfig {
     Static(StaticProtoConfig),
     Direct(DirectProtoConfig),
     Pipe(PipeProtoConfig),
-    Bgp(BgpProtoConfig),
+    Bgp(Box<BgpProtoConfig>),
     Ospf(OspfProtoConfig),
     Bfd(BfdProtoConfig),
     Rpki(RpkiProtoConfig),
@@ -82,6 +83,7 @@ pub enum ProtocolConfig {
     Aggregator(AggregatorProtoConfig),
     Babel(BabelProtoConfig),
     Kernel(KernelProtoConfig),
+    Vrrp(VrrpProtoConfig),
 }
 
 impl ProtocolConfig {
@@ -99,6 +101,7 @@ impl ProtocolConfig {
             Self::Aggregator(c) => &c.name,
             Self::Babel(c) => &c.name,
             Self::Kernel(c) => &c.name,
+            Self::Vrrp(c) => &c.name,
         }
     }
 
@@ -116,6 +119,7 @@ impl ProtocolConfig {
             Self::Aggregator(c) => &c.table,
             Self::Babel(c) => &c.table,
             Self::Kernel(c) => &c.table,
+            Self::Vrrp(c) => &c.table,
         }
     }
 
@@ -133,6 +137,7 @@ impl ProtocolConfig {
             Self::Aggregator(c) => c.disabled,
             Self::Babel(c) => c.disabled,
             Self::Kernel(c) => c.disabled,
+            Self::Vrrp(c) => c.disabled,
         }
     }
 
@@ -152,7 +157,9 @@ impl ProtocolConfig {
             Self::Aggregator(c) => vec![&mut c.import_filter, &mut c.export_filter],
             Self::Babel(c) => vec![&mut c.import_filter, &mut c.export_filter],
             Self::Kernel(c) => vec![&mut c.import_filter, &mut c.export_filter],
-            Self::Bfd(_) | Self::Rpki(_) | Self::Mrt(_) | Self::Bmp(_) => Vec::new(),
+            Self::Bfd(_) | Self::Rpki(_) | Self::Mrt(_) | Self::Bmp(_) | Self::Vrrp(_) => {
+                Vec::new()
+            }
         }
     }
 
@@ -308,6 +315,16 @@ pub struct BgpProtoConfig {
     pub gr_time: u16,
     pub bfd: bool,
     pub rpki_reload: bool,
+    /// RFC 8538: handle NOTIFICATION messages like a restart (needs `graceful_restart`).
+    pub graceful_notification: bool,
+    /// RFC 7999: discard traffic to prefixes that the neighbor tags with BLACKHOLE.
+    pub honor_blackhole: bool,
+    /// RFC 8097: tell iBGP neighbors the origin validation state of routes.
+    pub send_validation_state: bool,
+    pub orf: OrfConfig,
+    pub secondary_orf: OrfConfig,
+    /// Route flap damping (RFC 2439).
+    pub damping: Option<DampingConfig>,
     pub keep_filtered: bool,
     pub add_path_rx: bool,
     pub add_path_tx: bool,
@@ -484,6 +501,8 @@ pub struct BmpProtoConfig {
     pub sys_name: String,
     /// Optional local BGP ASN reported in RFC 7854 Peer Up Sent OPEN messages.
     pub local_as: Option<u32>,
+    /// Also report the best routes of the table (RFC 9069); needs `local_as`.
+    pub loc_rib: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -507,6 +526,24 @@ pub struct AggregatorProtoConfig {
     pub summaries: Vec<AggregateSummaryConfig>,
     pub import_filter: Option<String>,
     pub export_filter: Option<String>,
+}
+
+/// So that an advertisement fits into one packet.
+const MAX_VRRP_ADDRESSES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct VrrpProtoConfig {
+    pub name: String,
+    /// Not used: VRRP does not deal with routes.
+    pub table: String,
+    pub disabled: bool,
+    pub interface: String,
+    pub vrid: u8,
+    pub addresses: Vec<IpAddr>,
+    pub priority: u8,
+    pub interval_ms: u32,
+    pub preempt: bool,
+    pub version: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -714,6 +751,42 @@ impl IrisConfig {
                         ))
                     })?;
                 }
+                if bgp.graceful_notification && bgp.graceful_restart == GracefulRestart::Off {
+                    return Err(ConfigError::Validation(format!(
+                        "bgp '{}' `graceful-notification` needs `graceful-restart`",
+                        bgp.name
+                    )));
+                }
+                if bgp.send_validation_state && bgp.local_as != bgp.peer_as {
+                    return Err(ConfigError::Validation(format!(
+                        "bgp '{}' `send-validation-state` only works with iBGP; other networks \
+                         would ignore it",
+                        bgp.name
+                    )));
+                }
+                if let Some(damping) = &bgp.damping {
+                    let max = damping.max_penalty();
+                    let problem = if bgp.local_as == bgp.peer_as {
+                        "only works with eBGP; suppressing iBGP routes can cause routing loops"
+                            .to_string()
+                    } else if damping.reuse >= damping.suppress {
+                        "needs `reuse` to be less than `suppress`".to_string()
+                    } else if f64::from(damping.suppress) > max {
+                        format!(
+                            "would never suppress a route: with this `reuse`, `half-life` and \
+                             `max-suppress-time`, `suppress` can be at most {}",
+                            max as u32
+                        )
+                    } else {
+                        String::new()
+                    };
+                    if !problem.is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "bgp '{}' damping {problem}",
+                            bgp.name
+                        )));
+                    }
+                }
                 if bgp.hold_time == 1 || bgp.hold_time == 2 {
                     return Err(ConfigError::Validation(format!(
                         "bgp '{}' hold-time {} is invalid per RFC 4271 (must be 0 or >= 3)",
@@ -881,9 +954,44 @@ impl IrisConfig {
             | ProtocolConfig::Mrt(_)
             | ProtocolConfig::Bmp(_)
             | ProtocolConfig::Babel(_) => {}
+            ProtocolConfig::Vrrp(v) => self.validate_vrrp(v)?,
         }
 
         Ok(())
+    }
+
+    fn validate_vrrp(&self, v: &VrrpProtoConfig) -> Result<(), ConfigError> {
+        let is_ipv6 = |v: &VrrpProtoConfig| v.addresses.first().is_some_and(IpAddr::is_ipv6);
+        let twin = self.protocols.iter().find_map(|p| match p {
+            ProtocolConfig::Vrrp(o)
+                if o.name != v.name
+                    && (&o.interface, o.vrid) == (&v.interface, v.vrid)
+                    && is_ipv6(o) == is_ipv6(v) =>
+            {
+                Some(&o.name)
+            }
+            _ => None,
+        });
+        let problem = if v.addresses.is_empty() || v.addresses.len() > MAX_VRRP_ADDRESSES {
+            format!("needs 1 to {MAX_VRRP_ADDRESSES} addresses")
+        } else if v.addresses.iter().any(|a| a.is_ipv6() != is_ipv6(v)) {
+            "has both IPv4 and IPv6 addresses; use a `vrrp` block for each family".to_string()
+        } else if v.version == 2 && is_ipv6(v) {
+            "`version 2` only works with IPv4".to_string()
+        } else if v.version == 2 && (!v.interval_ms.is_multiple_of(1000) || v.interval_ms > 255_000)
+        {
+            "with `version 2`, `interval` must be 1s to 255s in whole seconds".to_string()
+        } else if v.version != 2 && (!v.interval_ms.is_multiple_of(10) || v.interval_ms > 40_950) {
+            "`interval` must be a multiple of 10ms and at most 40950ms".to_string()
+        } else if let Some(twin) = twin {
+            format!("has the same interface, vrid and family as '{twin}'")
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::Validation(format!(
+            "vrrp '{}' {problem}",
+            v.name
+        )))
     }
 
     /// Prepends global `function ... { ... }` definitions ahead of a filter DSL script.
@@ -920,8 +1028,8 @@ impl IrisConfig {
         s
     }
 
-    /// Computes a canonical fingerprint for a protocol EXCLUDING its filter definitions/names,
-    /// allowing `irisd` to detect filter-only changes and perform hitless channel filter reload
+    /// Computes a canonical fingerprint for a protocol EXCLUDING its filter definitions/names and
+    /// `damping`, allowing `irisd` to detect changes to only these and apply them hitlessly
     /// without restarting active sessions (e.g. BGP TCP connections).
     pub fn protocol_core_fingerprint(&self, proto: &ProtocolConfig) -> String {
         let mut stripped = proto.clone();
@@ -929,6 +1037,9 @@ impl IrisConfig {
         let is_asbr = matches!(proto, ProtocolConfig::Ospf(o) if o.export_filter.is_some());
         for filter in stripped.filter_refs_mut() {
             *filter = None;
+        }
+        if let ProtocolConfig::Bgp(b) = &mut stripped {
+            b.damping = None;
         }
         format!("{stripped:?} asbr={is_asbr}")
     }

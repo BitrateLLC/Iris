@@ -283,6 +283,7 @@ mod tests {
             name: "eth0".into(),
             up: true,
             mtu: 1500,
+            carrier: true,
             addrs: vec![NetAddr::from_str("10.0.1.1/24").unwrap()],
             peer_addrs: Vec::new(),
         }]);
@@ -350,6 +351,7 @@ mod tests {
             name: "eth0".into(),
             up: false,
             mtu: 1500,
+            carrier: true,
             addrs: vec![NetAddr::from_str("10.0.1.1/24").unwrap()],
             peer_addrs: Vec::new(),
         }]);

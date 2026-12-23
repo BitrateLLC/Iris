@@ -2,13 +2,13 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-**Iris** is a pure-Rust (Rust 2024 edition) rewrite of the [BIRD2](https://bird.network.cz/) Internet Routing Daemon, organized as a 21-crate Cargo workspace with zero C/OpenSSL/`ring` dependencies.
+**Iris** is a pure-Rust (Rust 2024 edition) rewrite of the [BIRD2](https://bird.network.cz/) Internet Routing Daemon, organized as a 22-crate Cargo workspace with zero C/OpenSSL/`ring` dependencies.
 
 It has a strict configuration format of its own (`iris.conf`), a converter for existing BIRD2 configurations (`irisd convert`), an interactive `birdc`-style CLI/REPL (`irisctl`), and hitless live reconfiguration (`SIGHUP` / `irisctl configure`).
 
 ---
 
-## Architecture (21 Crates)
+## Architecture (22 Crates)
 
 | Layer | Crate | BIRD2 Analog | Responsibility |
 | :--- | :--- | :--- | :--- |
@@ -21,10 +21,11 @@ It has a strict configuration format of its own (`iris.conf`), a converter for e
 | **Core** | `crates/iris-rpc` | `sysdep/unix/io.c` | JSON-over-Unix-socket RPC protocol (`irisd` <-> `irisctl`) |
 | **Binaries** | `crates/irisd` | `bird` | Routing daemon (`-c`, `-s`, `-p/--parse-only`, `--dry-run`, `convert`, `SIGHUP` hot-reconfigure) |
 | **Binaries** | `crates/irisctl` | `birdc` | Control client & interactive `iris>` REPL |
-| **Protocols** | `proto/bgp` | `proto/bgp/` | BGP-4 / MP-BGP (IPv4 + IPv6 dual-stack single session), 4-byte ASN (RFC 6793), Route Refresh / Enhanced RR (RFC 2918 / 7313), Add-Path (RFC 7911), Extended Next Hop (RFC 8950), BGP Roles & OTC (RFC 9234), Graceful Shutdown (RFC 8326, egress tagging + opt-in `honor-graceful-shutdown`), Shutdown Communication (RFC 8203 / 9003), TX+RX GTSM (RFC 5082), `rs-client`, `next-hop-keep`, `allow-local-as`, passive `neighbor range`, `Treat-as-Withdraw` (RFC 7606), dynamic BFD |
+| **Protocols** | `proto/bgp` | `proto/bgp/` | BGP-4 / MP-BGP (IPv4 + IPv6 dual-stack single session), 4-byte ASN (RFC 6793), Route Refresh / Enhanced RR (RFC 2918 / 7313), Add-Path (RFC 7911), Extended Next Hop (RFC 8950), BGP Roles & OTC (RFC 9234), Graceful Shutdown (RFC 8326, egress tagging + opt-in `honor-graceful-shutdown`), Shutdown Communication (RFC 8203 / 9003), TX+RX GTSM (RFC 5082), `rs-client`, `next-hop-keep`, `allow-local-as`, passive `neighbor range`, `Treat-as-Withdraw` (RFC 7606), route flap damping (RFC 2439 / 7196), Hard Reset & GR for NOTIFICATIONs (RFC 8538), prefix ORF (RFC 5291 / 5292), BLACKHOLE (RFC 7999), origin validation state (RFC 8097), dynamic BFD (RFC 9384) |
 | **Protocols** | `proto/ospf` | `proto/ospf/` | OSPFv2 (RFC 2328, single-interface; multi-interface/multi-area planned): Hello/DBD/LSR/LSU/LSAck FSM, non-preemptive DR/BDR, ECMP Dijkstra SPF, Type-1/2/3/4/5 LSAs, ABR summaries & Stub Area, Simple & MD5 auth, dynamic BFD. *(OSPFv3 UDP transport is experimental and does not yet interoperate over raw IP proto 89)* |
 | **Protocols** | `proto/bfd` | `proto/bfd/` | BFD (RFC 5880 / 5881): dual-stack IPv4/IPv6 async FSM, strict packet & discriminator validation, TX+RX GTSM TTL/Hop-Limit 255, RFC 5881 ephemeral TX port, dynamic session requests from BGP & OSPF |
 | **Protocols** | `proto/babel` | `proto/babel/` | Babel (RFC 8966): feasibility distance, bidirectional IHU reachability, wildcard retractions, MTU chunking, triggered updates, startup route request |
+| **Protocols** | `proto/vrrp` | *(not in BIRD)* | VRRP version 3 for IPv4 and IPv6 (RFC 9568) and version 2 (RFC 3768): virtual MAC address on a macvlan, sub-second failover, interface tracking |
 | **Protocols** | `proto/rpki` | `proto/rpki/` | RPKI-to-Router v0/v1 (RFC 6810 / 8210): IPv4/IPv6 VRP + Router Key PDUs, atomic delta buffering, indexed O(prefix_len) `roa_check` |
 | **Protocols** | `proto/kernel` | `sysdep/linux/netlink.c` | Bidirectional Linux kernel FIB synchronization (`RTPROT_IRIS=199`, BIRD-compatible default metric `32`, RFC 8950 `RTA_VIA`, `learn`, `persist`, `ecmp-limit`, real-time interface/route reconciliation) |
 | **Protocols** | `proto/static` | `proto/static/` | IPv4/IPv6 static routes (`via`, `blackhole`, `unreachable`, `prohibit`, ECMP, gateway/interface reachability tracking) |
@@ -32,7 +33,7 @@ It has a strict configuration format of its own (`iris.conf`), a converter for e
 | **Protocols** | `proto/pipe` | `proto/pipe/` | Inter-table route piping (`transparent` & `opaque` modes, bidirectional filters) |
 | **Protocols** | `proto/aggregator` | *(Iris extension)* | Incremental supernet route summary origination & `AS_SET` aggregation *(distinct from BIRD2's attribute-merging `aggregator`)* |
 | **Protocols** | `proto/mrt` | `proto/mrt/` | MRT Table Dump v2 (RFC 6396) snapshots with `%Y/%m/%d/%H/%M/%S/%N` filename templates |
-| **Protocols** | `proto/bmp` | `proto/bmp/` | BGP Monitoring Protocol (RFC 7854) BGP-route telemetry export with bounded I/O timeouts |
+| **Protocols** | `proto/bmp` | `proto/bmp/` | BGP Monitoring Protocol (RFC 7854, Loc-RIB: RFC 9069) BGP-route telemetry export with bounded I/O timeouts |
 
 ---
 
@@ -86,6 +87,7 @@ In another terminal, inspect or control the running daemon with `irisctl`:
 ./target/debug/irisctl -s /tmp/iris.ctl show tables
 ./target/debug/irisctl -s /tmp/iris.ctl show route --all
 ./target/debug/irisctl -s /tmp/iris.ctl show bfd
+./target/debug/irisctl -s /tmp/iris.ctl show damping
 ./target/debug/irisctl -s /tmp/iris.ctl show roa --check 203.0.113.0/24 --asn 65001
 ./target/debug/irisctl -s /tmp/iris.ctl show memory
 
@@ -120,7 +122,7 @@ Like BIRD, BGP listens on port 179 of all local addresses by default. To change 
 # Strict lint check (0 warnings policy)
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run all unit & integration tests across all 21 crates
+# Run all unit & integration tests across all 22 crates
 cargo test --workspace
 ```
 

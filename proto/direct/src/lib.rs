@@ -12,6 +12,7 @@ use iris_filter::RouteFilter;
 use iris_rib::ChannelConfig;
 use iris_types::{
     AddrFamily, Nexthop, ProtoClass, RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId,
+    VIRTUAL_LINK_V4, VIRTUAL_LINK_V6,
 };
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -58,7 +59,8 @@ impl DirectProtocol {
             return false;
         }
         if self.interfaces.is_empty() {
-            return true;
+            // Virtual addresses move between routers, so they are only imported on request.
+            return !ifname.starts_with(VIRTUAL_LINK_V4) && !ifname.starts_with(VIRTUAL_LINK_V6);
         }
         self.interfaces
             .iter()
@@ -277,6 +279,7 @@ mod tests {
                 name: "lo".into(),
                 up: true,
                 mtu: 65536,
+                carrier: true,
                 addrs: vec![NetAddr::from_str("127.0.0.1/8").unwrap()],
                 peer_addrs: Vec::new(),
             },
@@ -285,6 +288,7 @@ mod tests {
                 name: "eth0".into(),
                 up: true,
                 mtu: 1500,
+                carrier: true,
                 addrs: vec![
                     NetAddr::from_str("10.0.1.5/24").unwrap(),
                     NetAddr::from_str("2001:db8::5/64").unwrap(),
@@ -296,6 +300,7 @@ mod tests {
                 name: "eth1".into(),
                 up: false,
                 mtu: 1500,
+                carrier: true,
                 addrs: vec![NetAddr::from_str("10.0.2.5/24").unwrap()],
                 peer_addrs: Vec::new(),
             },

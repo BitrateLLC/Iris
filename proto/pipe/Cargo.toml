@@ -1,5 +1,5 @@
 [package]
-name = "iris-proto-pipe"
+name = "iris-pipe"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

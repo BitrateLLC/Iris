@@ -22,6 +22,7 @@ use iris_types::{
     AsPathSegment, ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, RoaStatus, RoaTable, RouteDest,
     RouteEntry, RouteSource, as_path_contains, as_path_first_as, as_path_len, as_path_origin_as,
     as_path_prepend, encode_ext_comm_as2, encode_ext_comm_as4, encode_ext_comm_ipv4,
+    ext_comm_validation_state,
 };
 use thiserror::Error;
 
@@ -630,12 +631,24 @@ impl Parser {
 
     fn parse_ext_comm_inner(&mut self) -> Result<u64, DslError> {
         let kind = self.expect_ident()?;
+        if kind == "ovs" {
+            // RFC 8097 origin validation state
+            self.expect(Token::Comma)?;
+            return match self.expect_ident()?.as_str() {
+                "ROA_VALID" => Ok(ext_comm_validation_state(RoaStatus::Valid)),
+                "ROA_UNKNOWN" => Ok(ext_comm_validation_state(RoaStatus::Unknown)),
+                "ROA_INVALID" => Ok(ext_comm_validation_state(RoaStatus::Invalid)),
+                other => Err(DslError::Parse(format!(
+                    "expected ROA_VALID, ROA_UNKNOWN or ROA_INVALID, got '{other}'"
+                ))),
+            };
+        }
         let sub_type: u8 = match kind.as_str() {
             "rt" => 0x02,
             "ro" => 0x03,
             other => {
                 return Err(DslError::Parse(format!(
-                    "unsupported extended community kind '{other}' (expected 'rt' or 'ro')"
+                    "unsupported extended community kind '{other}' (expected 'rt', 'ro' or 'ovs')"
                 )));
             }
         };
@@ -1290,8 +1303,8 @@ impl Parser {
 
     /// Parses a parenthesized tuple literal `(a, b)`, `(a, b, c)`, `(rt, a, b)` or grouped expr `(expr)`.
     fn parse_paren_expr_or_tuple(&mut self) -> Result<Expr, DslError> {
-        // Extended community literal: `(rt, ...)` or `(ro, ...)`
-        if matches!(self.peek(), Some(Token::Ident(s)) if s == "rt" || s == "ro")
+        // Extended community literal: `(rt, ...)`, `(ro, ...)` or `(ovs, ...)`
+        if matches!(self.peek(), Some(Token::Ident(s)) if matches!(s.as_str(), "rt" | "ro" | "ovs"))
             && self.peek_at(1) == Some(&Token::Comma)
         {
             let ec = self.parse_ext_comm_inner()?;
@@ -2960,6 +2973,11 @@ mod tests {
                 bgp_large_community.add((65000, 1, 2));
                 bgp_large_community.delete((65000, 99, *));
                 bgp_ext_community.add((rt, 65000, 100));
+                if (ovs, ROA_VALID) ~ bgp_ext_community then reject;
+                bgp_ext_community.add((ovs, ROA_VALID));
+                if !(bgp_ext_community ~ [ (ovs, ROA_VALID) ]) then reject;
+                if (ovs, ROA_INVALID) ~ bgp_ext_community then reject;
+                bgp_ext_community.delete((ovs, ROA_VALID));
                 bgp_path.prepend(bgp_path.first);
                 bgp_origin = ORIGIN_IGP;
                 bgp_next_hop = 198.51.100.1;

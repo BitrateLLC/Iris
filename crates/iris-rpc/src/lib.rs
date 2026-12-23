@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use iris_core::{BfdSessionSnapshot, IrisDaemon, ProtoStatus};
+use iris_core::{BfdSessionSnapshot, DampedRoute, IrisDaemon, ProtoStatus};
 use iris_rib::{HostEntry, PrefixRoutes, TableStats};
 use iris_types::{InterfaceInfo, NetAddr, RoaRecord, RoaStatus, RouteEntry};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ pub enum RpcRequest {
     ShowTables,
     ShowInterfaces,
     ShowBfdSessions,
+    ShowDamping,
     ShowMemory,
     ShowRoutes {
         table: Option<String>,
@@ -111,6 +112,7 @@ pub enum RpcResponse {
     Tables(Vec<TableStats>),
     Interfaces(Vec<InterfaceInfo>),
     BfdSessions(Vec<BfdSessionSnapshot>),
+    Damping(Vec<DampedRoute>),
     Memory(DaemonMemoryStats),
     Routes(BTreeMap<String, Vec<PrefixRoutes>>),
     LpmHit {
@@ -181,6 +183,16 @@ pub async fn handle_request(
             },
         },
         RpcRequest::ShowBfdSessions => RpcResponse::BfdSessions(daemon.bfd().list_sessions()),
+        RpcRequest::ShowDamping => {
+            // Sorting a long list would keep the sessions on this worker thread waiting.
+            let damping = daemon.damping().clone();
+            match tokio::task::spawn_blocking(move || damping.list()).await {
+                Ok(routes) => RpcResponse::Damping(routes),
+                Err(e) => RpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
         RpcRequest::ShowMemory => {
             let tables = daemon.list_tables().await;
             let protocols = daemon.list_protocols().await;
@@ -471,6 +483,7 @@ mod tests {
             name: "eth0".into(),
             up: true,
             mtu: 1500,
+            carrier: true,
             addrs: vec![NetAddr::from_str("192.0.2.1/24").unwrap()],
             peer_addrs: Vec::new(),
         }]));
@@ -538,6 +551,7 @@ mod tests {
             RpcRequest::ShowTables,
             RpcRequest::ShowInterfaces,
             RpcRequest::ShowBfdSessions,
+            RpcRequest::ShowDamping,
             RpcRequest::ShowMemory,
             RpcRequest::ShowRoa,
         ] {

@@ -22,6 +22,7 @@ members = [
     "proto/aggregator",
     "proto/babel",
     "proto/kernel",
+    "proto/vrrp",
 ]
 
 [workspace.package]
@@ -40,18 +41,19 @@ iris-config = { path = "crates/iris-config" }
 iris-rpc = { path = "crates/iris-rpc" }
 
 # Protocol plugins
-iris-proto-static = { path = "proto/static" }
-iris-proto-direct = { path = "proto/direct" }
-iris-proto-pipe = { path = "proto/pipe" }
-iris-proto-bgp = { path = "proto/bgp" }
-iris-proto-ospf = { path = "proto/ospf" }
-iris-proto-bfd = { path = "proto/bfd" }
-iris-proto-rpki = { path = "proto/rpki" }
-iris-proto-mrt = { path = "proto/mrt" }
-iris-proto-bmp = { path = "proto/bmp" }
-iris-proto-aggregator = { path = "proto/aggregator" }
-iris-proto-babel = { path = "proto/babel" }
-iris-proto-kernel = { path = "proto/kernel" }
+iris-static = { path = "proto/static" }
+iris-direct = { path = "proto/direct" }
+iris-pipe = { path = "proto/pipe" }
+iris-bgp = { path = "proto/bgp" }
+iris-ospf = { path = "proto/ospf" }
+iris-bfd = { path = "proto/bfd" }
+iris-rpki = { path = "proto/rpki" }
+iris-mrt = { path = "proto/mrt" }
+iris-bmp = { path = "proto/bmp" }
+iris-aggregator = { path = "proto/aggregator" }
+iris-babel = { path = "proto/babel" }
+iris-kernel = { path = "proto/kernel" }
+iris-vrrp = { path = "proto/vrrp" }
 
 # Async & networking
 tokio = { version = "1", features = ["full"] }

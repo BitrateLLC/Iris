@@ -1,5 +1,5 @@
 [package]
-name = "iris-proto-mrt"
+name = "iris-mrt"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 iris-types.workspace = true
 iris-rib.workspace = true
 iris-core.workspace = true
-iris-proto-bgp.workspace = true
+iris-bgp.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 anyhow.workspace = true

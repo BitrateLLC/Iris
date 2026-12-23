@@ -130,6 +130,7 @@ pub enum ProtoClass {
     Bmp,
     Aggregator,
     Babel,
+    Vrrp,
     Device,
 }
 
@@ -148,6 +149,7 @@ impl fmt::Display for ProtoClass {
             Self::Bmp => "bmp",
             Self::Aggregator => "aggregator",
             Self::Babel => "babel",
+            Self::Vrrp => "vrrp",
             Self::Device => "device",
         };
         write!(f, "{s}")
@@ -417,6 +419,16 @@ pub fn encode_ext_comm_ipv4(sub_type: u8, ip: std::net::Ipv4Addr, local_admin: u
         | u64::from(local_admin)
 }
 
+/// Encodes an origin validation state as an extended community (RFC 8097).
+pub fn ext_comm_validation_state(state: RoaStatus) -> u64 {
+    let value = match state {
+        RoaStatus::Valid => 0,
+        RoaStatus::Unknown => 1,
+        RoaStatus::Invalid => 2,
+    };
+    0x4300 << 48 | value
+}
+
 /// Encodes an RFC 5668 4-octet AS-Specific Extended Community `(sub_type, asn, local_admin)`.
 pub fn encode_ext_comm_as4(sub_type: u8, asn: u32, local_admin: u16) -> u64 {
     ((0x02u64) << 56)
@@ -461,6 +473,59 @@ pub enum GracefulRestart {
     /// Keep the routes of a neighbor that restarts, but do not ask the same of it.
     Aware,
     On,
+}
+
+/// Outbound route filtering for one address family (RFC 5291, RFC 5292).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrfConfig {
+    /// Apply the filter that the neighbor sends to what is announced to it.
+    pub receive: bool,
+    /// The only prefixes the neighbor is asked to announce; empty to ask for nothing.
+    pub send: Vec<OrfPrefix>,
+}
+
+/// Matches `prefix` itself or, with a length limit, the more specific prefixes within it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrfPrefix {
+    pub prefix: NetAddr,
+    pub min_len: Option<u8>,
+    pub max_len: Option<u8>,
+}
+
+/// Parameters of BGP route flap damping (RFC 2439).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DampingConfig {
+    /// Penalty from which on a route is suppressed.
+    pub suppress: u32,
+    /// Penalty at which a suppressed route is used again.
+    pub reuse: u32,
+    /// Time in which a penalty drops to half.
+    pub half_life_secs: u32,
+    /// Longest time a route stays suppressed after its last flap.
+    pub max_suppress_secs: u32,
+    /// Count and report, but suppress nothing.
+    pub monitor_only: bool,
+}
+
+impl Default for DampingConfig {
+    /// RFC 7196 §6 asks for a suppress threshold of at least 6000; the rest is common to vendors.
+    fn default() -> Self {
+        Self {
+            suppress: 6000,
+            reuse: 750,
+            half_life_secs: 15 * 60,
+            max_suppress_secs: 60 * 60,
+            monitor_only: false,
+        }
+    }
+}
+
+impl DampingConfig {
+    /// The penalty that takes exactly `max_suppress_secs` to decay to `reuse`.
+    pub fn max_penalty(&self) -> f64 {
+        let half_lives = f64::from(self.max_suppress_secs) / f64::from(self.half_life_secs);
+        f64::from(self.reuse) * half_lives.exp2()
+    }
 }
 
 /// RFC 9234 BGP peering role negotiated via Capability 9 and enforced via OTC (Attribute 35).
@@ -600,12 +665,19 @@ pub struct InterfaceInfo {
     pub name: String,
     pub up: bool,
     pub mtu: u32,
+    /// Whether it is connected to something, such as by a plugged-in cable.
+    #[serde(default)]
+    pub carrier: bool,
     pub addrs: Vec<NetAddr>,
     /// Point-to-point peer prefixes (`IFA_ADDRESS != IFA_LOCAL` on `/32` or `/128`, REV-17)
     /// so `direct` knows these are remote peer addresses rather than our own local IPs.
     #[serde(default)]
     pub peer_addrs: Vec<NetAddr>,
 }
+
+/// How the names of the interfaces start that `iris-vrrp` creates for virtual addresses.
+pub const VIRTUAL_LINK_V4: &str = "iris4-";
+pub const VIRTUAL_LINK_V6: &str = "iris6-";
 
 /// RPKI Route Origin Authorization (ROA) record (RFC 6811).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

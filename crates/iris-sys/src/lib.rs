@@ -46,6 +46,16 @@ pub struct KernelRoute {
     pub metric: Option<u32>,
 }
 
+/// An interface with a MAC address of its own on top of another one: a macvlan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualLink {
+    pub name: String,
+    pub parent: String,
+    pub parent_index: u32,
+    pub mac: [u8; 6],
+    pub addrs: Vec<NetAddr>,
+}
+
 /// Async interface to the OS routing table & network interfaces.
 #[async_trait]
 pub trait KernelBackend: Send + Sync {
@@ -66,6 +76,18 @@ pub trait KernelBackend: Send + Sync {
         prefix: NetAddr,
         metric: Option<u32>,
     ) -> Result<(), SysError>;
+
+    /// Creates an interface and brings it up, replacing any other of the same name.
+    ///
+    /// Only this interface answers ARP requests for its addresses, and none for any others.
+    async fn create_virtual_link(&self, _link: &VirtualLink) -> Result<(), SysError> {
+        Err(SysError::UnsupportedPlatform)
+    }
+
+    /// Does nothing if there is no such interface.
+    async fn delete_virtual_link(&self, _name: &str) -> Result<(), SysError> {
+        Err(SysError::UnsupportedPlatform)
+    }
 
     /// Optional real-time OS interface/address change notification stream (e.g. Linux Netlink multicast).
     fn subscribe_interface_events(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {

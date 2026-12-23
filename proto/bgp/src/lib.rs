@@ -3,7 +3,9 @@
 //! Supports RFC 4271 (BGP-4), RFC 4760 (MP-BGP IPv4/IPv6), RFC 6793 (4-octet ASN),
 //! RFC 2918 (Route Refresh), AS-Path loop prevention, and recursive HostCache next-hop resolution.
 
+mod damping;
 pub mod fsm;
+mod orf;
 pub mod packet;
 
 pub use fsm::{BgpFsmState, BgpPeerConfig, BgpProtocol};
@@ -12,7 +14,9 @@ pub use packet::{BgpCapability, BgpCodecError, BgpMessage, BgpOrigin, PathAttrib
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packet::{NotificationMessage, encode_message, read_message, write_message};
+    use crate::packet::{
+        AFI_IPV4, NotificationMessage, ORF_SEND, OrfChange, OrfEntry, SAFI_UNICAST, encode_message, read_message, write_message,
+    };
     use iris_core::IrisDaemon;
     use iris_filter::AcceptAllFilter;
     use iris_rib::{ChannelConfig, RoutingTableHandle};
@@ -72,6 +76,12 @@ mod tests {
             gr_time: 60,
             bfd: false,
             rpki_reload: false,
+            graceful_notification: false,
+            honor_blackhole: false,
+            send_validation_state: false,
+            orf: Default::default(),
+            secondary_orf: Default::default(),
+            damping: None,
             keep_filtered: false,
             add_path_rx: false,
             add_path_tx: false,
@@ -152,10 +162,9 @@ mod tests {
         timeout(Duration::from_secs(4), async {
             loop {
                 let found = table.query_routes(Some(pfx)).await.unwrap();
-                if let Some(p) = found.first()
-                    && p.routes.len() == count
-                {
-                    return p.routes.clone();
+                let paths = found.first().map_or(&[][..], |p| &p.routes);
+                if paths.len() == count {
+                    return paths.to_vec();
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -357,6 +366,420 @@ mod tests {
         .await
         .unwrap_or_else(|_| panic!("not resolved through master6"));
 
+        d1.shutdown().await;
+        d2.shutdown().await;
+    }
+
+    /// RFC 2439: a flapping route leaves the table while its neighbors stay, and comes back.
+    /// A hand-driven eBGP peer in AS 65002 with an established session.
+    async fn establish(port: u16, id: u8) -> TcpStream {
+        establish_with(port, id, Vec::new()).await.0
+    }
+
+    /// Same, with further capabilities. Also returns the OPEN of Iris.
+    async fn establish_with(
+        port: u16,
+        id: u8,
+        caps: Vec<BgpCapability>,
+    ) -> (TcpStream, crate::packet::OpenMessage) {
+        let mut s = timeout(Duration::from_secs(4), async {
+            loop {
+                match TcpStream::connect((LO, port)).await {
+                    Ok(s) => break s,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let BgpMessage::Open(mut open) = open(id) else {
+            unreachable!()
+        };
+        open.capabilities.extend(caps);
+        write_message(&mut s, &BgpMessage::Open(open), true).await.unwrap();
+        let BgpMessage::Open(received) = recv(&mut s).await else {
+            panic!("expected OPEN")
+        };
+        write_message(&mut s, &BgpMessage::Keepalive, true).await.unwrap();
+        (s, received)
+    }
+
+    fn announce(net: ipnet::Ipv4Net, med: u32) -> BgpMessage {
+        BgpMessage::Update(UpdateMessage {
+            attributes: vec![
+                PathAttribute::Origin(BgpOrigin::Igp),
+                PathAttribute::AsPath(vec![AsPathSegment::AsSequence(vec![65002])]),
+                PathAttribute::NextHop(Ipv4Addr::new(127, 0, 0, 2)),
+                PathAttribute::Med(med),
+            ],
+            nlri: vec![net],
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn damping_suppresses_a_flapping_route_and_reuses_its_latest_version() {
+        let port = free_port(LO);
+        let (d, table) = daemon(25).await;
+        spawn(
+            &d,
+            BgpPeerConfig {
+                damping: Some(iris_types::DampingConfig {
+                    suppress: 2000,
+                    reuse: 1000,
+                    half_life_secs: 1,
+                    max_suppress_secs: 2,
+                    monitor_only: false,
+                }),
+                ..passive(65001, 65002, LO, port)
+            },
+        )
+        .await;
+        let mut s = establish(port, 26).await;
+
+        let flapping: ipnet::Ipv4Net = "198.51.100.0/24".parse().unwrap();
+        let stable: ipnet::Ipv4Net = "203.0.113.0/24".parse().unwrap();
+        let withdraw = BgpMessage::Update(UpdateMessage {
+            withdrawn_routes: vec![flapping],
+            ..Default::default()
+        });
+        // Repeating an announcement is not a flap; withdrawing it is.
+        for _ in 0..5 {
+            write_message(&mut s, &announce(flapping, 1), true).await.unwrap();
+        }
+        wait_paths(&table, NetAddr::V4(flapping), 1).await;
+        assert!(d.damping().list().is_empty());
+        for _ in 0..3 {
+            write_message(&mut s, &withdraw, true).await.unwrap();
+            write_message(&mut s, &announce(flapping, 1), true).await.unwrap();
+        }
+        // Changes while suppressed must show once the route is back.
+        write_message(&mut s, &announce(flapping, 7), true).await.unwrap();
+        write_message(&mut s, &announce(stable, 1), true).await.unwrap();
+        wait_paths(&table, NetAddr::V4(stable), 1).await;
+        assert!(table.query_routes(Some(NetAddr::V4(flapping))).await.unwrap().is_empty());
+        let listed = d.damping().list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, iris_core::DampingState::Suppressed);
+        assert_eq!(listed[0].flaps, 4);
+
+        let back = &wait_paths(&table, NetAddr::V4(flapping), 1).await[0];
+        assert_eq!(
+            back.attrs.ext_attrs.get(&ExtAttrKey::BgpMed),
+            Some(&ExtAttrValue::U32(7))
+        );
+        d.shutdown().await;
+        assert!(d.damping().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn damped_routes_follow_an_enhanced_route_refresh() {
+        let port = free_port(LO);
+        let (d, table) = daemon(27).await;
+        let monitor = iris_types::DampingConfig {
+            suppress: 3000,
+            reuse: 500,
+            half_life_secs: 1,
+            max_suppress_secs: 3,
+            monitor_only: true,
+        };
+        spawn(
+            &d,
+            BgpPeerConfig {
+                damping: Some(monitor),
+                ..passive(65001, 65002, LO, port)
+            },
+        )
+        .await;
+        let mut s = establish(port, 28).await;
+        let net = |i: u8| ipnet::Ipv4Net::new(Ipv4Addr::new(198, 51, i, 0), 24).unwrap();
+        let refresh = |subtype| BgpMessage::RouteRefresh {
+            afi: AFI_IPV4,
+            subtype,
+            safi: SAFI_UNICAST,
+        };
+        let [gone, kept, late, unflapped, last] = [1, 2, 3, 4, 5].map(net);
+        let wait = async |n, count| wait_paths(&table, NetAddr::V4(n), count).await;
+
+        let mut script = Vec::new();
+        for n in [gone, kept, late, unflapped] {
+            script.push(announce(n, 1));
+        }
+        for n in [gone, kept, late] {
+            // Withdrawing and announcing a prefix at once is a mere announcement.
+            let BgpMessage::Update(mut both) = announce(n, 1) else {
+                unreachable!()
+            };
+            both.withdrawn_routes = vec![n];
+            script.push(BgpMessage::Update(both));
+        }
+        script.push(announce(last, 1));
+        for msg in &script {
+            write_message(&mut s, msg, true).await.unwrap();
+        }
+        wait(last, 1).await;
+        assert!(d.damping().list().is_empty());
+
+        // With `monitor-only`, nothing is suppressed until that option goes away, which must not
+        // disturb the session.
+        for n in [gone, kept, late].repeat(4) {
+            let withdraw = BgpMessage::Update(UpdateMessage {
+                withdrawn_routes: vec![n],
+                ..Default::default()
+            });
+            write_message(&mut s, &withdraw, true).await.unwrap();
+            write_message(&mut s, &announce(n, 2), true).await.unwrap();
+        }
+        write_message(&mut s, &announce(net(6), 1), true).await.unwrap();
+        wait(net(6), 1).await;
+        let listed = d.damping().list();
+        assert_eq!(listed.len(), 3);
+        assert!(listed.iter().all(|r| r.state == iris_core::DampingState::WouldSuppress));
+        for n in [gone, kept, late] {
+            wait(n, 1).await;
+        }
+        let enforce = iris_types::DampingConfig {
+            monitor_only: false,
+            ..monitor
+        };
+        assert!(d.damping().configure("bgp_as65002", Some(enforce)));
+        for n in [gone, kept, late] {
+            wait(n, 0).await;
+        }
+
+        // What a refresh leaves out is gone, suppressed or not.
+        for msg in [
+            refresh(1),
+            announce(kept, 2),
+            announce(late, 2),
+            announce(last, 1),
+            refresh(2),
+            // The suppression of `late` ends during this refresh, which leaves it out.
+            refresh(1),
+            announce(kept, 2),
+            announce(last, 1),
+        ] {
+            write_message(&mut s, &msg, true).await.unwrap();
+        }
+        wait(unflapped, 0).await;
+        wait(kept, 1).await;
+        wait(late, 1).await;
+        write_message(&mut s, &refresh(2), true).await.unwrap();
+        wait(late, 0).await;
+        wait(gone, 0).await;
+        wait(kept, 1).await;
+        wait(last, 1).await;
+        d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rfc8538_only_a_hard_reset_drops_the_routes() {
+        let port = free_port(LO);
+        let (d, table) = daemon(61).await;
+        let cfg = BgpPeerConfig {
+            graceful_restart: GracefulRestart::On,
+            graceful_notification: true,
+            bfd: true,
+            ..passive(65001, 65002, LO, port)
+        };
+        spawn(&d, cfg).await;
+        let caps = || {
+            vec![BgpCapability::GracefulRestart {
+                restart_time: 60,
+                notification: true,
+                afis: vec![(AFI_IPV4, SAFI_UNICAST, true)],
+            }]
+        };
+        let net: ipnet::Ipv4Net = "198.51.100.0/24".parse().unwrap();
+        let reset = NotificationMessage::shutdown_comm_message(4, "maintenance");
+
+        let (mut s, open) = establish_with(port, 62, caps()).await;
+        assert!(open.supports_graceful_notification());
+        assert!(!open.graceful_restart_fwd_preserved(AFI_IPV4, SAFI_UNICAST));
+        write_message(&mut s, &announce(net, 1), true).await.unwrap();
+        wait_paths(&table, NetAddr::V4(net), 1).await;
+        write_message(&mut s, &BgpMessage::Notification(reset.clone()), true).await.unwrap();
+
+        // The routes survive that, and this side says that it kept forwarding.
+        let (mut s, open) = establish_with(port, 62, caps()).await;
+        assert!(open.graceful_restart_fwd_preserved(AFI_IPV4, SAFI_UNICAST));
+        wait_paths(&table, NetAddr::V4(net), 1).await;
+        let hard = reset.into_hard_reset();
+        assert_eq!(hard.reason().shutdown_comm(), Some("maintenance"));
+        write_message(&mut s, &BgpMessage::Notification(hard), true).await.unwrap();
+        wait_paths(&table, NetAddr::V4(net), 0).await;
+
+        // RFC 9384: losing BFD is final, too.
+        let (mut s, _) = establish_with(port, 62, caps()).await;
+        write_message(&mut s, &announce(net, 1), true).await.unwrap();
+        wait_paths(&table, NetAddr::V4(net), 1).await;
+        d.bfd().notify(LO, false);
+        wait_paths(&table, NetAddr::V4(net), 0).await;
+        let n = loop {
+            if let BgpMessage::Notification(n) = recv(&mut s).await {
+                break n;
+            }
+        };
+        assert!(n.is_hard_reset());
+        assert_eq!((n.reason().code, n.reason().subcode), (6, 10));
+        d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rfc5291_neighbor_filter_controls_what_is_announced() {
+        let port = free_port(LO);
+        let (d, table) = daemon(63).await;
+        inject(&table, "s1", "10.1.0.0/16", static_attrs(200)).await;
+        inject(&table, "s2", "192.0.2.0/24", static_attrs(200)).await;
+        let orf = iris_types::OrfConfig {
+            receive: true,
+            send: Vec::new(),
+        };
+        let cfg = BgpPeerConfig {
+            orf,
+            ..passive(65001, 65002, LO, port)
+        };
+        spawn(&d, cfg).await;
+        let caps = vec![BgpCapability::PrefixOrf(vec![(AFI_IPV4, SAFI_UNICAST, ORF_SEND)])];
+        let (mut s, _) = establish_with(port, 64, caps).await;
+        let permit = |seq, prefix: &str| {
+            OrfChange::Add(OrfEntry {
+                seq,
+                permit: true,
+                prefix: prefix.parse().unwrap(),
+                min_len: 0,
+                max_len: 32,
+            })
+        };
+        let filter = |immediate, changes| BgpMessage::OrfRefresh {
+            afi: AFI_IPV4,
+            safi: SAFI_UNICAST,
+            immediate,
+            changes,
+        };
+        // Announced and withdrawn prefixes up to End-of-RIB
+        async fn updates(s: &mut TcpStream) -> (Vec<String>, Vec<String>) {
+            let (mut added, mut gone) = (Vec::new(), Vec::new());
+            loop {
+                if let BgpMessage::Update(u) = recv(s).await {
+                    if u.is_end_of_rib() {
+                        return (added, gone);
+                    }
+                    added.extend(u.nlri.iter().map(ToString::to_string));
+                    gone.extend(u.withdrawn_routes.iter().map(ToString::to_string));
+                }
+            }
+        }
+
+        // Nothing is sent before the filter arrives, and a deferred one does not count.
+        write_message(&mut s, &filter(false, vec![permit(1, "10.0.0.0/8")]), true).await.unwrap();
+        let early = timeout(Duration::from_millis(300), updates(&mut s)).await;
+        assert!(early.is_err(), "announced without being asked: {early:?}");
+        write_message(&mut s, &filter(true, Vec::new()), true).await.unwrap();
+        assert_eq!(updates(&mut s).await, (vec!["10.1.0.0/16".into()], vec![]));
+
+        // Live changes pass through the filter; a new filter withdraws what it rejects, which
+        // happens during the refresh or right after it.
+        inject(&table, "s3", "198.51.100.0/24", static_attrs(200)).await;
+        let new = vec![OrfChange::RemoveAll, permit(1, "192.0.2.0/24")];
+        write_message(&mut s, &filter(true, new), true).await.unwrap();
+        let (added, mut gone) = updates(&mut s).await;
+        assert_eq!(added, ["192.0.2.0/24"]);
+        while gone.is_empty() {
+            if let BgpMessage::Update(u) = recv(&mut s).await {
+                assert!(u.nlri.is_empty());
+                gone.extend(u.withdrawn_routes.iter().map(ToString::to_string));
+            }
+        }
+        assert_eq!(gone, ["10.1.0.0/16"]);
+        d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn blackhole_validation_state_and_orf_between_two_ibgp_speakers() {
+        let port = free_port(LO);
+        let (d1, t1) = daemon(65).await;
+        let (d2, t2) = daemon(66).await;
+        let roa = |prefix: &str| iris_types::RoaRecord {
+            prefix: prefix.parse().unwrap(),
+            max_len: 24,
+            asn: 65009,
+        };
+        d1.roa_table().replace_source("test", vec![roa("203.0.113.0/24")]);
+        let mut attrs = static_attrs(200);
+        attrs.ext_attrs.insert(
+            ExtAttrKey::BgpCommunity,
+            ExtAttrValue::Communities(vec![crate::packet::COMM_BLACKHOLE]),
+        );
+        let victim = inject(&t1, "s1", "10.0.0.1/32", attrs).await;
+        let plain = inject(&t1, "s2", "192.0.2.0/24", static_attrs(200)).await;
+        let unwanted = inject(&t1, "s3", "198.51.100.0/24", static_attrs(200)).await;
+
+        spawn(
+            &d1,
+            BgpPeerConfig {
+                send_validation_state: true,
+                orf: iris_types::OrfConfig {
+                    receive: true,
+                    send: Vec::new(),
+                },
+                ..passive(65001, 65001, LO, port)
+            },
+        )
+        .await;
+        let want = |prefix: &str, max_len| iris_types::OrfPrefix {
+            prefix: prefix.parse().unwrap(),
+            min_len: None,
+            max_len,
+        };
+        spawn(
+            &d2,
+            BgpPeerConfig {
+                honor_blackhole: true,
+                orf: iris_types::OrfConfig {
+                    receive: false,
+                    send: vec![want("10.0.0.0/8", Some(32)), want("192.0.2.0/24", None)],
+                },
+                ..peer(65001, 65001, LO, port)
+            },
+        )
+        .await;
+
+        let got = &wait_paths(&t2, victim, 1).await[0];
+        assert_eq!(got.attrs.dest, RouteDest::Blackhole);
+        assert_eq!(
+            got.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity),
+            Some(&ExtAttrValue::Communities(vec![
+                crate::packet::COMM_BLACKHOLE,
+                crate::packet::COMM_NO_EXPORT
+            ]))
+        );
+        let state = |r: &RouteEntry| r.attrs.ext_attrs.get(&ExtAttrKey::BgpExtCommunity).cloned();
+        let expect = |s| Some(ExtAttrValue::ExtCommunities(vec![iris_types::ext_comm_validation_state(s)]));
+        let got = &wait_paths(&t2, plain, 1).await[0];
+        assert!(!matches!(got.attrs.dest, RouteDest::Blackhole));
+        assert_eq!(state(got), expect(iris_types::RoaStatus::Unknown));
+        wait_paths(&t2, unwanted, 0).await;
+
+        // New ROAs reach the neighbor without any change to the route itself.
+        d1.roa_table().replace_source("test", vec![roa("192.0.2.0/24")]);
+        timeout(Duration::from_secs(5), async {
+            while state(&wait_paths(&t2, plain, 1).await[0]) != expect(iris_types::RoaStatus::Invalid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the new validation state did not arrive");
+
+        // Without any ROA, the route is again as it was.
+        d1.roa_table().clear_source("test");
+        timeout(Duration::from_secs(5), async {
+            while state(&wait_paths(&t2, plain, 1).await[0]).is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the validation state was not removed");
         d1.shutdown().await;
         d2.shutdown().await;
     }

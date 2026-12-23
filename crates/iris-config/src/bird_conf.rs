@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use iris_rib::{ChannelLimit, LimitAction};
 use iris_sys::{KRT_DEFAULT_METRIC, RT_TABLE_MAIN};
-use iris_types::{AddrFamily, BgpRole, GracefulRestart};
+use iris_types::{AddrFamily, BgpRole, GracefulRestart, OrfConfig};
 
 use crate::convert::Note;
 use crate::include::resolve_include_paths;
@@ -1501,7 +1501,7 @@ fn parse_direct_proto(
     let mut disabled = false;
     let mut preference = 240u16;
     let mut interfaces = Vec::new();
-    // DEV-3: BIRD2 does not exclude `lo` by default; `iris-proto-direct` filters 127/8 & ::1.
+    // DEV-3: BIRD2 does not exclude `lo` by default; `iris-direct` filters 127/8 & ::1.
     let mut exclude = Vec::new();
     // CFG-3: Support both `ipv4;` and `ipv6;` channels inside a single `protocol direct`.
     let mut channels: Vec<(AddrFamily, ParsedChannel)> = Vec::new();
@@ -2470,57 +2470,65 @@ fn parse_bgp_proto(
         secondary_keep_filtered.get_or_insert(false);
     }
 
-    state.protocols.push(ProtocolConfig::Bgp(BgpProtoConfig {
-        name,
-        table,
-        disabled,
-        local_as,
-        peer_as,
-        peer_addr,
-        peer_port,
-        listen_addr,
-        passive,
-        local_addr,
-        hold_time,
-        preference,
-        next_hop_self,
-        next_hop_keep: next_hop_keep || rs_client,
-        rs_client,
-        enforce_first_as,
-        igp_table,
-        rr_client,
-        rr_cluster_id,
-        graceful_restart,
-        gr_time,
-        bfd,
-        rpki_reload,
-        keep_filtered,
-        add_path_rx,
-        add_path_tx,
-        multihop,
-        ttl_security,
-        extended_next_hop,
-        local_role,
-        allow_local_as,
-        graceful_shutdown,
-        graceful_shutdown_auto_lp: false,
-        peer_range,
-        secondary_table,
-        secondary_local_addr,
-        secondary_igp_table,
-        secondary_preference,
-        secondary_next_hop_self,
-        secondary_next_hop_keep,
-        secondary_add_path_rx,
-        secondary_add_path_tx,
-        secondary_keep_filtered,
-        secondary_import_limit,
-        secondary_import_filter,
-        secondary_export_filter,
-        import_limit,
-        import_filter,
-        export_filter,
-    }));
+    state
+        .protocols
+        .push(ProtocolConfig::Bgp(Box::new(BgpProtoConfig {
+            name,
+            table,
+            disabled,
+            local_as,
+            peer_as,
+            peer_addr,
+            peer_port,
+            listen_addr,
+            passive,
+            local_addr,
+            hold_time,
+            preference,
+            next_hop_self,
+            next_hop_keep: next_hop_keep || rs_client,
+            rs_client,
+            enforce_first_as,
+            igp_table,
+            rr_client,
+            rr_cluster_id,
+            graceful_restart,
+            gr_time,
+            bfd,
+            rpki_reload,
+            graceful_notification: false,
+            honor_blackhole: false,
+            send_validation_state: false,
+            orf: OrfConfig::default(),
+            secondary_orf: OrfConfig::default(),
+            damping: None,
+            keep_filtered,
+            add_path_rx,
+            add_path_tx,
+            multihop,
+            ttl_security,
+            extended_next_hop,
+            local_role,
+            allow_local_as,
+            graceful_shutdown,
+            graceful_shutdown_auto_lp: false,
+            peer_range,
+            secondary_table,
+            secondary_local_addr,
+            secondary_igp_table,
+            secondary_preference,
+            secondary_next_hop_self,
+            secondary_next_hop_keep,
+            secondary_add_path_rx,
+            secondary_add_path_tx,
+            secondary_keep_filtered,
+            secondary_import_limit,
+            secondary_import_filter,
+            secondary_export_filter,
+            import_limit,
+            import_filter,
+            export_filter,
+        })));
     Ok(())
 }
 

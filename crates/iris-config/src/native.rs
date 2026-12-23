@@ -14,7 +14,9 @@ use ipnet::IpNet;
 use iris_filter::{DslError, DslFilter, FilterAction};
 use iris_rib::{ChannelLimit, LimitAction};
 use iris_sys::{KRT_DEFAULT_METRIC, RT_TABLE_MAIN};
-use iris_types::{AddrFamily, BgpRole, GracefulRestart, NetAddr};
+use iris_types::{
+    AddrFamily, BgpRole, DampingConfig, GracefulRestart, NetAddr, OrfConfig, OrfPrefix,
+};
 
 use crate::syntax::{Body, Loc, Stmt, Word, load};
 use crate::*;
@@ -24,10 +26,13 @@ const U32: RangeInclusive<u64> = 0..=u32::MAX as u64;
 const PORT: RangeInclusive<u64> = 1..=u16::MAX as u64;
 const ASN: RangeInclusive<u64> = 1..=u32::MAX as u64;
 const SECS: RangeInclusive<u64> = 1..=u32::MAX as u64;
+/// Bounds for the penalties and times of route flap damping.
+const PENALTY: RangeInclusive<u64> = 1..=1_000_000;
+const DAY: RangeInclusive<u64> = 1..=86_400;
 const SECS16: RangeInclusive<u64> = 1..=u16::MAX as u64;
 
 /// Everything allowed at the top level, for spelling suggestions.
-const TOP_LEVEL: [&str; 20] = [
+const TOP_LEVEL: [&str; 21] = [
     "router-id",
     "control-socket",
     "table",
@@ -48,6 +53,7 @@ const TOP_LEVEL: [&str; 20] = [
     "bmp",
     "aggregate",
     "babel",
+    "vrrp",
 ];
 
 /// Route sources usable directly after `import` / `export`, with their filter constants.
@@ -390,6 +396,57 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.chars().count()]
 }
 
+fn vrrp(name: String, mut b: Block<'_>) -> Result<VrrpProtoConfig> {
+    let disabled = b.flag("disabled", false)?;
+    let interface = b.get("interface", |a| {
+        a.word("an interface name").map(str::to_string)
+    })?;
+    let vrid = b.get("vrid", |a| a.num(1..=255))?;
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    for mut a in b.take_all("address") {
+        loop {
+            let addr = a.ip()?;
+            let unusable = match addr {
+                IpAddr::V4(ip) => ip.is_broadcast(),
+                IpAddr::V6(_) => false,
+            };
+            if unusable || addr.is_multicast() || addr.is_loopback() || addr.is_unspecified() {
+                return Err(a.err(format!("`{addr}` cannot be a virtual address")));
+            }
+            if addresses.contains(&addr) {
+                return Err(a.err(format!("`{addr}` is given twice")));
+            }
+            addresses.push(addr);
+            if a.peek().is_none() {
+                break;
+            }
+        }
+        a.done()?;
+    }
+    let config = VrrpProtoConfig {
+        name,
+        table: default_table(AddrFamily::Ipv4),
+        disabled,
+        interface: String::new(),
+        vrid: 0,
+        addresses,
+        priority: b.get("priority", |a| a.num(1..=255))?.unwrap_or(100),
+        interval_ms: b.get("interval", Args::millis)?.unwrap_or(1000),
+        preempt: b.flag("preempt", true)?,
+        version: b.get("version", |a| a.num(2..=3))?.unwrap_or(3),
+    };
+    let missing = b.err("needs `interface <name>;`, `vrid <1-255>;` and `address <ip>;`");
+    b.finish()?;
+    match (interface, vrid) {
+        (Some(interface), Some(vrid)) if !config.addresses.is_empty() => Ok(VrrpProtoConfig {
+            interface,
+            vrid,
+            ..config
+        }),
+        _ => Err(missing),
+    }
+}
+
 /// The options every table attachment has.
 struct Channel {
     table: String,
@@ -493,7 +550,7 @@ impl Builder {
                 Ok(())
             }
             "static" | "direct" | "kernel" | "pipe" | "bgp" | "ospf" | "bfd" | "rpki" | "mrt"
-            | "bmp" | "aggregate" | "babel" => self.protocol(stmt, args),
+            | "bmp" | "aggregate" | "babel" | "vrrp" => self.protocol(stmt, args),
             key => Err(args.err(format!(
                 "unknown statement `{key}`{}",
                 suggest(key, &TOP_LEVEL)
@@ -534,7 +591,7 @@ impl Builder {
             args.no_more_words()?;
             let block = Block::new(stmt.loc.clone(), what, &merged);
             let bgp = self.bgp(name, block)?;
-            self.protocols.push(ProtocolConfig::Bgp(bgp));
+            self.protocols.push(ProtocolConfig::Bgp(Box::new(bgp)));
             return Ok(());
         }
 
@@ -547,7 +604,7 @@ impl Builder {
             "direct" => ProtocolConfig::Direct(self.direct(name, block)?),
             "kernel" => ProtocolConfig::Kernel(self.kernel(name, block)?),
             "pipe" => ProtocolConfig::Pipe(self.pipe(name, block)?),
-            "bgp" => ProtocolConfig::Bgp(self.bgp(name, block)?),
+            "bgp" => ProtocolConfig::Bgp(Box::new(self.bgp(name, block)?)),
             "ospf" => ProtocolConfig::Ospf(self.ospf(name, block)?),
             "bfd" => ProtocolConfig::Bfd(self.bfd(name, block)?),
             "rpki" => ProtocolConfig::Rpki(self.rpki(name, block)?),
@@ -555,6 +612,7 @@ impl Builder {
             "bmp" => ProtocolConfig::Bmp(self.bmp(name, block)?),
             "aggregate" => ProtocolConfig::Aggregator(self.aggregate(name, block)?),
             "babel" => ProtocolConfig::Babel(self.babel(name, block)?),
+            "vrrp" => ProtocolConfig::Vrrp(vrrp(name, block)?),
             _ => unreachable!("top_level only passes protocol kinds"),
         };
         self.protocols.push(protocol);
@@ -800,6 +858,10 @@ impl Builder {
             .unwrap_or(120);
         let bfd = b.flag("bfd", false)?;
         let rpki_reload = b.flag("rpki-reload", false)?;
+        let graceful_notification = b.flag("graceful-notification", false)?;
+        let honor_blackhole = b.flag("honor-blackhole", false)?;
+        let send_validation_state = b.flag("send-validation-state", false)?;
+        let damping = damping(&mut b)?;
         let multihop = b.get("multihop", |a| a.num(1..=255))?;
         let ttl_security = b.flag("ttl-security", false)?;
         let extended_next_hop = b.flag("extended-next-hop", false)?;
@@ -847,6 +909,12 @@ impl Builder {
             gr_time,
             bfd,
             rpki_reload,
+            graceful_notification,
+            honor_blackhole,
+            send_validation_state,
+            orf: first.orf,
+            secondary_orf: OrfConfig::default(),
+            damping,
             keep_filtered: first.keep_filtered,
             add_path_rx: first.add_path.0,
             add_path_tx: first.add_path.1,
@@ -886,6 +954,7 @@ impl Builder {
             cfg.secondary_add_path_tx = Some(second.add_path.1);
             cfg.secondary_keep_filtered = Some(second.keep_filtered);
             cfg.secondary_import_limit = second.import_limit;
+            cfg.secondary_orf = second.orf;
             cfg.secondary_import_filter = second.common.import;
             cfg.secondary_export_filter = second.export;
         }
@@ -927,6 +996,7 @@ impl Builder {
                 .unwrap_or_default(),
             keep_filtered: b.flag("keep-filtered", false)?,
             import_limit: import_limit(&mut b)?,
+            orf: orf(&mut b, family)?,
         };
         b.finish()?;
         Ok(channel)
@@ -1188,6 +1258,10 @@ impl Builder {
         let collector = b.get("collector", |a| a.endpoint(None))?;
         let sys_name = b.get("system-name", |a| a.word("a name").map(str::to_string))?;
         let local_as = b.get("local-as", |a| a.num(ASN))?;
+        let loc_rib = b.flag("loc-rib", false)?;
+        if loc_rib && local_as.is_none() {
+            return Err(b.err("`loc-rib` needs `local-as <asn>;`"));
+        }
         let missing = b.err("needs `table <name>;` and `collector <address> port <port>;`");
         b.finish()?;
         let (Some(table), Some(collector)) = (table, collector) else {
@@ -1200,6 +1274,7 @@ impl Builder {
             collector,
             sys_name: sys_name.unwrap_or_else(|| "irisd".to_string()),
             local_as,
+            loc_rib,
         })
     }
 
@@ -1524,6 +1599,7 @@ struct BgpChannel {
     add_path: (bool, bool),
     keep_filtered: bool,
     import_limit: Option<ChannelLimit>,
+    orf: OrfConfig,
 }
 
 struct Neighbor {
@@ -1532,6 +1608,59 @@ struct Neighbor {
     /// 0 accepts any AS, which only a range may do.
     asn: u32,
     range: Option<NetAddr>,
+}
+
+/// `orf-receive;` and any number of `orf-send PREFIX [min N] [max N];`.
+fn orf(b: &mut Block<'_>, family: AddrFamily) -> Result<OrfConfig> {
+    let receive = b.flag("orf-receive", false)?;
+    let mut send = Vec::new();
+    for mut a in b.take_all("orf-send") {
+        let prefix = a.prefix()?;
+        if prefix.family() != family {
+            return Err(a.err(format!("`{prefix}` is not an {family} prefix")));
+        }
+        let len = u64::from(prefix.prefix_len());
+        let bits = if family == AddrFamily::Ipv4 { 32 } else { 128 };
+        let min_len = a.eat("min").then(|| a.num(len + 1..=bits)).transpose()?;
+        let max_from = min_len.map_or(len + 1, u64::from);
+        let max_len = a.eat("max").then(|| a.num(max_from..=bits)).transpose()?;
+        a.done()?;
+        send.push(OrfPrefix {
+            prefix,
+            min_len,
+            max_len,
+        });
+    }
+    Ok(OrfConfig { receive, send })
+}
+
+/// `damping;`, `damping off;` or `damping { ... }`.
+fn damping(b: &mut Block<'_>) -> Result<Option<DampingConfig>> {
+    let Some(mut args) = b.take("damping")? else {
+        return Ok(None);
+    };
+    if args.eat("off") {
+        args.done()?;
+        return Ok(None);
+    }
+    args.eat("on");
+    let default = DampingConfig::default();
+    let mut d = args.block(format!("{} damping", b.what))?;
+    let config = DampingConfig {
+        suppress: d
+            .get("suppress", |a| a.num(PENALTY))?
+            .unwrap_or(default.suppress),
+        reuse: d.get("reuse", |a| a.num(PENALTY))?.unwrap_or(default.reuse),
+        half_life_secs: d
+            .get("half-life", |a| a.secs(DAY))?
+            .unwrap_or(default.half_life_secs),
+        max_suppress_secs: d
+            .get("max-suppress-time", |a| a.secs(DAY))?
+            .unwrap_or(default.max_suppress_secs),
+        monitor_only: d.flag("monitor-only", false)?,
+    };
+    d.finish()?;
+    Ok(Some(config))
 }
 
 fn neighbor(a: &mut Args<'_>) -> Result<Neighbor> {
