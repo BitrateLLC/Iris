@@ -1,30 +1,47 @@
-//! Native BIRD2 `.conf` configuration parser.
+//! Reads BIRD2 `.conf` files for `irisd convert`.
 //!
-//! Translates BIRD2-style block syntax (`router id`, `define`, `include`, `ipv4/ipv6 table`,
-//! `filter`, `protocol static|direct|kernel|pipe|bgp|ospf|bfd|rpki|device`) directly into
-//! [`IrisConfig`], allowing `irisd -c bird.conf` and `irisd -p -c bird.conf` to work out of
-//! the box alongside TOML configs.
+//! The daemon itself never loads this format. Reading goes on after an option Iris cannot
+//! express: the option is skipped and recorded as a [`Note`] for the user.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use iris_filter::FilterAction;
 use iris_rib::{ChannelLimit, LimitAction};
 use iris_sys::{KRT_DEFAULT_METRIC, RT_TABLE_MAIN};
-use iris_types::{AddrFamily, BgpRole};
+use iris_types::{AddrFamily, BgpRole, GracefulRestart};
 
+use crate::convert::Note;
+use crate::include::resolve_include_paths;
 use crate::{
-    BfdNeighborEntryConfig, BfdProtoConfig, BgpProtoConfig, ConfigError, DirectProtoConfig,
-    FilterConfig, IrisConfig, KernelProtoConfig, OspfProtoConfig, OspfStubEntryConfig,
-    PipeProtoConfig, ProtocolConfig, RpkiProtoConfig, StaticNexthopConfig, StaticProtoConfig,
-    StaticRoaEntryConfig, StaticRouteConfig, TableConfig,
+    ACCEPT_ALL_FILTER, BfdNeighborEntryConfig, BfdProtoConfig, BgpProtoConfig, ConfigError,
+    DirectProtoConfig, FilterConfig, IrisConfig, KernelProtoConfig, OspfProtoConfig,
+    OspfStubEntryConfig, PipeProtoConfig, ProtocolConfig, REJECT_ALL_FILTER, RpkiProtoConfig,
+    StaticNexthopConfig, StaticProtoConfig, StaticRoaEntryConfig, StaticRouteConfig, TableConfig,
 };
 
 const MAX_INCLUDE_DEPTH: usize = 16;
-const REJECT_ALL_FILTER: &str = "__bird_none";
-const ACCEPT_ALL_FILTER: &str = "__bird_all";
+
+/// Types that start a declaration in BIRD's filter language.
+const FILTER_TYPES: [&str; 16] = [
+    "int",
+    "bool",
+    "ip",
+    "prefix",
+    "rd",
+    "pair",
+    "quad",
+    "ec",
+    "lc",
+    "string",
+    "bytestring",
+    "bgpmask",
+    "bgppath",
+    "clist",
+    "eclist",
+    "lclist",
+];
 
 #[derive(Debug, Clone)]
 struct Token {
@@ -61,62 +78,16 @@ impl TokKind {
     }
 }
 
-/// Heuristic to determine whether a config file should be parsed as BIRD2 `.conf`
-/// rather than TOML.
-pub fn looks_like_bird_conf(path: Option<&Path>, content: &str) -> bool {
-    if let Some(p) = path
-        && let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-            if ext.eq_ignore_ascii_case("conf") || ext.eq_ignore_ascii_case("bird") {
-                return true;
-            }
-            if ext.eq_ignore_ascii_case("toml") {
-                return false;
-            }
-        }
-    let trimmed = strip_leading_comments(content);
-    let first_word = trimmed
-        .split(|c: char| c.is_whitespace() || matches!(c, '{' | ';' | '='))
-        .next()
-        .unwrap_or("");
-    matches!(
-        first_word,
-        "router"
-            | "protocol"
-            | "template"
-            | "function"
-            | "filter"
-            | "define"
-            | "include"
-            | "ipv4"
-            | "ipv6"
-            | "log"
-            | "debug"
-            | "timeformat"
-            | "watchdog"
-            | "control"
-    )
-}
-
-fn strip_leading_comments(mut s: &str) -> &str {
-    loop {
-        s = s.trim_start();
-        if let Some(rest) = s.strip_prefix('#') {
-            s = match rest.find('\n') {
-                Some(idx) => &rest[idx + 1..],
-                None => "",
-            };
-        } else if let Some(rest) = s.strip_prefix("/*") {
-            s = match rest.find("*/") {
-                Some(idx) => &rest[idx + 2..],
-                None => "",
-            };
-        } else {
-            return s;
-        }
+/// An error that makes the whole file unreadable, unlike one in a single statement.
+fn broken(file: &str, line: usize, msg: impl Into<String>) -> ConfigError {
+    ConfigError::Syntax {
+        file: file.to_string(),
+        line,
+        msg: msg.into(),
     }
 }
 
-fn tokenize(src: &str) -> Result<Vec<Token>, ConfigError> {
+fn tokenize(src: &str, file: &str) -> Result<Vec<Token>, ConfigError> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
@@ -155,9 +126,11 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ConfigError> {
                 i += 1;
             }
             if !closed {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unterminated block comment starting at line {start_line}"
-                )));
+                return Err(broken(
+                    file,
+                    start_line,
+                    "comment is never closed with `*/`",
+                ));
             }
             continue;
         }
@@ -235,9 +208,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ConfigError> {
                     i += ch.len_utf8();
                 }
                 if !closed {
-                    return Err(ConfigError::BirdConfParse(format!(
-                        "unterminated string literal at line {start_line}"
-                    )));
+                    return Err(broken(file, start_line, "string is never closed"));
                 }
                 tokens.push(Token {
                     kind: TokKind::Str(val),
@@ -286,6 +257,8 @@ struct ParserState {
     templates: HashMap<String, String>,
     inline_counter: usize,
     anon_proto_counter: HashMap<String, usize>,
+    file: String,
+    notes: Vec<Note>,
 }
 
 impl ParserState {
@@ -315,6 +288,45 @@ impl ParserState {
             templates: HashMap::new(),
             inline_counter: 0,
             anon_proto_counter: HashMap::new(),
+            file: String::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Records something the converted file does not do the way BIRD does.
+    fn lossy(&mut self, line: usize, text: impl Into<String>) {
+        self.note(line, text.into(), true);
+    }
+
+    /// Records something left out that has no effect on routing.
+    fn info(&mut self, line: usize, text: impl Into<String>) {
+        self.note(line, text.into(), false);
+    }
+
+    fn note(&mut self, line: usize, text: String, lossy: bool) {
+        let at = format!("{}:{line}", self.file);
+        self.notes.push(Note { at, text, lossy });
+    }
+
+    /// If a statement could not be read, records why and moves on to the next one.
+    fn skip_failed(
+        &mut self,
+        cur: &mut Cursor<'_>,
+        start: usize,
+        result: Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(ConfigError::BirdConfParse(msg) | ConfigError::Validation(msg)) => {
+                let line = cur.line_at(start);
+                self.lossy(line, msg);
+                cur.pos = start;
+                cur.skip_statement()?;
+                // Always move on, or the caller would try the same statement forever.
+                cur.pos = cur.pos.max(start + 1);
+                Ok(())
+            }
+            Err(fatal) => Err(fatal),
         }
     }
 
@@ -328,9 +340,7 @@ impl ParserState {
         self.filters
             .entry(REJECT_ALL_FILTER.to_string())
             .or_insert_with(|| FilterConfig {
-                default_action: FilterAction::Reject,
-                script: Some("reject;".to_string()),
-                rules: Vec::new(),
+                script: "reject;".to_string(),
             });
         REJECT_ALL_FILTER.to_string()
     }
@@ -339,26 +349,69 @@ impl ParserState {
         self.filters
             .entry(ACCEPT_ALL_FILTER.to_string())
             .or_insert_with(|| FilterConfig {
-                default_action: FilterAction::Accept,
-                script: Some("accept;".to_string()),
-                rules: Vec::new(),
+                script: "accept;".to_string(),
             });
         ACCEPT_ALL_FILTER.to_string()
     }
 
     fn register_inline_filter(&mut self, prefix: &str, script: String) -> String {
         self.inline_counter += 1;
-        let name = format!("__inline_{prefix}_{}", self.inline_counter);
+        // The space keeps it apart from every filter named in the file.
+        let name = format!("{prefix} {}", self.inline_counter);
         let expanded = self.expand_defines_in_script(&script);
-        self.filters.insert(
-            name.clone(),
-            FilterConfig {
-                default_action: FilterAction::Reject,
-                script: Some(expanded),
-                rules: Vec::new(),
-            },
-        );
+        self.filters
+            .insert(name.clone(), FilterConfig { script: expanded });
         name
+    }
+
+    /// Whether a filter checks ROAs, itself or in a function it calls.
+    fn uses_roa(&self, filter: Option<&str>) -> bool {
+        let Some(filter) = filter.and_then(|name| self.filters.get(name)) else {
+            return false;
+        };
+        let mut names = vec!["roa_check"];
+        // Functions are defined before they are used, so one pass finds all of them.
+        for function in &self.functions {
+            if names.iter().any(|n| function.contains(n)) {
+                let signature = function.trim_start_matches("function ");
+                names.extend(signature.split('(').next().map(str::trim));
+            }
+        }
+        names.iter().any(|n| filter.script.contains(n))
+    }
+
+    /// Notes which protocols from index `first` on have filters that BIRD would run again
+    /// whenever ROAs change. In Iris only BGP does that.
+    fn note_roa(&mut self, line: usize, first: usize) {
+        let stale: Vec<String> = self.protocols[first..]
+            .iter()
+            .filter(|p| !matches!(p, ProtocolConfig::Bgp(_)))
+            .filter(|p| {
+                p.referenced_filters()
+                    .iter()
+                    .any(|f| self.uses_roa(Some(f)))
+            })
+            .map(|p| p.name().to_string())
+            .collect();
+        for name in stale {
+            self.lossy(
+                line,
+                format!(
+                    "'{name}': its filter checks ROAs, but Iris does not run it again for \
+                     existing routes when ROAs change"
+                ),
+            );
+        }
+    }
+
+    fn note_bfd(&mut self, line: usize, name: &str) {
+        self.lossy(
+            line,
+            format!(
+                "'{name}': with 'bfd', Iris always uses 100 ms and a multiplier of 3, \
+                 where BIRD's default multiplier is 5"
+            ),
+        );
     }
 
     fn resolve_value<'a>(&'a self, raw: &'a str) -> &'a str {
@@ -375,6 +428,9 @@ impl ParserState {
         let bytes = script.as_bytes();
         let mut i = 0;
         let mut in_quote: Option<u8> = None;
+        // Parameters and local variables hide a define of the same name.
+        let mut declared: HashSet<&str> = HashSet::new();
+        let mut after_type = false;
         while i < bytes.len() {
             let b = bytes[i];
             if let Some(q) = in_quote {
@@ -422,18 +478,21 @@ impl ParserState {
             }
             if b.is_ascii_alphabetic() || b == b'_' {
                 let start = i;
-                while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
                 let ident = &script[start..i];
-                if let Some(val) = self.defines.get(ident) {
-                    out.push_str(val);
-                } else {
-                    out.push_str(ident);
+                let is_type = FILTER_TYPES.contains(&ident) || (after_type && ident == "set");
+                if after_type && !is_type {
+                    declared.insert(ident);
+                }
+                after_type = is_type;
+                match self.defines.get(ident) {
+                    Some(val) if !declared.contains(ident) => out.push_str(val),
+                    _ => out.push_str(ident),
                 }
             } else {
+                after_type &= b.is_ascii_whitespace();
                 let ch = script[i..].chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
@@ -443,10 +502,7 @@ impl ParserState {
     }
 
     fn next_anon_name(&mut self, kind: &str) -> String {
-        let n = self
-            .anon_proto_counter
-            .entry(kind.to_string())
-            .or_insert(0);
+        let n = self.anon_proto_counter.entry(kind.to_string()).or_insert(0);
         *n += 1;
         format!("{kind}{n}")
     }
@@ -456,16 +512,44 @@ struct Cursor<'a> {
     src: &'a str,
     tokens: Vec<Token>,
     pos: usize,
+    /// Line to report for everything in a body merged from a template, which has no lines of its own.
+    fixed_line: Option<usize>,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(src: &'a str) -> Result<Self, ConfigError> {
-        let tokens = tokenize(src)?;
+    fn new(src: &'a str, file: &str) -> Result<Self, ConfigError> {
+        let tokens = tokenize(src, file)?;
+        // Without this a truncated file would convert as if the rest had never been there.
+        let mut open = Vec::new();
+        for tok in &tokens {
+            match tok.kind {
+                TokKind::LBrace => open.push(tok.line),
+                TokKind::RBrace if open.pop().is_none() => {
+                    return Err(broken(file, tok.line, "unexpected `}`"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(line) = open.pop() {
+            return Err(broken(file, line, "`{` is never closed"));
+        }
         Ok(Self {
             src,
             tokens,
             pos: 0,
+            fixed_line: None,
         })
+    }
+
+    fn line_at(&self, pos: usize) -> usize {
+        self.fixed_line
+            .or_else(|| self.tokens.get(pos).or(self.tokens.last()).map(|t| t.line))
+            .unwrap_or(1)
+    }
+
+    /// Line of the token read last.
+    fn line(&self) -> usize {
+        self.line_at(self.pos.saturating_sub(1))
     }
 
     fn eof(&self) -> bool {
@@ -491,15 +575,12 @@ impl<'a> Cursor<'a> {
 
     fn next_word(&mut self, ctx: &str) -> Result<String, ConfigError> {
         let tok = self.next()?;
-        tok.kind
-            .as_word()
-            .map(ToString::to_string)
-            .ok_or_else(|| {
-                ConfigError::BirdConfParse(format!(
-                    "expected {ctx} at line {}, found {:?}",
-                    tok.line, tok.kind
-                ))
-            })
+        tok.kind.as_word().map(ToString::to_string).ok_or_else(|| {
+            ConfigError::BirdConfParse(format!(
+                "expected {ctx} at line {}, found {:?}",
+                tok.line, tok.kind
+            ))
+        })
     }
 
     fn next_str_or_word(&mut self, ctx: &str) -> Result<String, ConfigError> {
@@ -575,27 +656,35 @@ impl<'a> Cursor<'a> {
         )))
     }
 
-    /// Consumes tokens up to `;` (respecting nested braces) and returns the raw slice before `;`.
+    /// Consumes tokens up to `;` (respecting nested braces) and returns the source before `;`
+    /// without its comments, which would swallow whatever is written after it.
     fn read_raw_until_semi(&mut self) -> Result<String, ConfigError> {
-        let start = self
-            .peek()
-            .ok_or_else(|| ConfigError::BirdConfParse("unexpected EOF before ';'".into()))?
-            .start;
+        let mut out = String::new();
+        let mut end = None;
         let mut depth = 0usize;
-        while !self.eof() {
-            let tok = self.next()?.clone();
+        while let Some(tok) = self.peek() {
             match tok.kind {
-                TokKind::LBrace => depth += 1,
-                TokKind::RBrace => depth = depth.saturating_sub(1),
                 TokKind::Semi if depth == 0 => {
-                    return Ok(self.src[start..tok.start].trim().to_string());
+                    self.pos += 1;
+                    return Ok(out);
                 }
+                TokKind::RBrace if depth == 0 => break,
+                TokKind::RBrace => depth -= 1,
+                TokKind::LBrace => depth += 1,
                 _ => {}
             }
+            // Only spaces and comments can be between two tokens.
+            let gap = end.map_or("", |end| &self.src[end..tok.start]);
+            if gap.trim().is_empty() {
+                out.push_str(gap);
+            } else {
+                out.push(if gap.contains('\n') { '\n' } else { ' ' });
+            }
+            out.push_str(&self.src[tok.start..tok.end]);
+            end = Some(tok.end);
+            self.pos += 1;
         }
-        Err(ConfigError::BirdConfParse(
-            "unexpected EOF waiting for ';'".into(),
-        ))
+        Err(ConfigError::BirdConfParse("missing ';'".into()))
     }
 
     /// Skips the rest of the current statement until `;` (or a balanced `{ ... }` block).
@@ -624,14 +713,20 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Parses a BIRD2 `.conf` string into a validated [`IrisConfig`].
-pub fn parse_bird_conf(content: &str, base_dir: Option<&Path>) -> Result<IrisConfig, ConfigError> {
+/// Reads a BIRD2 configuration. The result is not validated.
+pub(crate) fn read(path: &Path) -> Result<(IrisConfig, Vec<Note>), ConfigError> {
+    let content = std::fs::read_to_string(path)?;
     let mut state = ParserState::new();
+    state.file = path.display().to_string();
     let mut visited = HashSet::new();
-    parse_unit(content, base_dir, 0, &mut visited, &mut state)?;
+    visited.insert(std::fs::canonicalize(path)?);
+    parse_unit(&content, path.parent(), 0, &mut visited, &mut state)?;
 
     let router_id = state.router_id.ok_or_else(|| {
-        ConfigError::Validation("BIRD config is missing 'router id <ipv4>;'".into())
+        ConfigError::Validation(format!(
+            "{}: Iris needs a fixed router ID; add 'router id <ipv4>;' and convert again",
+            path.display()
+        ))
     })?;
 
     let cfg = IrisConfig {
@@ -642,8 +737,7 @@ pub fn parse_bird_conf(content: &str, base_dir: Option<&Path>) -> Result<IrisCon
         filters: state.filters,
         protocols: state.protocols,
     };
-    cfg.validate()?;
-    Ok(cfg)
+    Ok((cfg, state.notes))
 }
 
 fn parse_unit(
@@ -658,238 +752,194 @@ fn parse_unit(
             "include nesting depth exceeded maximum (16)".into(),
         ));
     }
-    let mut cur = Cursor::new(content)?;
+    let cur = &mut Cursor::new(content, &state.file)?;
     while !cur.eof() {
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("top-level directive")?;
-        match kw.as_str() {
-            "router" => {
-                let id_kw = cur.next_word("'id'")?;
-                if id_kw != "id" {
-                    return Err(ConfigError::BirdConfParse(format!(
-                        "expected 'router id', got 'router {id_kw}'"
-                    )));
-                }
-                if cur.eat_word("from") {
-                    cur.skip_statement()?;
-                } else {
-                    let raw = cur.next_str_or_word("router id IPv4")?;
-                    let resolved = state.resolve_value(&raw);
-                    let rid = Ipv4Addr::from_str(resolved).map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid router id '{resolved}': {e}"))
-                    })?;
-                    state.router_id = Some(rid);
-                    cur.expect(&TokKind::Semi)?;
-                }
-            }
-            "control" => {
-                if cur.eat_word("socket") {
-                    let sock = cur.next_str_or_word("control socket path")?;
-                    state.control_socket = sock;
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    cur.skip_statement()?;
-                }
-            }
-            "define" => {
-                let name = cur.next_word("define identifier")?;
-                if state.defines.contains_key(&name) {
-                    return Err(ConfigError::BirdConfParse(format!(
-                        "duplicate define '{name}' (CFG-15)"
-                    )));
-                }
-                cur.expect(&TokKind::Eq)?;
-                let raw_val = cur.read_raw_until_semi()?;
-                // Preserve quoted string literals; expand nested defines; trim only outer whitespace
-                let trimmed = raw_val.trim();
-                let val = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-                    || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
-                {
-                    trimmed.to_string()
-                } else {
-                    state.expand_defines_in_script(trimmed)
-                };
-                state.defines.insert(name, val);
-            }
-            "include" => {
-                let pattern = cur.next_str_or_word("include path")?;
-                cur.expect(&TokKind::Semi)?;
-                let paths = resolve_include_paths(&pattern, base_dir)?;
-                for path in paths {
-                    let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                    if !visited.insert(canon.clone()) {
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("top-level directive")?;
+            match kw.as_str() {
+                "router" => {
+                    let id_kw = cur.next_word("'id'")?;
+                    if id_kw != "id" {
                         return Err(ConfigError::BirdConfParse(format!(
-                            "cyclic include detected for '{}'",
-                            path.display()
+                            "expected 'router id', got 'router {id_kw}'"
                         )));
                     }
-                    let included = std::fs::read_to_string(&path)?;
-                    parse_unit(&included, path.parent(), depth + 1, visited, state)?;
-                    visited.remove(&canon);
+                    if cur.eat_word("from") {
+                        return Err(ConfigError::BirdConfParse(
+                            "'router id from' is not supported".into(),
+                        ));
+                    } else {
+                        let raw = cur.next_str_or_word("router id IPv4")?;
+                        let resolved = state.resolve_value(&raw);
+                        let rid = Ipv4Addr::from_str(resolved).map_err(|e| {
+                            ConfigError::BirdConfParse(format!(
+                                "invalid router id '{resolved}': {e}"
+                            ))
+                        })?;
+                        state.router_id = Some(rid);
+                        cur.expect(&TokKind::Semi)?;
+                    }
                 }
-            }
-            "ipv4" | "ipv6" => {
-                let fam = if kw == "ipv4" {
-                    AddrFamily::Ipv4
-                } else {
-                    AddrFamily::Ipv6
-                };
-                if cur.eat_word("table") {
-                    let name = cur.next_word("table name")?;
+                "control" => {
+                    if cur.eat_word("socket") {
+                        let sock = cur.next_str_or_word("control socket path")?;
+                        state.control_socket = sock;
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "unknown 'control' option".into(),
+                        ));
+                    }
+                }
+                "define" => {
+                    let name = cur.next_word("define identifier")?;
+                    if state.defines.contains_key(&name) {
+                        return Err(ConfigError::BirdConfParse(format!(
+                            "duplicate define '{name}'"
+                        )));
+                    }
+                    cur.expect(&TokKind::Eq)?;
+                    let raw_val = cur.read_raw_until_semi()?;
+                    // Preserve quoted string literals; expand nested defines; trim only outer whitespace
+                    let trimmed = raw_val.trim();
+                    let val = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+                        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+                    {
+                        trimmed.to_string()
+                    } else {
+                        state.expand_defines_in_script(trimmed)
+                    };
+                    state.defines.insert(name, val);
+                }
+                "include" => {
+                    let pattern = cur.next_str_or_word("include path")?;
                     cur.expect(&TokKind::Semi)?;
-                    state.ensure_table(name, fam);
-                } else {
+                    let paths = resolve_include_paths(&pattern, base_dir)?;
+                    for path in paths {
+                        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                        if !visited.insert(canon.clone()) {
+                            return Err(ConfigError::BirdConfParse(format!(
+                                "cyclic include detected for '{}'",
+                                path.display()
+                            )));
+                        }
+                        let included = std::fs::read_to_string(&path)?;
+                        let outer = std::mem::replace(&mut state.file, path.display().to_string());
+                        let result =
+                            parse_unit(&included, path.parent(), depth + 1, visited, state);
+                        state.file = outer;
+                        visited.remove(&canon);
+                        result?;
+                    }
+                }
+                "ipv4" | "ipv6" => {
+                    let fam = if kw == "ipv4" {
+                        AddrFamily::Ipv4
+                    } else {
+                        AddrFamily::Ipv6
+                    };
+                    if cur.eat_word("table") {
+                        let name = cur.next_word("table name")?;
+                        cur.expect(&TokKind::Semi)?;
+                        state.ensure_table(name, fam);
+                    } else {
+                        return Err(ConfigError::BirdConfParse(format!(
+                            "'{kw}' at the top level can only define a table"
+                        )));
+                    }
+                }
+                "function" => {
+                    // Capture full `function <name>(...) [-> <ret>] { <body> }` verbatim for DSL compiler
+                    let sig_start = cur
+                        .peek()
+                        .ok_or_else(|| {
+                            ConfigError::BirdConfParse("unexpected EOF after 'function'".into())
+                        })?
+                        .start;
+                    let fn_name = match cur.peek().map(|t| &t.kind) {
+                        Some(TokKind::Word(w)) => w.split('(').next().unwrap_or(w).to_string(),
+                        _ => String::new(),
+                    };
+                    if !fn_name.is_empty() && !state.function_names.insert(fn_name.clone()) {
+                        return Err(ConfigError::BirdConfParse(format!(
+                            "duplicate function '{fn_name}'"
+                        )));
+                    }
+                    let mut header_end = sig_start;
+                    while let Some(tok) = cur.peek() {
+                        if tok.kind == TokKind::LBrace {
+                            header_end = tok.start;
+                            break;
+                        }
+                        cur.next()?;
+                    }
+                    let sig = cur.src[sig_start..header_end].trim();
+                    let body = cur.read_raw_block()?;
+                    cur.eat_if(&TokKind::Semi);
+                    let raw_fn = format!("function {sig} {{\n{body}\n}}");
+                    let expanded = state.expand_defines_in_script(&raw_fn);
+                    state.functions.push(expanded);
+                }
+                "filter" => {
+                    let name = cur.next_word("filter name")?;
+                    if state.filters.contains_key(&name) {
+                        return Err(ConfigError::BirdConfParse(format!(
+                            "duplicate filter '{name}'"
+                        )));
+                    }
+                    let body = cur.read_raw_block()?;
+                    cur.eat_if(&TokKind::Semi);
+                    let expanded = state.expand_defines_in_script(&body);
+                    state
+                        .filters
+                        .insert(name, FilterConfig { script: expanded });
+                }
+                "template" => {
+                    let _ptype = cur.next_word("template protocol type")?;
+                    let tname = cur.next_word("template name")?;
+                    let mut combined = String::new();
+                    if cur.eat_word("from") {
+                        let parent = cur.next_word("parent template name")?;
+                        let parent_body = state.templates.get(&parent).ok_or_else(|| {
+                            ConfigError::BirdConfParse(format!("unknown template '{parent}'"))
+                        })?;
+                        combined.push_str(parent_body);
+                        combined.push('\n');
+                    }
+                    let body = cur.read_raw_block()?;
+                    cur.eat_if(&TokKind::Semi);
+                    combined.push_str(&body);
+                    state.templates.insert(tname, combined);
+                }
+                "protocol" => {
+                    parse_protocol(cur, state)?;
+                }
+                "roa4" | "roa6" => {
+                    state.info(
+                        cur.line(),
+                        "ROA tables have no counterpart: Iris keeps one for all",
+                    );
                     cur.skip_statement()?;
                 }
-            }
-            "function" => {
-                // Capture full `function <name>(...) [-> <ret>] { <body> }` verbatim for DSL compiler
-                let sig_start = cur
-                    .peek()
-                    .ok_or_else(|| ConfigError::BirdConfParse("unexpected EOF after 'function'".into()))?
-                    .start;
-                let fn_name = match cur.peek().map(|t| &t.kind) {
-                    Some(TokKind::Word(w)) => w.split('(').next().unwrap_or(w).to_string(),
-                    _ => String::new(),
-                };
-                if !fn_name.is_empty() && !state.function_names.insert(fn_name.clone()) {
+                "log" | "debug" | "timeformat" | "watchdog" => {
+                    state.info(cur.line(), format!("'{kw}' was left out"));
+                    cur.skip_statement()?;
+                }
+                other => {
                     return Err(ConfigError::BirdConfParse(format!(
-                        "duplicate function '{fn_name}' (CFG-15)"
+                        "unsupported top-level directive '{other}'"
                     )));
                 }
-                let mut header_end = sig_start;
-                while let Some(tok) = cur.peek() {
-                    if tok.kind == TokKind::LBrace {
-                        header_end = tok.start;
-                        break;
-                    }
-                    cur.next()?;
-                }
-                let sig = cur.src[sig_start..header_end].trim();
-                let body = cur.read_raw_block()?;
-                cur.eat_if(&TokKind::Semi);
-                let raw_fn = format!("function {sig} {{\n{body}\n}}");
-                let expanded = state.expand_defines_in_script(&raw_fn);
-                state.functions.push(expanded);
             }
-            "filter" => {
-                let name = cur.next_word("filter name")?;
-                if state.filters.contains_key(&name) {
-                    return Err(ConfigError::BirdConfParse(format!(
-                        "duplicate filter '{name}' (CFG-15)"
-                    )));
-                }
-                let body = cur.read_raw_block()?;
-                cur.eat_if(&TokKind::Semi);
-                let expanded = state.expand_defines_in_script(&body);
-                state.filters.insert(
-                    name,
-                    FilterConfig {
-                        default_action: FilterAction::Reject,
-                        script: Some(expanded),
-                        rules: Vec::new(),
-                    },
-                );
-            }
-            "template" => {
-                let _ptype = cur.next_word("template protocol type")?;
-                let tname = cur.next_word("template name")?;
-                let mut combined = String::new();
-                if cur.eat_word("from") {
-                    let parent = cur.next_word("parent template name")?;
-                    let parent_body = state.templates.get(&parent).ok_or_else(|| {
-                        ConfigError::BirdConfParse(format!("unknown template '{parent}'"))
-                    })?;
-                    combined.push_str(parent_body);
-                    combined.push('\n');
-                }
-                let body = cur.read_raw_block()?;
-                cur.eat_if(&TokKind::Semi);
-                combined.push_str(&body);
-                state.templates.insert(tname, combined);
-            }
-            "protocol" => {
-                parse_protocol(&mut cur, state)?;
-            }
-            "log" | "debug" | "timeformat" | "watchdog" | "roa4" | "roa6" => {
-                cur.skip_statement()?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported top-level directive '{other}'"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     Ok(())
-}
-
-fn resolve_include_paths(
-    pattern: &str,
-    base_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, ConfigError> {
-    let raw_path = Path::new(pattern);
-    let full = if raw_path.is_absolute() {
-        raw_path.to_path_buf()
-    } else if let Some(dir) = base_dir {
-        dir.join(raw_path)
-    } else {
-        raw_path.to_path_buf()
-    };
-
-    let full_str = full.to_string_lossy();
-    if !full_str.contains('*') {
-        return Ok(vec![full]);
-    }
-
-    let parent = full.parent().unwrap_or_else(|| Path::new("."));
-    let file_pat = full
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("*");
-    let mut matches = Vec::new();
-    if parent.exists() {
-        for entry in std::fs::read_dir(parent)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_file()
-                && let Some(name) = path.file_name().and_then(|s| s.to_str())
-                    && wildcard_match(file_pat, name) {
-                        matches.push(path);
-                    }
-        }
-    }
-    matches.sort();
-    Ok(matches)
-}
-
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut match_ti) = (None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            pi += 1;
-            match_ti = ti;
-        } else if let Some(sp) = star {
-            pi = sp + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 #[derive(Default)]
@@ -909,7 +959,21 @@ struct ParsedChannel {
     add_path_tx: Option<bool>,
     extended_next_hop: Option<bool>,
     keep_filtered: Option<bool>,
-    import_limit: Option<ChannelLimit>,
+    /// `Some(None)` is `import limit off`, which overrides a template's limit.
+    import_limit: Option<Option<ChannelLimit>>,
+    rpki_reload: Option<bool>,
+}
+
+impl ParsedChannel {
+    /// For protocols other than BGP and static.
+    fn note_unused(&self, state: &mut ParserState, line: usize) {
+        if self.keep_filtered == Some(true) || matches!(self.import_limit, Some(Some(_))) {
+            state.lossy(
+                line,
+                "'import limit' and 'import keep filtered' only work for bgp and static in Iris",
+            );
+        }
+    }
 }
 
 fn parse_filter_clause(
@@ -978,71 +1042,83 @@ fn parse_channel_block(
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("channel option")?;
-        match kw.as_str() {
-            "table" => {
-                ch.table = Some(cur.next_word("table name")?);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "preference" => {
-                let v = cur.next_word("channel preference")?;
-                ch.preference = Some(state.resolve_value(&v).parse().map_err(|e| {
-                    ConfigError::BirdConfParse(format!("invalid channel preference: {e}"))
-                })?);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "source" => {
-                if cur.eat_word("address") {
-                    let ip_raw = cur.next_word("channel source address")?;
-                    let ip_str = state.resolve_value(&ip_raw);
-                    ch.source_address = Some(IpAddr::from_str(ip_str).map_err(|e| {
-                        ConfigError::BirdConfParse(format!(
-                            "invalid channel source address '{ip_str}': {e}"
-                        ))
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("channel option")?;
+            match kw.as_str() {
+                "table" => {
+                    ch.table = Some(cur.next_word("table name")?);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "preference" => {
+                    let v = cur.next_word("channel preference")?;
+                    ch.preference = Some(state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid channel preference: {e}"))
                     })?);
                     cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'source address <ip>;' in channel block".into(),
-                    ));
                 }
-            }
-            "keep" => {
-                if cur.eat_word("filtered") {
-                    ch.keep_filtered = Some(parse_on_off_opt(cur, true));
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'keep filtered [on|off];' in channel block".into(),
-                    ));
-                }
-            }
-            "import" => {
-                if cur.eat_word("keep") && cur.eat_word("filtered") {
-                    ch.keep_filtered = Some(parse_on_off_opt(cur, true));
-                    cur.expect(&TokKind::Semi)?;
-                } else if cur.eat_word("limit") {
-                    if cur.eat_word("off") {
+                "source" => {
+                    if cur.eat_word("address") {
+                        let ip_raw = cur.next_word("channel source address")?;
+                        let ip_str = state.resolve_value(&ip_raw);
+                        ch.source_address = Some(IpAddr::from_str(ip_str).map_err(|e| {
+                            ConfigError::BirdConfParse(format!(
+                                "invalid channel source address '{ip_str}': {e}"
+                            ))
+                        })?);
                         cur.expect(&TokKind::Semi)?;
-                        ch.import_limit = None;
                     } else {
-                        let raw_max = cur.next_word("import limit")?;
-                        let max_routes: usize = state
-                            .resolve_value(&raw_max)
-                            .parse()
-                            .map_err(|e| {
-                                ConfigError::BirdConfParse(format!("invalid import limit: {e}"))
-                            })?;
-                        let mut action = LimitAction::Block;
-                        if cur.eat_word("action") {
-                            let act = cur.next_word("limit action")?;
-                            action = match act.as_str() {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'source address <ip>;' in channel block".into(),
+                        ));
+                    }
+                }
+                "keep" => {
+                    if cur.eat_word("filtered") {
+                        ch.keep_filtered = Some(parse_on_off_opt(cur, true));
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'keep filtered [on|off];' in channel block".into(),
+                        ));
+                    }
+                }
+                "import" => {
+                    if cur.eat_word("keep") && cur.eat_word("filtered") {
+                        ch.keep_filtered = Some(parse_on_off_opt(cur, true));
+                        cur.expect(&TokKind::Semi)?;
+                    } else if cur.eat_word("limit") {
+                        // This limit replaces a template's, and so does what is said about it.
+                        let label = format!("'{proto_name}' {family}: import limit");
+                        state.notes.retain(|n| !n.text.starts_with(&label));
+                        if cur.eat_word("off") {
+                            cur.expect(&TokKind::Semi)?;
+                            ch.import_limit = Some(None);
+                        } else {
+                            let raw_max = cur.next_word("import limit")?;
+                            let max_routes: usize =
+                                state.resolve_value(&raw_max).parse().map_err(|e| {
+                                    ConfigError::BirdConfParse(format!("invalid import limit: {e}"))
+                                })?;
+                            let action = if cur.eat_word("action") {
+                                cur.next_word("limit action")?
+                            } else {
+                                "disable".to_string()
+                            };
+                            cur.expect(&TokKind::Semi)?;
+                            let action = match action.as_str() {
                                 "warn" => LimitAction::Warn,
                                 "block" => LimitAction::Block,
                                 "restart" | "disable" => {
-                                    return Err(ConfigError::BirdConfParse(format!(
-                                        "import limit action '{act}' is not yet supported (use 'warn' or 'block')"
-                                    )));
+                                    state.lossy(
+                                        cur.line(),
+                                        format!(
+                                            "{label} {max_routes}: BIRD takes the protocol \
+                                             down at the limit ('action {action}'), Iris only \
+                                             blocks further routes"
+                                        ),
+                                    );
+                                    LimitAction::Block
                                 }
                                 other => {
                                     return Err(ConfigError::BirdConfParse(format!(
@@ -1050,95 +1126,107 @@ fn parse_channel_block(
                                     )));
                                 }
                             };
+                            ch.import_limit = Some(Some(ChannelLimit { max_routes, action }));
                         }
-                        cur.expect(&TokKind::Semi)?;
-                        ch.import_limit = Some(ChannelLimit { max_routes, action });
+                    } else {
+                        ch.import_filter = Some(parse_filter_clause(
+                            cur,
+                            state,
+                            &format!("{proto_name}_in"),
+                        )?);
                     }
-                } else {
-                    ch.import_filter =
-                        Some(parse_filter_clause(cur, state, &format!("{proto_name}_in"))?);
                 }
-            }
-            "export" => {
-                ch.export_filter =
-                    Some(parse_filter_clause(cur, state, &format!("{proto_name}_out"))?);
-            }
-            "next" => {
-                if cur.eat_word("hop") {
-                    if cur.eat_word("self") {
-                        if cur.eat_word("ebgp") || cur.eat_word("ibgp") {
+                "export" => {
+                    ch.export_filter = Some(parse_filter_clause(
+                        cur,
+                        state,
+                        &format!("{proto_name}_out"),
+                    )?);
+                }
+                "next" => {
+                    if cur.eat_word("hop") {
+                        if cur.eat_word("self") {
+                            if cur.eat_word("ebgp") || cur.eat_word("ibgp") {
+                                return Err(ConfigError::BirdConfParse(
+                                    "'next hop self ebgp|ibgp' qualifier is not supported; use 'next hop self [on|off];'"
+                                        .into(),
+                                ));
+                            }
+                            ch.next_hop_self = Some(parse_on_off_opt(cur, true));
+                            cur.expect(&TokKind::Semi)?;
+                        } else if cur.eat_word("keep") {
+                            ch.next_hop_keep = Some(parse_on_off_opt(cur, true));
+                            cur.expect(&TokKind::Semi)?;
+                        } else {
                             return Err(ConfigError::BirdConfParse(
-                                "'next hop self ebgp|ibgp' qualifier is not supported; use 'next hop self [on|off];'"
-                                    .into(),
+                                "unsupported 'next hop' option in channel block".into(),
                             ));
                         }
-                        ch.next_hop_self = Some(parse_on_off_opt(cur, true));
-                        cur.expect(&TokKind::Semi)?;
-                    } else if cur.eat_word("keep") {
-                        ch.next_hop_keep = Some(parse_on_off_opt(cur, true));
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'next hop ...' in channel block".into(),
+                        ));
+                    }
+                }
+                "rpki" if cur.eat_word("reload") => {
+                    ch.rpki_reload = Some(parse_on_off_opt(cur, true));
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "igp" => {
+                    if cur.eat_word("table") {
+                        ch.igp_table = Some(cur.next_word("igp table name")?);
                         cur.expect(&TokKind::Semi)?;
                     } else {
                         return Err(ConfigError::BirdConfParse(
-                            "unsupported 'next hop' option in channel block".into(),
+                            "expected 'igp table <name>;' in channel block".into(),
                         ));
                     }
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'next hop ...' in channel block".into(),
-                    ));
                 }
-            }
-            "igp" => {
-                if cur.eat_word("table") {
-                    ch.igp_table = Some(cur.next_word("igp table name")?);
+                "extended" => {
+                    if cur.eat_word("next") && cur.eat_word("hop") {
+                        ch.extended_next_hop = Some(parse_on_off_opt(cur, true));
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'extended next hop' in channel block".into(),
+                        ));
+                    }
+                }
+                "add" if cur.eat_word("paths") => {
+                    if cur.eat_word("rx") {
+                        ch.add_path_rx = Some(true);
+                        ch.add_path_tx = Some(false);
+                    } else if cur.eat_word("tx") {
+                        ch.add_path_rx = Some(false);
+                        ch.add_path_tx = Some(true);
+                    } else if cur.eat_word("on") || cur.eat_word("both") {
+                        ch.add_path_rx = Some(true);
+                        ch.add_path_tx = Some(true);
+                    } else if cur.eat_word("off") {
+                        ch.add_path_rx = Some(false);
+                        ch.add_path_tx = Some(false);
+                    } else {
+                        ch.add_path_rx = Some(true);
+                        ch.add_path_tx = Some(true);
+                    }
                     cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'igp table <name>;' in channel block".into(),
-                    ));
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported channel option '{other}' in protocol '{proto_name}'"
+                    )));
                 }
             }
-            "extended" => {
-                if cur.eat_word("next") && cur.eat_word("hop") {
-                    ch.extended_next_hop = Some(parse_on_off_opt(cur, true));
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'extended next hop' in channel block".into(),
-                    ));
-                }
-            }
-            "add" if cur.eat_word("paths") => {
-                if cur.eat_word("rx") {
-                    ch.add_path_rx = Some(true);
-                    ch.add_path_tx = Some(false);
-                } else if cur.eat_word("tx") {
-                    ch.add_path_rx = Some(false);
-                    ch.add_path_tx = Some(true);
-                } else if cur.eat_word("on") || cur.eat_word("both") {
-                    ch.add_path_rx = Some(true);
-                    ch.add_path_tx = Some(true);
-                } else if cur.eat_word("off") {
-                    ch.add_path_rx = Some(false);
-                    ch.add_path_tx = Some(false);
-                } else {
-                    ch.add_path_rx = Some(true);
-                    ch.add_path_tx = Some(true);
-                }
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported channel option '{other}' in protocol '{proto_name}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
     Ok(ch)
 }
 
 fn parse_protocol(cur: &mut Cursor<'_>, state: &mut ParserState) -> Result<(), ConfigError> {
+    let line = cur.line();
     let mut ptype = cur.next_word("protocol type")?;
     // Handle `protocol ospf v2 <name>` and `protocol ospf v3 <name>`
     if ptype == "ospf" {
@@ -1156,6 +1244,7 @@ fn parse_protocol(cur: &mut Cursor<'_>, state: &mut ParserState) -> Result<(), C
         cur.next_word("protocol name")?
     };
 
+    let before = state.protocols.len();
     if cur.eat_word("from") {
         let tname = cur.next_word("template name")?;
         let tpl_body = state
@@ -1165,12 +1254,16 @@ fn parse_protocol(cur: &mut Cursor<'_>, state: &mut ParserState) -> Result<(), C
             .clone();
         let own_body = cur.read_raw_block()?;
         cur.eat_if(&TokKind::Semi);
-        let merged = format!("{{ {tpl_body}\n{own_body} }}");
-        let mut merged_cur = Cursor::new(&merged)?;
-        return dispatch_protocol(&ptype, name, &mut merged_cur, state);
+        // Either body may end in a comment.
+        let merged = format!("{{\n{tpl_body}\n{own_body}\n}}");
+        let mut merged_cur = Cursor::new(&merged, &state.file)?;
+        merged_cur.fixed_line = Some(line);
+        dispatch_protocol(&ptype, name, &mut merged_cur, state)?;
+    } else {
+        dispatch_protocol(&ptype, name, cur, state)?;
     }
-
-    dispatch_protocol(&ptype, name, cur, state)
+    state.note_roa(line, before);
+    Ok(())
 }
 
 fn dispatch_protocol(
@@ -1181,6 +1274,10 @@ fn dispatch_protocol(
 ) -> Result<(), ConfigError> {
     match ptype {
         "device" => {
+            state.info(
+                cur.line(),
+                "'protocol device' is built in; Iris always watches interfaces",
+            );
             let _ = cur.read_raw_block()?;
             cur.eat_if(&TokKind::Semi);
             Ok(())
@@ -1200,6 +1297,12 @@ fn dispatch_protocol(
     }
 }
 
+fn no_channel(kind: &str, name: &str) -> ConfigError {
+    ConfigError::BirdConfParse(format!(
+        "{kind} '{name}' was left out: it has no ipv4 or ipv6 channel"
+    ))
+}
+
 fn parse_static_proto(
     cur: &mut Cursor<'_>,
     state: &mut ParserState,
@@ -1215,163 +1318,177 @@ fn parse_static_proto(
         import_filter: None,
         routes: Vec::new(),
     };
+    let mut has_channel = false;
     cur.expect(&TokKind::LBrace)?;
     while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("static option")?;
-        match kw.as_str() {
-            "disabled" => {
-                cfg.disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "preference" => {
-                let v = cur.next_word("preference")?;
-                cfg.preference = state
-                    .resolve_value(&v)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid preference: {e}")))?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "ipv4" | "ipv6" => {
-                let fam = if kw == "ipv4" {
-                    AddrFamily::Ipv4
-                } else {
-                    AddrFamily::Ipv6
-                };
-                let ch = parse_channel_block(cur, state, &name, fam)?;
-                if let Some(t) = ch.table {
-                    cfg.table = t;
-                } else if cfg.table == "master4" && fam == AddrFamily::Ipv6 {
-                    cfg.table = ch.default_table;
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("static option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    cfg.disabled = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
                 }
-                if let Some(pref) = ch.preference {
-                    cfg.preference = pref;
+                "preference" => {
+                    let v = cur.next_word("preference")?;
+                    cfg.preference = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid preference: {e}"))
+                    })?;
+                    cur.expect(&TokKind::Semi)?;
                 }
-                if let Some(kf) = ch.keep_filtered {
-                    cfg.keep_filtered = kf;
+                "ipv4" | "ipv6" => {
+                    let fam = if kw == "ipv4" {
+                        AddrFamily::Ipv4
+                    } else {
+                        AddrFamily::Ipv6
+                    };
+                    let ch = parse_channel_block(cur, state, &name, fam)?;
+                    has_channel = true;
+                    if let Some(t) = ch.table {
+                        cfg.table = t;
+                    } else if cfg.table == "master4" && fam == AddrFamily::Ipv6 {
+                        cfg.table = ch.default_table;
+                    }
+                    if let Some(pref) = ch.preference {
+                        cfg.preference = pref;
+                    }
+                    if let Some(kf) = ch.keep_filtered {
+                        cfg.keep_filtered = kf;
+                    }
+                    if let Some(limit) = ch.import_limit {
+                        cfg.import_limit = limit;
+                    }
+                    if let Some(f) = ch.import_filter {
+                        cfg.import_filter = f;
+                    }
                 }
-                if ch.import_limit.is_some() {
-                    cfg.import_limit = ch.import_limit;
-                }
-                if let Some(f) = ch.import_filter {
-                    cfg.import_filter = f;
-                }
-            }
-            "route" => {
-                let raw_pfx = cur.next_word("route prefix")?;
-                let prefix = state.resolve_value(&raw_pfx).to_string();
-                let target = cur.next_word("route target")?;
-                let mut route = StaticRouteConfig {
-                    prefix,
-                    nexthop: None,
-                    interface: None,
-                    nexthops: Vec::new(),
-                    dest: None,
-                    preference: None,
-                };
-                match target.as_str() {
-                    "via" => {
-                        // CFG-4 & CFG-16: Support ECMP `via A via B`, `ip%iface`, `dev "eth0"`, `onlink`, `weight N`
-                        loop {
-                            let mut nh = StaticNexthopConfig {
-                                nexthop: None,
-                                interface: None,
-                                weight: 1,
-                                onlink: false,
-                            };
-                            let first = cur.next()?.clone();
-                            match first.kind {
-                                TokKind::Str(iface) => {
-                                    nh.interface = Some(iface);
-                                }
-                                TokKind::Word(w) => {
-                                    let resolved = state.resolve_value(&w);
-                                    if let Some((ip_part, iface_part)) = resolved.split_once('%') {
-                                        nh.nexthop = Some(IpAddr::from_str(ip_part).map_err(|e| {
-                                            ConfigError::BirdConfParse(format!(
-                                                "invalid nexthop '{resolved}': {e}"
-                                            ))
-                                        })?);
-                                        nh.interface = Some(iface_part.to_string());
-                                    } else if let Ok(ip) = IpAddr::from_str(resolved) {
-                                        nh.nexthop = Some(ip);
-                                        if let Some(TokKind::Str(iface)) =
-                                            cur.peek().map(|t| &t.kind).cloned()
+                "route" => {
+                    let raw_pfx = cur.next_word("route prefix")?;
+                    let prefix = state.resolve_value(&raw_pfx).to_string();
+                    let target = cur.next_word("route target")?;
+                    let mut route = StaticRouteConfig {
+                        prefix,
+                        nexthops: Vec::new(),
+                        dest: None,
+                        preference: None,
+                    };
+                    match target.as_str() {
+                        "via" => {
+                            // CFG-4 & CFG-16: Support ECMP `via A via B`, `ip%iface`, `dev "eth0"`, `onlink`, `weight N`
+                            loop {
+                                let mut nh = StaticNexthopConfig {
+                                    nexthop: None,
+                                    interface: None,
+                                    weight: 1,
+                                    onlink: false,
+                                };
+                                let first = cur.next()?.clone();
+                                match first.kind {
+                                    TokKind::Str(iface) => {
+                                        nh.interface = Some(iface);
+                                    }
+                                    TokKind::Word(w) => {
+                                        let resolved = state.resolve_value(&w);
+                                        if let Some((ip_part, iface_part)) =
+                                            resolved.split_once('%')
                                         {
-                                            cur.next()?;
-                                            nh.interface = Some(iface);
+                                            nh.nexthop =
+                                                Some(IpAddr::from_str(ip_part).map_err(|e| {
+                                                    ConfigError::BirdConfParse(format!(
+                                                        "invalid nexthop '{resolved}': {e}"
+                                                    ))
+                                                })?);
+                                            nh.interface = Some(iface_part.to_string());
+                                        } else if let Ok(ip) = IpAddr::from_str(resolved) {
+                                            nh.nexthop = Some(ip);
+                                            if cur.eat_word("%") {
+                                                nh.interface =
+                                                    Some(cur.next_str_or_word("interface")?);
+                                            }
+                                            if let Some(TokKind::Str(iface)) =
+                                                cur.peek().map(|t| &t.kind).cloned()
+                                            {
+                                                cur.next()?;
+                                                nh.interface = Some(iface);
+                                            }
+                                        } else {
+                                            nh.interface = Some(resolved.to_string());
                                         }
-                                    } else {
-                                        nh.interface = Some(resolved.to_string());
+                                    }
+                                    other => {
+                                        return Err(ConfigError::BirdConfParse(format!(
+                                            "expected gateway or interface after 'via', found {other:?}"
+                                        )));
                                     }
                                 }
-                                other => {
-                                    return Err(ConfigError::BirdConfParse(format!(
-                                        "expected gateway or interface after 'via', found {other:?}"
-                                    )));
+                                loop {
+                                    if cur.eat_word("dev") {
+                                        nh.interface = Some(cur.next_str_or_word("route dev")?);
+                                    } else if cur.eat_word("onlink") {
+                                        nh.onlink = true;
+                                    } else if cur.eat_word("weight") {
+                                        let wv = cur.next_word("nexthop weight")?;
+                                        nh.weight =
+                                            state.resolve_value(&wv).parse().map_err(|e| {
+                                                ConfigError::BirdConfParse(format!(
+                                                    "invalid nexthop weight: {e}"
+                                                ))
+                                            })?;
+                                    } else {
+                                        break;
+                                    }
                                 }
-                            }
-                            loop {
-                                if cur.eat_word("dev") {
-                                    nh.interface = Some(cur.next_str_or_word("route dev")?);
-                                } else if cur.eat_word("onlink") {
-                                    nh.onlink = true;
-                                } else if cur.eat_word("weight") {
-                                    let wv = cur.next_word("nexthop weight")?;
-                                    nh.weight = state.resolve_value(&wv).parse().map_err(|e| {
-                                        ConfigError::BirdConfParse(format!(
-                                            "invalid nexthop weight: {e}"
-                                        ))
-                                    })?;
-                                } else {
+                                route.nexthops.push(nh);
+                                if !cur.eat_word("via") {
                                     break;
                                 }
                             }
-                            route.nexthops.push(nh);
-                            if !cur.eat_word("via") {
-                                break;
-                            }
                         }
-                        if route.nexthops.len() == 1 {
-                            route.nexthop = route.nexthops[0].nexthop;
-                            route.interface = route.nexthops[0].interface.clone();
+                        "blackhole" | "unreachable" | "prohibit" => {
+                            route.dest = Some(target);
+                        }
+                        other => {
+                            return Err(ConfigError::BirdConfParse(format!(
+                                "unsupported static route target '{other}'"
+                            )));
                         }
                     }
-                    "blackhole" | "unreachable" | "prohibit" => {
-                        route.dest = Some(target);
+                    if cur.peek().is_some_and(|t| t.kind == TokKind::LBrace) {
+                        return Err(ConfigError::BirdConfParse(
+                            "this route was left out: Iris has no attribute blocks on static routes; set attributes in an import filter"
+                                .into(),
+                        ));
                     }
-                    other => {
-                        return Err(ConfigError::BirdConfParse(format!(
-                            "unsupported static route target '{other}'"
-                        )));
-                    }
+                    cur.expect(&TokKind::Semi)?;
+                    route.to_prefix_and_dest()?;
+                    cfg.routes.push(route);
                 }
-                if cur.peek().is_some_and(|t| t.kind == TokKind::LBrace) {
-                    return Err(ConfigError::BirdConfParse(
-                        "per-route attribute blocks `{ ... }` on static routes are not yet supported (CFG-4)"
-                            .into(),
-                    ));
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
                 }
-                cur.eat_if(&TokKind::Semi);
-                cfg.routes.push(route);
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported static option '{other}'"
+                    )));
+                }
             }
-            "debug" => {
-                cur.skip_statement()?;
-            }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported static option '{other}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
+    if !has_channel {
+        return Err(no_channel("static", &cfg.name));
+    }
     state.protocols.push(ProtocolConfig::Static(cfg));
     Ok(())
 }
@@ -1393,76 +1510,77 @@ fn parse_direct_proto(
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("direct option")?;
-        match kw.as_str() {
-            "disabled" => {
-                disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "preference" => {
-                let v = cur.next_word("preference")?;
-                preference = state
-                    .resolve_value(&v)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid preference: {e}")))?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "ipv4" | "ipv6" => {
-                let fam = if kw == "ipv4" {
-                    AddrFamily::Ipv4
-                } else {
-                    AddrFamily::Ipv6
-                };
-                let ch = parse_channel_block(cur, state, &name, fam)?;
-                if let Some(existing) = channels.iter_mut().find(|(f, _)| *f == fam) {
-                    if ch.table.is_some() {
-                        existing.1.table = ch.table;
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("direct option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    disabled = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "preference" => {
+                    let v = cur.next_word("preference")?;
+                    preference = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid preference: {e}"))
+                    })?;
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "ipv4" | "ipv6" => {
+                    let fam = if kw == "ipv4" {
+                        AddrFamily::Ipv4
+                    } else {
+                        AddrFamily::Ipv6
+                    };
+                    let ch = parse_channel_block(cur, state, &name, fam)?;
+                    ch.note_unused(state, cur.line());
+                    if let Some(existing) = channels.iter_mut().find(|(f, _)| *f == fam) {
+                        if ch.table.is_some() {
+                            existing.1.table = ch.table;
+                        }
+                        if ch.preference.is_some() {
+                            existing.1.preference = ch.preference;
+                        }
+                        if ch.import_filter.is_some() {
+                            existing.1.import_filter = ch.import_filter;
+                        }
+                    } else {
+                        channels.push((fam, ch));
                     }
-                    if ch.preference.is_some() {
-                        existing.1.preference = ch.preference;
+                }
+                "interface" => loop {
+                    let neg = cur.eat_word("-");
+                    let pat = cur.next_str_or_word("interface pattern")?;
+                    if neg || pat.starts_with('-') {
+                        exclude.push(pat.trim_start_matches('-').to_string());
+                    } else {
+                        interfaces.push(pat);
                     }
-                    if ch.import_filter.is_some() {
-                        existing.1.import_filter = ch.import_filter;
+                    if !cur.eat_if(&TokKind::Comma) {
+                        break;
                     }
-                } else {
-                    channels.push((fam, ch));
+                },
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
+                }
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported direct option '{other}'"
+                    )));
                 }
             }
-            "interface" => loop {
-                let neg = cur.eat_word("-");
-                let pat = cur.next_str_or_word("interface pattern")?;
-                if neg || pat.starts_with('-') {
-                    exclude.push(pat.trim_start_matches('-').to_string());
-                } else {
-                    interfaces.push(pat);
-                }
-                if !cur.eat_if(&TokKind::Comma) {
-                    break;
-                }
-            },
-            "debug" => {
-                cur.skip_statement()?;
-            }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported direct option '{other}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
     if channels.is_empty() {
-        channels.push((
-            AddrFamily::Ipv4,
-            ParsedChannel {
-                default_table: "master4".to_string(),
-                ..Default::default()
-            },
-        ));
+        return Err(no_channel("direct", &name));
     }
     let multi = channels.len() > 1;
     for (idx, (fam, ch)) in channels.into_iter().enumerate() {
@@ -1475,16 +1593,18 @@ fn parse_direct_proto(
         } else {
             name.clone()
         };
-        state.protocols.push(ProtocolConfig::Direct(DirectProtoConfig {
-            name: proto_name,
-            table: ch.table.unwrap_or(ch.default_table),
-            disabled,
-            preference: ch.preference.unwrap_or(preference),
-            scan_interval_secs: 10,
-            interfaces: interfaces.clone(),
-            exclude: exclude.clone(),
-            import_filter: ch.import_filter.flatten(),
-        }));
+        state
+            .protocols
+            .push(ProtocolConfig::Direct(DirectProtoConfig {
+                name: proto_name,
+                table: ch.table.unwrap_or(ch.default_table),
+                disabled,
+                preference: ch.preference.unwrap_or(preference),
+                scan_interval_secs: 10,
+                interfaces: interfaces.clone(),
+                exclude: exclude.clone(),
+                import_filter: ch.import_filter.flatten(),
+            }));
     }
     Ok(())
 }
@@ -1501,131 +1621,144 @@ fn parse_kernel_proto(
         kernel_table: RT_TABLE_MAIN,
         preference: 10,
         metric: KRT_DEFAULT_METRIC,
-        scan_time_secs: 20,
+        scan_time_secs: 60,
         learn: false,
         persist: false,
         ecmp_limit: None,
         import_filter: None,
         export_filter: None,
     };
+    let mut has_channel = false;
     let mut explicit_table = false;
     cur.expect(&TokKind::LBrace)?;
     while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("kernel option")?;
-        match kw.as_str() {
-            "disabled" => {
-                cfg.disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "preference" => {
-                let v = cur.next_word("preference")?;
-                cfg.preference = state
-                    .resolve_value(&v)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid preference: {e}")))?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "metric" => {
-                let v = cur.next_word("kernel metric")?;
-                cfg.metric = state
-                    .resolve_value(&v)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid kernel metric: {e}")))?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "scan" => {
-                if cur.eat_word("time") {
-                    let v = cur.next_word("scan time")?;
-                    cfg.scan_time_secs = state.resolve_value(&v).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid scan time: {e}"))
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("kernel option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    cfg.disabled = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "preference" => {
+                    let v = cur.next_word("preference")?;
+                    cfg.preference = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid preference: {e}"))
                     })?;
                     cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'scan time <secs>;' in kernel protocol".into(),
-                    ));
                 }
-            }
-            "learn" => {
-                cfg.learn = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "persist" => {
-                cfg.persist = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "kernel" => {
-                if cur.eat_word("table") {
-                    let v = cur.next_word("kernel table id")?;
-                    cfg.kernel_table = state.resolve_value(&v).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid kernel table: {e}"))
+                "metric" => {
+                    let v = cur.next_word("kernel metric")?;
+                    cfg.metric = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid kernel metric: {e}"))
                     })?;
                     cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'kernel table <id>;' in kernel protocol".into(),
-                    ));
                 }
-            }
-            "merge" => {
-                if cur.eat_word("paths") {
-                    let enabled = parse_on_off_opt(cur, true);
-                    let mut limit = 16usize;
-                    if cur.eat_word("limit") {
-                        let v = cur.next_word("ecmp limit")?;
-                        limit = state.resolve_value(&v).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid merge paths limit: {e}"))
+                "scan" => {
+                    if cur.eat_word("time") {
+                        let v = cur.next_word("scan time")?;
+                        cfg.scan_time_secs = state.resolve_value(&v).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid scan time: {e}"))
                         })?;
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'scan time <secs>;' in kernel protocol".into(),
+                        ));
                     }
-                    cfg.ecmp_limit = if enabled { Some(limit) } else { None };
+                }
+                "learn" => {
+                    cfg.learn = parse_on_off_opt(cur, true);
                     cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'merge paths [on|off] [limit N];' in kernel protocol".into(),
-                    ));
+                }
+                "persist" => {
+                    cfg.persist = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "kernel" => {
+                    if cur.eat_word("table") {
+                        let v = cur.next_word("kernel table id")?;
+                        cfg.kernel_table = state.resolve_value(&v).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid kernel table: {e}"))
+                        })?;
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'kernel table <id>;' in kernel protocol".into(),
+                        ));
+                    }
+                }
+                "merge" => {
+                    if cur.eat_word("paths") {
+                        let enabled = parse_on_off_opt(cur, true);
+                        let mut limit = 16usize;
+                        if cur.eat_word("limit") {
+                            let v = cur.next_word("ecmp limit")?;
+                            limit = state.resolve_value(&v).parse().map_err(|e| {
+                                ConfigError::BirdConfParse(format!(
+                                    "invalid merge paths limit: {e}"
+                                ))
+                            })?;
+                        }
+                        cfg.ecmp_limit = if enabled { Some(limit) } else { None };
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'merge paths [on|off] [limit N];' in kernel protocol".into(),
+                        ));
+                    }
+                }
+                "ipv4" | "ipv6" => {
+                    let fam = if kw == "ipv4" {
+                        AddrFamily::Ipv4
+                    } else {
+                        AddrFamily::Ipv6
+                    };
+                    let ch = parse_channel_block(cur, state, &name, fam)?;
+                    ch.note_unused(state, cur.line());
+                    has_channel = true;
+                    if let Some(t) = ch.table {
+                        cfg.table = t;
+                        explicit_table = true;
+                    } else if !explicit_table {
+                        cfg.table = ch.default_table;
+                    }
+                    if let Some(pref) = ch.preference {
+                        cfg.preference = pref;
+                    }
+                    if let Some(f) = ch.import_filter {
+                        cfg.import_filter = f;
+                    }
+                    if let Some(f) = ch.export_filter {
+                        cfg.export_filter = f;
+                    }
+                }
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
+                }
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported kernel option '{other}'"
+                    )));
                 }
             }
-            "ipv4" | "ipv6" => {
-                let fam = if kw == "ipv4" {
-                    AddrFamily::Ipv4
-                } else {
-                    AddrFamily::Ipv6
-                };
-                let ch = parse_channel_block(cur, state, &name, fam)?;
-                if let Some(t) = ch.table {
-                    cfg.table = t;
-                    explicit_table = true;
-                } else if !explicit_table {
-                    cfg.table = ch.default_table;
-                }
-                if let Some(pref) = ch.preference {
-                    cfg.preference = pref;
-                }
-                if let Some(f) = ch.import_filter {
-                    cfg.import_filter = f;
-                }
-                if let Some(f) = ch.export_filter {
-                    cfg.export_filter = f;
-                }
-            }
-            "debug" => {
-                cur.skip_statement()?;
-            }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported kernel option '{other}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
+    if !has_channel {
+        return Err(no_channel("kernel", &cfg.name));
+    }
     state.protocols.push(ProtocolConfig::Kernel(cfg));
     Ok(())
 }
@@ -1642,67 +1775,73 @@ fn parse_pipe_proto(
         disabled: false,
         transparent: true,
         import_filter: None,
-        export_filter: None,
+        // Unlike every other protocol, a BIRD pipe exports everything by default.
+        export_filter: Some(state.ensure_accept_all_filter()),
     };
     cur.expect(&TokKind::LBrace)?;
     while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("pipe option")?;
-        match kw.as_str() {
-            "disabled" => {
-                cfg.disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "table" => {
-                cfg.table = cur.next_word("table name")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "mode" => {
-                let m = cur.next_word("pipe mode")?;
-                cfg.transparent = match m.as_str() {
-                    "transparent" => true,
-                    "opaque" => false,
-                    other => {
-                        return Err(ConfigError::BirdConfParse(format!(
-                            "invalid pipe mode '{other}' (expected transparent or opaque)"
-                        )));
-                    }
-                };
-                cur.expect(&TokKind::Semi)?;
-            }
-            "peer" => {
-                if cur.eat_word("table") {
-                    cfg.peer_table = cur.next_word("peer table name")?;
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("pipe option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    cfg.disabled = parse_on_off_opt(cur, true);
                     cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'peer table <name>;' in pipe protocol".into(),
-                    ));
+                }
+                "table" => {
+                    cfg.table = cur.next_word("table name")?;
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "mode" => {
+                    let m = cur.next_word("pipe mode")?;
+                    cfg.transparent = match m.as_str() {
+                        "transparent" => true,
+                        "opaque" => false,
+                        other => {
+                            return Err(ConfigError::BirdConfParse(format!(
+                                "invalid pipe mode '{other}' (expected transparent or opaque)"
+                            )));
+                        }
+                    };
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "peer" => {
+                    if cur.eat_word("table") {
+                        cfg.peer_table = cur.next_word("peer table name")?;
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'peer table <name>;' in pipe protocol".into(),
+                        ));
+                    }
+                }
+                "import" => {
+                    cfg.import_filter = parse_filter_clause(cur, state, &format!("{name}_in"))?;
+                }
+                "export" => {
+                    cfg.export_filter = parse_filter_clause(cur, state, &format!("{name}_out"))?;
+                }
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
+                }
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported pipe option '{other}'"
+                    )));
                 }
             }
-            "import" => {
-                cfg.import_filter =
-                    parse_filter_clause(cur, state, &format!("{name}_in"))?;
-            }
-            "export" => {
-                cfg.export_filter =
-                    parse_filter_clause(cur, state, &format!("{name}_out"))?;
-            }
-            "debug" => {
-                cur.skip_statement()?;
-            }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported pipe option '{other}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
     state.protocols.push(ProtocolConfig::Pipe(cfg));
@@ -1723,7 +1862,7 @@ fn parse_bgp_proto(
     let mut listen_addr: Option<SocketAddr> = None;
     let mut passive = false;
     let mut local_addr: Option<IpAddr> = None;
-    let mut hold_time: u16 = 90;
+    let mut hold_time: u16 = 240;
     let mut preference: u16 = 100;
     let mut next_hop_self = false;
     let mut next_hop_keep = false;
@@ -1732,20 +1871,21 @@ fn parse_bgp_proto(
     let mut igp_table: Option<String> = None;
     let mut rr_client = false;
     let mut rr_cluster_id: Option<Ipv4Addr> = None;
-    let mut graceful_restart = true;
+    let mut graceful_restart = GracefulRestart::Aware;
     let mut gr_time: u16 = 120;
     let mut bfd = false;
-    let mut rpki_reload = false;
+    let mut rpki_reload: Option<bool> = None;
+    let mut channel_rpki_reload: [Option<bool>; 2] = [None; 2];
     let mut keep_filtered = false;
     let mut add_path_rx = false;
     let mut add_path_tx = false;
     let mut multihop: Option<u8> = None;
+    let mut direct = false;
     let mut ttl_security = false;
     let mut extended_next_hop = false;
     let mut local_role: Option<BgpRole> = None;
     let mut allow_local_as: u8 = 0;
     let mut graceful_shutdown = false;
-    let mut graceful_shutdown_auto_lp = false;
     let mut peer_range: Option<String> = None;
     let mut primary_family: Option<AddrFamily> = None;
     let mut secondary_table: Option<String> = None;
@@ -1769,514 +1909,525 @@ fn parse_bgp_proto(
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("bgp option")?;
-        match kw.as_str() {
-            "disabled" => {
-                disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "preference" => {
-                let v = cur.next_word("preference")?;
-                preference = state
-                    .resolve_value(&v)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid preference: {e}")))?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "local" => {
-                // `local role provider|customer|peer|rs_server|rs_client;` OR `local [<ip>] as <asn>;`
-                if cur.eat_word("role") {
-                    let role_word = cur.next_word("BGP role")?;
-                    local_role = Some(match role_word.as_str() {
-                        "provider" => BgpRole::Provider,
-                        "customer" => BgpRole::Customer,
-                        "peer" => BgpRole::Peer,
-                        "rs_server" => BgpRole::RsServer,
-                        "rs_client" => BgpRole::RsClient,
-                        other => {
-                            return Err(ConfigError::BirdConfParse(format!(
-                                "unknown BGP role '{other}'"
-                            )));
-                        }
-                    });
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("bgp option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    disabled = parse_on_off_opt(cur, true);
                     cur.expect(&TokKind::Semi)?;
-                } else {
-                    if !cur.eat_word("as") {
-                        let ip_raw = cur.next_word("local ip")?;
+                }
+                "preference" => {
+                    let v = cur.next_word("preference")?;
+                    preference = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid preference: {e}"))
+                    })?;
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "local" => {
+                    // `local role provider|customer|peer|rs_server|rs_client;` OR `local [<ip>] as <asn>;`
+                    if cur.eat_word("role") {
+                        let role_word = cur.next_word("BGP role")?;
+                        local_role = Some(match role_word.as_str() {
+                            "provider" => BgpRole::Provider,
+                            "customer" => BgpRole::Customer,
+                            "peer" => BgpRole::Peer,
+                            "rs_server" => BgpRole::RsServer,
+                            "rs_client" => BgpRole::RsClient,
+                            other => {
+                                return Err(ConfigError::BirdConfParse(format!(
+                                    "unknown BGP role '{other}'"
+                                )));
+                            }
+                        });
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        if !cur.eat_word("as") {
+                            let ip_raw = cur.next_word("local ip")?;
+                            let ip_str = state.resolve_value(&ip_raw);
+                            local_addr = Some(IpAddr::from_str(ip_str).map_err(|e| {
+                                ConfigError::BirdConfParse(format!(
+                                    "invalid local ip '{ip_str}': {e}"
+                                ))
+                            })?);
+                            if !cur.eat_word("as") {
+                                return Err(ConfigError::BirdConfParse(
+                                    "expected 'as' in BGP local clause".into(),
+                                ));
+                            }
+                        }
+                        let asn_raw = cur.next_word("local ASN")?;
+                        local_as = Some(state.resolve_value(&asn_raw).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!(
+                                "invalid local ASN '{asn_raw}': {e}"
+                            ))
+                        })?);
+                        cur.expect(&TokKind::Semi)?;
+                    }
+                }
+                "source" => {
+                    if cur.eat_word("address") {
+                        let ip_raw = cur.next_word("source address")?;
                         let ip_str = state.resolve_value(&ip_raw);
                         local_addr = Some(IpAddr::from_str(ip_str).map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid local ip '{ip_str}': {e}"))
+                            ConfigError::BirdConfParse(format!(
+                                "invalid source address '{ip_str}': {e}"
+                            ))
                         })?);
-                        if !cur.eat_word("as") {
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'source address <ip>;' in bgp protocol".into(),
+                        ));
+                    }
+                }
+                "neighbor" => {
+                    if cur.eat_word("range") {
+                        let rng_raw = cur.next_word("neighbor range CIDR")?;
+                        let rng_str = state.resolve_value(&rng_raw).to_string();
+                        let net = iris_types::NetAddr::from_str(&rng_str).map_err(|e| {
+                            ConfigError::BirdConfParse(format!(
+                                "invalid neighbor range '{rng_str}': {e}"
+                            ))
+                        })?;
+                        peer_range = Some(rng_str);
+                        peer_addr = Some(match net {
+                            iris_types::NetAddr::V4(v4) => IpAddr::V4(v4.network()),
+                            iris_types::NetAddr::V6(v6) => IpAddr::V6(v6.network()),
+                        });
+                        passive = true;
+                        if cur.eat_word("port") {
+                            cur.next_word("neighbor port")?;
+                            state.info(
+                                cur.line(),
+                                "the port of 'neighbor range' was left out: a range is never dialed",
+                            );
+                        }
+                        if cur.eat_word("as") {
+                            let asn_raw = cur.next_word("neighbor ASN")?;
+                            peer_as = Some(state.resolve_value(&asn_raw).parse().map_err(|e| {
+                                ConfigError::BirdConfParse(format!(
+                                    "invalid peer ASN '{asn_raw}': {e}"
+                                ))
+                            })?);
+                        } else {
+                            peer_as = Some(0);
+                        }
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        let ip_raw = cur.next_word("neighbor ip")?;
+                        let ip_str = state.resolve_value(&ip_raw);
+                        peer_addr = Some(IpAddr::from_str(ip_str).map_err(|e| {
+                            ConfigError::BirdConfParse(format!(
+                                "invalid neighbor ip '{ip_str}': {e}"
+                            ))
+                        })?);
+                        if cur.eat_word("port") {
+                            let p_raw = cur.next_word("neighbor port")?;
+                            peer_port = state.resolve_value(&p_raw).parse().map_err(|e| {
+                                ConfigError::BirdConfParse(format!("invalid neighbor port: {e}"))
+                            })?;
+                        }
+                        if cur.eat_word("as") {
+                            let asn_raw = cur.next_word("neighbor ASN")?;
+                            peer_as = Some(state.resolve_value(&asn_raw).parse().map_err(|e| {
+                                ConfigError::BirdConfParse(format!(
+                                    "invalid peer ASN '{asn_raw}': {e}"
+                                ))
+                            })?);
+                        }
+                        cur.expect(&TokKind::Semi)?;
+                    }
+                }
+                "hold" => {
+                    if cur.eat_word("time") {
+                        let v = cur.next_word("hold time")?;
+                        hold_time = state.resolve_value(&v).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid hold time: {e}"))
+                        })?;
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'hold time <secs>;' in bgp protocol".into(),
+                        ));
+                    }
+                }
+                "passive" => {
+                    passive = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "listen" => {
+                    let _ = cur.eat_word("bgp");
+                    let mut ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+                    let mut port = 179u16;
+                    while !cur.eof() && !cur.eat_if(&TokKind::Semi) {
+                        if cur.eat_word("address") {
+                            let v = cur.next_word("listen address")?;
+                            ip = IpAddr::from_str(state.resolve_value(&v)).map_err(|e| {
+                                ConfigError::BirdConfParse(format!("invalid listen address: {e}"))
+                            })?;
+                        } else if cur.eat_word("port") {
+                            let v = cur.next_word("listen port")?;
+                            port = state.resolve_value(&v).parse().map_err(|e| {
+                                ConfigError::BirdConfParse(format!("invalid listen port: {e}"))
+                            })?;
+                        } else {
                             return Err(ConfigError::BirdConfParse(
-                                "expected 'as' in BGP local clause".into(),
+                                "unsupported 'listen' option in bgp protocol".into(),
                             ));
                         }
                     }
-                    let asn_raw = cur.next_word("local ASN")?;
-                    local_as = Some(state.resolve_value(&asn_raw).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid local ASN '{asn_raw}': {e}"))
-                    })?);
-                    cur.expect(&TokKind::Semi)?;
+                    listen_addr = Some(SocketAddr::new(ip, port));
                 }
-            }
-            "source" => {
-                if cur.eat_word("address") {
-                    let ip_raw = cur.next_word("source address")?;
-                    let ip_str = state.resolve_value(&ip_raw);
-                    local_addr = Some(IpAddr::from_str(ip_str).map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid source address '{ip_str}': {e}"))
-                    })?);
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'source address <ip>;' in bgp protocol".into(),
-                    ));
-                }
-            }
-            "neighbor" => {
-                if cur.eat_word("range") {
-                    let rng_raw = cur.next_word("neighbor range CIDR")?;
-                    let rng_str = state.resolve_value(&rng_raw).to_string();
-                    let net = iris_types::NetAddr::from_str(&rng_str).map_err(|e| {
-                        ConfigError::BirdConfParse(format!(
-                            "invalid neighbor range '{rng_str}': {e}"
-                        ))
-                    })?;
-                    peer_range = Some(rng_str);
-                    peer_addr = Some(match net {
-                        iris_types::NetAddr::V4(v4) => IpAddr::V4(v4.network()),
-                        iris_types::NetAddr::V6(v6) => IpAddr::V6(v6.network()),
-                    });
-                    passive = true;
-                    if cur.eat_word("port") {
-                        let p_raw = cur.next_word("neighbor port")?;
-                        peer_port = state.resolve_value(&p_raw).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid neighbor port: {e}"))
-                        })?;
-                    }
-                    if cur.eat_word("as") {
-                        let asn_raw = cur.next_word("neighbor ASN")?;
-                        peer_as = Some(state.resolve_value(&asn_raw).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!(
-                                "invalid peer ASN '{asn_raw}': {e}"
-                            ))
-                        })?);
+                "graceful" => {
+                    if cur.eat_word("restart") {
+                        if cur.eat_word("time") {
+                            let v = cur.next_word("graceful restart time")?;
+                            gr_time = state.resolve_value(&v).parse().map_err(|e| {
+                                ConfigError::BirdConfParse(format!("invalid gr_time: {e}"))
+                            })?;
+                        } else if cur.eat_word("aware") {
+                            graceful_restart = GracefulRestart::Aware;
+                        } else {
+                            graceful_restart = if parse_on_off_opt(cur, true) {
+                                GracefulRestart::On
+                            } else {
+                                GracefulRestart::Off
+                            };
+                        }
+                        cur.expect(&TokKind::Semi)?;
+                    } else if cur.eat_word("shutdown") {
+                        graceful_shutdown = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
                     } else {
-                        peer_as = Some(0);
+                        return Err(ConfigError::BirdConfParse(
+                            "unsupported 'graceful' option in bgp protocol".into(),
+                        ));
                     }
-                    if listen_addr.is_none() {
-                        let bind_ip = match net {
-                            iris_types::NetAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                            iris_types::NetAddr::V6(_) => {
-                                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-                            }
-                        };
-                        listen_addr = Some(SocketAddr::new(bind_ip, peer_port));
-                    }
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    let ip_raw = cur.next_word("neighbor ip")?;
-                    let ip_str = state.resolve_value(&ip_raw);
-                    peer_addr = Some(IpAddr::from_str(ip_str).map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid neighbor ip '{ip_str}': {e}"))
-                    })?);
-                    if cur.eat_word("port") {
-                        let p_raw = cur.next_word("neighbor port")?;
-                        peer_port = state.resolve_value(&p_raw).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid neighbor port: {e}"))
-                        })?;
-                    }
-                    if cur.eat_word("as") {
-                        let asn_raw = cur.next_word("neighbor ASN")?;
-                        peer_as = Some(state.resolve_value(&asn_raw).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!(
-                                "invalid peer ASN '{asn_raw}': {e}"
-                            ))
-                        })?);
-                    }
-                    cur.expect(&TokKind::Semi)?;
                 }
-            }
-            "hold" => {
-                if cur.eat_word("time") {
-                    let v = cur.next_word("hold time")?;
-                    hold_time = state.resolve_value(&v).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid hold time: {e}"))
-                    })?;
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'hold time <secs>;' in bgp protocol".into(),
-                    ));
-                }
-            }
-            "passive" => {
-                passive = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "listen" => {
-                let _ = cur.eat_word("bgp");
-                let mut ip = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-                let mut port = 179u16;
-                while !cur.eof() && !cur.eat_if(&TokKind::Semi) {
-                    if cur.eat_word("address") {
-                        let v = cur.next_word("listen address")?;
-                        ip = IpAddr::from_str(state.resolve_value(&v)).map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid listen address: {e}"))
-                        })?;
-                    } else if cur.eat_word("port") {
-                        let v = cur.next_word("listen port")?;
-                        port = state.resolve_value(&v).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid listen port: {e}"))
-                        })?;
+                "allow" => {
+                    if cur.eat_word("local") && cur.eat_word("as") {
+                        if cur.eat_if(&TokKind::Semi) {
+                            allow_local_as = u8::MAX;
+                        } else {
+                            let v = cur.next_word("allow local as count")?;
+                            allow_local_as = state.resolve_value(&v).parse().map_err(|e| {
+                                ConfigError::BirdConfParse(format!("invalid allow local as: {e}"))
+                            })?;
+                            cur.expect(&TokKind::Semi)?;
+                        }
                     } else {
-                        cur.next()?;
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'allow local as [<n>];' in bgp protocol".into(),
+                        ));
                     }
                 }
-                listen_addr = Some(SocketAddr::new(ip, port));
-            }
-            "graceful" => {
-                if cur.eat_word("restart") {
-                    if cur.eat_word("time") {
-                        let v = cur.next_word("graceful restart time")?;
-                        gr_time = state.resolve_value(&v).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid gr_time: {e}"))
-                        })?;
-                    } else if cur.eat_word("aware") {
-                        graceful_restart = true;
+                "enforce" => {
+                    if cur.eat_word("first") && cur.eat_word("as") {
+                        enforce_first_as = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
                     } else {
-                        graceful_restart = parse_on_off_opt(cur, true);
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'enforce first as [on|off];' in bgp protocol".into(),
+                        ));
                     }
-                    cur.expect(&TokKind::Semi)?;
-                } else if cur.eat_word("shutdown") {
-                    graceful_shutdown = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "unsupported 'graceful' option in bgp protocol".into(),
-                    ));
                 }
-            }
-            "allow" => {
-                if cur.eat_word("local") && cur.eat_word("as") {
+                "rs" => {
+                    if cur.eat_word("client") {
+                        rs_client = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'rs client [on|off];' in bgp protocol".into(),
+                        ));
+                    }
+                }
+                "bfd" => {
+                    if cur.eat_word("graceful") {
+                        state.lossy(cur.line(), "'bfd graceful' became plain 'bfd'");
+                    }
+                    bfd = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "multihop" => {
+                    direct = false;
                     if cur.eat_if(&TokKind::Semi) {
-                        allow_local_as = 1;
+                        multihop = Some(64);
                     } else {
-                        let v = cur.next_word("allow local as count")?;
-                        allow_local_as = state.resolve_value(&v).parse().map_err(|e| {
-                            ConfigError::BirdConfParse(format!("invalid allow local as: {e}"))
+                        let v = cur.next_word("multihop hops")?;
+                        let hops: u8 = state.resolve_value(&v).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid multihop TTL: {e}"))
                         })?;
+                        multihop = Some(hops);
                         cur.expect(&TokKind::Semi)?;
                     }
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'allow local as [<n>];' in bgp protocol".into(),
-                    ));
                 }
-            }
-            "enforce" => {
-                if cur.eat_word("first") && cur.eat_word("as") {
-                    enforce_first_as = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'enforce first as [on|off];' in bgp protocol".into(),
-                    ));
+                "ttl" => {
+                    if cur.eat_word("security") {
+                        ttl_security = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'ttl security [on|off];' in bgp protocol".into(),
+                        ));
+                    }
                 }
-            }
-            "rs" => {
-                if cur.eat_word("client") {
-                    rs_client = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'rs client [on|off];' in bgp protocol".into(),
-                    ));
+                "rr" => {
+                    if cur.eat_word("client") {
+                        rr_client = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
+                    } else if cur.eat_word("cluster") && cur.eat_word("id") {
+                        let v = cur.next_word("rr cluster id")?;
+                        rr_cluster_id =
+                            Some(Ipv4Addr::from_str(state.resolve_value(&v)).map_err(|e| {
+                                ConfigError::BirdConfParse(format!("invalid rr cluster id: {e}"))
+                            })?);
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "unsupported 'rr' option in bgp protocol".into(),
+                        ));
+                    }
                 }
-            }
-            "bfd" => {
-                let _ = cur.eat_word("graceful");
-                bfd = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "multihop" => {
-                if cur.eat_if(&TokKind::Semi) {
-                    multihop = Some(64);
-                } else {
-                    let v = cur.next_word("multihop hops")?;
-                    let hops: u8 = state.resolve_value(&v).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid multihop TTL: {e}"))
-                    })?;
-                    multihop = Some(hops);
+                "rpki" => {
+                    if cur.eat_word("reload") {
+                        rpki_reload = Some(parse_on_off_opt(cur, true));
+                        cur.expect(&TokKind::Semi)?;
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'rpki reload [on|off];' in bgp protocol".into(),
+                        ));
+                    }
+                }
+                "direct" => {
+                    direct = true;
+                    multihop = None;
                     cur.expect(&TokKind::Semi)?;
                 }
-            }
-            "ttl" => {
-                if cur.eat_word("security") {
-                    ttl_security = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'ttl security [on|off];' in bgp protocol".into(),
-                    ));
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
                 }
-            }
-            "rr" => {
-                if cur.eat_word("client") {
-                    rr_client = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                } else if cur.eat_word("cluster") && cur.eat_word("id") {
-                    let v = cur.next_word("rr cluster id")?;
-                    rr_cluster_id = Some(Ipv4Addr::from_str(state.resolve_value(&v)).map_err(
-                        |e| ConfigError::BirdConfParse(format!("invalid rr cluster id: {e}")),
-                    )?);
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "unsupported 'rr' option in bgp protocol".into(),
-                    ));
+                "keepalive" => {
+                    if cur.eat_word("time") {
+                        let v = cur.next_word("keepalive time")?;
+                        let _: u16 = state.resolve_value(&v).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid keepalive time: {e}"))
+                        })?;
+                        cur.expect(&TokKind::Semi)?;
+                        state.lossy(cur.line(), "'keepalive time' was left out: Iris sends every third of the hold time");
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "expected 'keepalive time <secs>;' in bgp protocol".into(),
+                        ));
+                    }
                 }
-            }
-            "rpki" => {
-                if cur.eat_word("reload") {
-                    rpki_reload = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'rpki reload [on|off];' in bgp protocol".into(),
-                    ));
+                "enable" => {
+                    if cur.eat_word("route") && cur.eat_word("refresh") {
+                        let on = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
+                        if !on {
+                            return Err(ConfigError::BirdConfParse(
+                                "disabling BGP route refresh ('enable route refresh off;') is not supported".into(),
+                            ));
+                        }
+                    } else if cur.eat_word("as4") {
+                        let on = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
+                        if !on {
+                            return Err(ConfigError::BirdConfParse(
+                                "disabling 4-byte ASN ('enable as4 off;') is not supported".into(),
+                            ));
+                        }
+                    } else if cur.eat_word("extended") && cur.eat_word("messages") {
+                        let on = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
+                        if on {
+                            return Err(ConfigError::BirdConfParse(
+                                "BGP extended messages (RFC 8654) are not yet supported".into(),
+                            ));
+                        }
+                    } else {
+                        return Err(ConfigError::BirdConfParse(
+                            "unsupported 'enable' option in bgp protocol".into(),
+                        ));
+                    }
                 }
-            }
-            "direct" => {
-                // REV-5: BIRD2 default direct eBGP option (clears multihop)
-                multihop = None;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "debug" => {
-                // REV-5: Accept standard BIRD2 `debug all;` / `debug { states, routes };`
-                cur.skip_statement()?;
-            }
-            "keepalive" => {
-                if cur.eat_word("time") {
-                    let v = cur.next_word("keepalive time")?;
-                    let secs: u16 = state.resolve_value(&v).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid keepalive time: {e}"))
-                    })?;
-                    cur.expect(&TokKind::Semi)?;
-                    tracing::warn!(
-                        protocol = %name,
-                        keepalive_time = secs,
-                        "REV-31: 'keepalive time' is accepted for BIRD2 compatibility but currently ignored (Iris uses hold_time / 3)"
-                    );
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'keepalive time <secs>;' in bgp protocol".into(),
-                    ));
-                }
-            }
-            "enable" => {
-                // REV-5: Accept standard BIRD2 `enable route refresh on;`, `enable as4 on;`, `enable extended messages off;`
-                if cur.eat_word("route") && cur.eat_word("refresh") {
+                "capabilities" => {
                     let on = parse_on_off_opt(cur, true);
                     cur.expect(&TokKind::Semi)?;
                     if !on {
                         return Err(ConfigError::BirdConfParse(
-                            "disabling BGP route refresh ('enable route refresh off;') is not supported".into(),
+                            "'capabilities off;' is not supported".into(),
                         ));
                     }
-                } else if cur.eat_word("as4") {
-                    let on = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                    if !on {
+                }
+                "connect" => {
+                    let kind = if cur.eat_word("retry") {
+                        Some("retry")
+                    } else if cur.eat_word("delay") {
+                        Some("delay")
+                    } else {
+                        None
+                    };
+                    if let Some(kind) = kind
+                        && cur.eat_word("time")
+                    {
+                        let val = cur.next_word("connect time")?;
+                        cur.expect(&TokKind::Semi)?;
+                        state.lossy(
+                            cur.line(),
+                            format!(
+                                "'connect {kind} time {val}' was left out: Iris has a fixed backoff"
+                            ),
+                        );
+                    } else {
                         return Err(ConfigError::BirdConfParse(
-                            "disabling 4-byte ASN ('enable as4 off;') is not supported".into(),
+                            "expected 'connect retry|delay time <secs>;' in bgp protocol".into(),
                         ));
                     }
-                } else if cur.eat_word("extended") && cur.eat_word("messages") {
-                    let on = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                    if on {
+                }
+                "startup" => {
+                    if cur.eat_word("hold") && cur.eat_word("time") {
+                        let val = cur.next_word("startup hold time")?;
+                        cur.expect(&TokKind::Semi)?;
+                        state.lossy(
+                            cur.line(),
+                            format!("'startup hold time {val}' was left out"),
+                        );
+                    } else {
                         return Err(ConfigError::BirdConfParse(
-                            "BGP extended messages (RFC 8654) are not yet supported".into(),
+                            "expected 'startup hold time <secs>;' in bgp protocol".into(),
                         ));
                     }
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "unsupported 'enable' option in bgp protocol".into(),
-                    ));
                 }
-            }
-            "capabilities" => {
-                let on = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-                if !on {
-                    return Err(ConfigError::BirdConfParse(
-                        "'capabilities off;' is not supported".into(),
-                    ));
-                }
-            }
-            "connect" => {
-                let kind = if cur.eat_word("retry") {
-                    Some("retry")
-                } else if cur.eat_word("delay") {
-                    Some("delay")
-                } else {
-                    None
-                };
-                if let Some(kind) = kind
-                    && cur.eat_word("time")
-                {
-                    let val = cur.next_word("connect time")?;
-                    cur.expect(&TokKind::Semi)?;
-                    tracing::warn!(
-                        protocol = %name,
-                        option = format!("connect {kind} time"),
-                        value = %val,
-                        "REV-31: 'connect {kind} time' is accepted for BIRD2 compatibility but currently ignored (Iris uses built-in reconnect backoff)"
-                    );
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'connect retry|delay time <secs>;' in bgp protocol".into(),
-                    ));
-                }
-            }
-            "startup" => {
-                if cur.eat_word("hold") && cur.eat_word("time") {
-                    let val = cur.next_word("startup hold time")?;
-                    cur.expect(&TokKind::Semi)?;
-                    tracing::warn!(
-                        protocol = %name,
-                        value = %val,
-                        "REV-31: 'startup hold time' is accepted for BIRD2 compatibility but currently ignored"
-                    );
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'startup hold time <secs>;' in bgp protocol".into(),
-                    ));
-                }
-            }
-            "interpret" => {
-                if cur.eat_word("communities") {
-                    let on = parse_on_off_opt(cur, true);
-                    cur.expect(&TokKind::Semi)?;
-                    if !on {
+                "interpret" => {
+                    if cur.eat_word("communities") {
+                        let on = parse_on_off_opt(cur, true);
+                        cur.expect(&TokKind::Semi)?;
+                        if !on {
+                            return Err(ConfigError::BirdConfParse(
+                                "'interpret communities off;' is not supported".into(),
+                            ));
+                        }
+                    } else {
                         return Err(ConfigError::BirdConfParse(
-                            "'interpret communities off;' is not supported".into(),
+                            "expected 'interpret communities [on|off];' in bgp protocol".into(),
                         ));
                     }
-                } else {
-                    return Err(ConfigError::BirdConfParse(
-                        "expected 'interpret communities [on|off];' in bgp protocol".into(),
-                    ));
+                }
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                "ipv4" | "ipv6" => {
+                    let fam = if kw == "ipv4" {
+                        AddrFamily::Ipv4
+                    } else {
+                        AddrFamily::Ipv6
+                    };
+                    let ch = parse_channel_block(cur, state, &name, fam)?;
+                    if primary_family.is_none() || primary_family == Some(fam) {
+                        primary_family = Some(fam);
+                        channel_rpki_reload[0] = ch.rpki_reload.or(channel_rpki_reload[0]);
+                        // CFG-10: Preserve template's explicit `table` unless overridden here
+                        if let Some(t) = ch.table {
+                            table = Some(t);
+                        } else if table.is_none() {
+                            table = Some(ch.default_table);
+                        }
+                        if let Some(pref) = ch.preference {
+                            preference = pref;
+                        }
+                        if let Some(src_ip) = ch.source_address {
+                            local_addr = Some(src_ip);
+                        }
+                        if let Some(f) = ch.import_filter {
+                            import_filter = f;
+                        }
+                        if let Some(f) = ch.export_filter {
+                            export_filter = f;
+                        }
+                        if let Some(v) = ch.next_hop_self {
+                            next_hop_self = v;
+                        }
+                        if let Some(v) = ch.next_hop_keep {
+                            next_hop_keep = v;
+                        }
+                        if ch.igp_table.is_some() {
+                            igp_table = ch.igp_table;
+                        }
+                        if let Some(v) = ch.add_path_rx {
+                            add_path_rx = v;
+                        }
+                        if let Some(v) = ch.add_path_tx {
+                            add_path_tx = v;
+                        }
+                        if let Some(v) = ch.extended_next_hop {
+                            extended_next_hop = v;
+                        }
+                        if let Some(v) = ch.keep_filtered {
+                            keep_filtered = v;
+                        }
+                        if let Some(limit) = ch.import_limit {
+                            import_limit = limit;
+                        }
+                    } else {
+                        // CFG-5 & CFG-6 & REV-15: Keep secondary channel options isolated from primary channel
+                        channel_rpki_reload[1] = ch.rpki_reload.or(channel_rpki_reload[1]);
+                        if let Some(t) = ch.table {
+                            secondary_table = Some(t);
+                        } else if secondary_table.is_none() {
+                            secondary_table = Some(ch.default_table);
+                        }
+                        if let Some(pref) = ch.preference {
+                            secondary_preference = Some(pref);
+                        }
+                        if let Some(src_ip) = ch.source_address {
+                            secondary_local_addr = Some(src_ip);
+                        }
+                        if let Some(f) = ch.import_filter {
+                            secondary_import_filter = f;
+                        }
+                        if let Some(f) = ch.export_filter {
+                            secondary_export_filter = f;
+                        }
+                        if let Some(v) = ch.next_hop_self {
+                            secondary_next_hop_self = Some(v);
+                        }
+                        if let Some(v) = ch.next_hop_keep {
+                            secondary_next_hop_keep = Some(v);
+                        }
+                        if ch.igp_table.is_some() {
+                            secondary_igp_table = ch.igp_table;
+                        }
+                        if let Some(v) = ch.add_path_rx {
+                            secondary_add_path_rx = Some(v);
+                        }
+                        if let Some(v) = ch.add_path_tx {
+                            secondary_add_path_tx = Some(v);
+                        }
+                        if let Some(v) = ch.keep_filtered {
+                            secondary_keep_filtered = Some(v);
+                        }
+                        if let Some(limit) = ch.import_limit {
+                            secondary_import_limit = limit;
+                        }
+                        if let Some(v) = ch.extended_next_hop {
+                            extended_next_hop = v;
+                        }
+                    }
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported bgp option '{other}' in protocol '{name}'"
+                    )));
                 }
             }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "ipv4" | "ipv6" => {
-                let fam = if kw == "ipv4" {
-                    AddrFamily::Ipv4
-                } else {
-                    AddrFamily::Ipv6
-                };
-                let ch = parse_channel_block(cur, state, &name, fam)?;
-                if primary_family.is_none() || primary_family == Some(fam) {
-                    primary_family = Some(fam);
-                    // CFG-10: Preserve template's explicit `table` unless overridden here
-                    if let Some(t) = ch.table {
-                        table = Some(t);
-                    } else if table.is_none() {
-                        table = Some(ch.default_table);
-                    }
-                    if let Some(pref) = ch.preference {
-                        preference = pref;
-                    }
-                    if let Some(src_ip) = ch.source_address {
-                        local_addr = Some(src_ip);
-                    }
-                    if let Some(f) = ch.import_filter {
-                        import_filter = f;
-                    }
-                    if let Some(f) = ch.export_filter {
-                        export_filter = f;
-                    }
-                    if let Some(v) = ch.next_hop_self {
-                        next_hop_self = v;
-                    }
-                    if let Some(v) = ch.next_hop_keep {
-                        next_hop_keep = v;
-                    }
-                    if ch.igp_table.is_some() {
-                        igp_table = ch.igp_table;
-                    }
-                    if let Some(v) = ch.add_path_rx {
-                        add_path_rx = v;
-                    }
-                    if let Some(v) = ch.add_path_tx {
-                        add_path_tx = v;
-                    }
-                    if let Some(v) = ch.extended_next_hop {
-                        extended_next_hop = v;
-                    }
-                    if let Some(v) = ch.keep_filtered {
-                        keep_filtered = v;
-                    }
-                    if ch.import_limit.is_some() {
-                        import_limit = ch.import_limit;
-                    }
-                } else {
-                    // CFG-5 & CFG-6 & REV-15: Keep secondary channel options isolated from primary channel
-                    if let Some(t) = ch.table {
-                        secondary_table = Some(t);
-                    } else if secondary_table.is_none() {
-                        secondary_table = Some(ch.default_table);
-                    }
-                    if let Some(pref) = ch.preference {
-                        secondary_preference = Some(pref);
-                    }
-                    if let Some(src_ip) = ch.source_address {
-                        secondary_local_addr = Some(src_ip);
-                    }
-                    if let Some(f) = ch.import_filter {
-                        secondary_import_filter = f;
-                    }
-                    if let Some(f) = ch.export_filter {
-                        secondary_export_filter = f;
-                    }
-                    if let Some(v) = ch.next_hop_self {
-                        secondary_next_hop_self = Some(v);
-                    }
-                    if let Some(v) = ch.next_hop_keep {
-                        secondary_next_hop_keep = Some(v);
-                    }
-                    if ch.igp_table.is_some() {
-                        secondary_igp_table = ch.igp_table;
-                    }
-                    if let Some(v) = ch.add_path_rx {
-                        secondary_add_path_rx = Some(v);
-                    }
-                    if let Some(v) = ch.add_path_tx {
-                        secondary_add_path_tx = Some(v);
-                    }
-                    if let Some(v) = ch.keep_filtered {
-                        secondary_keep_filtered = Some(v);
-                    }
-                    if ch.import_limit.is_some() {
-                        secondary_import_limit = ch.import_limit;
-                    }
-                    if let Some(v) = ch.extended_next_hop {
-                        extended_next_hop = v;
-                    }
-                }
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported bgp option '{other}' in protocol '{name}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
 
@@ -2286,14 +2437,38 @@ fn parse_bgp_proto(
     let local_as = local_as.ok_or_else(|| {
         ConfigError::Validation(format!("bgp '{name}' is missing 'local as <asn>;'"))
     })?;
-    let peer_as = peer_as.ok_or_else(|| {
-        ConfigError::Validation(format!("bgp '{name}' is missing peer ASN"))
-    })?;
-    let table = table.unwrap_or_else(|| match peer_addr {
-        IpAddr::V4(_) => "master4".to_string(),
-        IpAddr::V6(_) => "master6".to_string(),
+    let peer_as = peer_as
+        .ok_or_else(|| ConfigError::Validation(format!("bgp '{name}' is missing peer ASN")))?;
+    let table = table.ok_or_else(|| no_channel("bgp", &name))?;
+    if local_as == peer_as && !direct {
+        multihop.get_or_insert(64);
+    }
+    if multihop.is_some() {
+        // BIRD then looks next hops up in the channel's own table.
+        igp_table.get_or_insert_with(|| table.clone());
+        if secondary_table.is_some() && secondary_igp_table.is_none() {
+            secondary_igp_table.clone_from(&secondary_table);
+        }
+    }
+    // BIRD re-runs export filters by itself when ROAs change, and import filters too if it still
+    // has the routes (`import table`). Asking the peer for them again does no harm.
+    let rpki_reload = rpki_reload.unwrap_or_else(|| {
+        channel_rpki_reload[0].unwrap_or_else(|| state.uses_roa(import_filter.as_deref()))
+            || channel_rpki_reload[1]
+                .unwrap_or_else(|| state.uses_roa(secondary_import_filter.as_deref()))
     });
-    let _ = &mut graceful_shutdown_auto_lp;
+    if bfd {
+        state.note_bfd(cur.line(), &name);
+    }
+    if secondary_table.is_some() {
+        // BIRD's channels are independent, but Iris falls back to the first one for unset values.
+        secondary_preference.get_or_insert(100);
+        secondary_next_hop_self.get_or_insert(false);
+        secondary_next_hop_keep = Some(secondary_next_hop_keep.unwrap_or(false) || rs_client);
+        secondary_add_path_rx.get_or_insert(false);
+        secondary_add_path_tx.get_or_insert(false);
+        secondary_keep_filtered.get_or_insert(false);
+    }
 
     state.protocols.push(ProtocolConfig::Bgp(BgpProtoConfig {
         name,
@@ -2328,7 +2503,7 @@ fn parse_bgp_proto(
         local_role,
         allow_local_as,
         graceful_shutdown,
-        graceful_shutdown_auto_lp,
+        graceful_shutdown_auto_lp: false,
         peer_range,
         secondary_table,
         secondary_local_addr,
@@ -2346,6 +2521,195 @@ fn parse_bgp_proto(
         import_filter,
         export_filter,
     }));
+    Ok(())
+}
+
+/// Reads statements up to the closing `}`, skipping and recording those `f` rejects.
+fn each_stmt(
+    cur: &mut Cursor<'_>,
+    state: &mut ParserState,
+    mut f: impl FnMut(&str, &mut Cursor<'_>, &mut ParserState) -> Result<(), ConfigError>,
+) -> Result<(), ConfigError> {
+    while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
+        if cur.eat_if(&TokKind::Semi) {
+            continue;
+        }
+        let start = cur.pos;
+        let result = match cur.next_word("option") {
+            Ok(kw) => f(&kw, cur, state),
+            Err(e) => Err(e),
+        };
+        state.skip_failed(cur, start, result)?;
+    }
+    cur.eat_if(&TokKind::Semi);
+    Ok(())
+}
+
+fn unsupported(what: &str, option: &str) -> ConfigError {
+    ConfigError::BirdConfParse(format!("unsupported {what} '{option}'"))
+}
+
+/// Reads one value, which may be the name of a `define`.
+fn value<T: FromStr>(
+    cur: &mut Cursor<'_>,
+    state: &ParserState,
+    what: &str,
+) -> Result<T, ConfigError> {
+    let raw = cur.next_word(what)?;
+    state
+        .resolve_value(&raw)
+        .parse()
+        .map_err(|_| ConfigError::BirdConfParse(format!("invalid {what} '{raw}'")))
+}
+
+enum DeadInterval {
+    Secs(u32),
+    /// Multiple of the hello interval.
+    Count(u32),
+}
+
+/// Interface options whose effect depends on what else is set.
+struct OspfLink {
+    dead: DeadInterval,
+    /// `None` until a `type` is written.
+    broadcast: Option<bool>,
+}
+
+fn parse_ospf_area(
+    cur: &mut Cursor<'_>,
+    state: &mut ParserState,
+    cfg: &mut OspfProtoConfig,
+    link: &mut OspfLink,
+) -> Result<(), ConfigError> {
+    let mut has_interface = false;
+    each_stmt(cur, state, |kw, cur, state| match kw {
+        "interface" => {
+            let mut names = vec![cur.next_str_or_word("ospf interface")?];
+            while cur.eat_if(&TokKind::Comma) {
+                names.push(cur.next_str_or_word("ospf interface")?);
+            }
+            let names = names.join(", ");
+            if std::mem::replace(&mut has_interface, true) {
+                return Err(ConfigError::BirdConfParse(format!(
+                    "ospf interface '{names}' was left out: Iris runs one interface per instance"
+                )));
+            }
+            if names.starts_with('-') || names.contains(['*', '?', ',']) {
+                state.lossy(
+                    cur.line(),
+                    format!(
+                        "ospf interface '{names}': Iris needs one exact name in `transport raw`"
+                    ),
+                );
+            } else {
+                cfg.raw_interface = Some(names);
+            }
+            if cur.eat_if(&TokKind::LBrace) {
+                parse_ospf_interface(cur, state, cfg, link)
+            } else {
+                cur.expect(&TokKind::Semi)
+            }
+        }
+        // These only matter to a router in several areas. An Iris instance has one, and its
+        // `summary` and `default-cost` announce routes into that area unconditionally.
+        "networks" | "default" | "summary" => {
+            state.info(
+                cur.line(),
+                format!("'{kw}' was left out: it has no effect with a single OSPF area"),
+            );
+            cur.skip_statement()
+        }
+        "stub" if cur.eat_word("cost") => {
+            state.info(
+                cur.line(),
+                "'stub cost' was left out: it has no effect with a single OSPF area",
+            );
+            cur.skip_statement()
+        }
+        "stub" => {
+            cfg.stub_area = parse_on_off_opt(cur, true);
+            cur.expect(&TokKind::Semi)
+        }
+        other => Err(unsupported("ospf area option", other)),
+    })
+}
+
+fn parse_ospf_interface(
+    cur: &mut Cursor<'_>,
+    state: &mut ParserState,
+    cfg: &mut OspfProtoConfig,
+    link: &mut OspfLink,
+) -> Result<(), ConfigError> {
+    let mut auth = "none".to_string();
+    each_stmt(cur, state, |kw, cur, state| {
+        match kw {
+            "hello" => cfg.hello_interval_secs = value(cur, state, "ospf hello")?,
+            "dead" => {
+                link.dead = if cur.eat_word("count") {
+                    DeadInterval::Count(value(cur, state, "ospf dead count")?)
+                } else {
+                    DeadInterval::Secs(value(cur, state, "ospf dead interval")?)
+                };
+            }
+            "priority" => cfg.router_priority = value(cur, state, "ospf priority")?,
+            "type" => {
+                link.broadcast = match cur.next_word("ospf link type")?.as_str() {
+                    "broadcast" | "bcast" => Some(true),
+                    "ptp" | "pointopoint" => Some(false),
+                    other => return Err(unsupported("ospf interface type", other)),
+                };
+            }
+            "bfd" => cfg.bfd = parse_on_off_opt(cur, true),
+            "authentication" => match cur.next_word("ospf auth mode")?.as_str() {
+                mode @ ("none" | "simple" | "cryptographic") => auth = mode.to_string(),
+                other => return Err(unsupported("ospf authentication", other)),
+            },
+            "password" => {
+                if cfg.auth_password.is_some() {
+                    return Err(ConfigError::BirdConfParse(
+                        "only the first OSPF password was kept".into(),
+                    ));
+                }
+                let password = cur.next_str_or_word("ospf password")?;
+                if cur.eat_if(&TokKind::LBrace) {
+                    each_stmt(cur, state, |kw, cur, state| match kw {
+                        "id" => {
+                            cfg.auth_key_id = Some(value(cur, state, "ospf key id")?);
+                            cur.expect(&TokKind::Semi)
+                        }
+                        "algorithm" => {
+                            let algorithm = cur.read_raw_until_semi()?.to_ascii_lowercase();
+                            if algorithm != "keyed md5" && algorithm != "md5" {
+                                return Err(unsupported("ospf auth algorithm", &algorithm));
+                            }
+                            Ok(())
+                        }
+                        other => Err(unsupported("ospf password option", other)),
+                    })?;
+                    cfg.auth_password = Some(password);
+                    return Ok(());
+                }
+                cfg.auth_password = Some(password);
+            }
+            other => return Err(unsupported("ospf interface option", other)),
+        }
+        cur.expect(&TokKind::Semi)
+    })?;
+    match auth.as_str() {
+        "cryptographic" if cfg.auth_password.is_some() => {
+            cfg.auth_key_id.get_or_insert(1);
+        }
+        "simple" => cfg.auth_key_id = None,
+        _ => {
+            cfg.auth_key_id = None;
+            if cfg.auth_password.take().is_some() {
+                state.info(
+                    cur.line(),
+                    "the OSPF password was left out: BIRD ignores it without 'authentication'",
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2372,7 +2736,6 @@ fn parse_ospf_proto(
         dead_interval_secs: 40,
         preference: 150,
         router_priority: 1,
-        interface_cost: 10,
         broadcast: false,
         network_mask: None,
         bfd: false,
@@ -2387,302 +2750,167 @@ fn parse_ospf_proto(
         export_filter: None,
     };
 
-    let mut explicit_dead = false;
-    let mut dead_count: Option<u32> = None;
+    let mut has_area = false;
+    let mut link = OspfLink {
+        dead: DeadInterval::Count(4),
+        broadcast: None,
+    };
     cur.expect(&TokKind::LBrace)?;
     while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("ospf option")?;
-        match kw.as_str() {
-            "disabled" => {
-                cfg.disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "preference" => {
-                let v = cur.next_word("preference")?;
-                cfg.preference = state
-                    .resolve_value(&v)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid preference: {e}")))?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "ipv4" | "ipv6" => {
-                let fam = if kw == "ipv6" {
-                    AddrFamily::Ipv6
-                } else {
-                    AddrFamily::Ipv4
-                };
-                let ch = parse_channel_block(cur, state, &name, fam)?;
-                if let Some(t) = ch.table {
-                    cfg.table = t;
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("ospf option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    cfg.disabled = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
                 }
-                if let Some(pref) = ch.preference {
-                    cfg.preference = pref;
-                }
-                if let Some(f) = ch.import_filter {
-                    cfg.import_filter = f;
-                }
-                if let Some(f) = ch.export_filter {
-                    cfg.export_filter = f;
-                }
-            }
-            "bind" => {
-                let v = cur.next_str_or_word("ospf bind_addr")?;
-                cfg.bind_addr = Some(SocketAddr::from_str(state.resolve_value(&v)).map_err(
-                    |e| ConfigError::BirdConfParse(format!("invalid ospf bind addr '{v}': {e}")),
-                )?);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "stub" => {
-                let pfx = cur.next_word("stub prefix")?;
-                let mut cost = 10u16;
-                if cur.eat_word("cost") {
-                    let c = cur.next_word("stub cost")?;
-                    cost = state.resolve_value(&c).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid stub cost: {e}"))
+                "preference" => {
+                    let v = cur.next_word("preference")?;
+                    cfg.preference = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid preference: {e}"))
                     })?;
+                    cur.expect(&TokKind::Semi)?;
                 }
-                cur.expect(&TokKind::Semi)?;
-                cfg.stubs.push(OspfStubEntryConfig {
-                    prefix: state.resolve_value(&pfx).to_string(),
-                    cost,
-                });
-            }
-            "area" => {
-                let raw_area = cur.next_word("ospf area id")?;
-                let resolved = state.resolve_value(&raw_area);
-                cfg.area_id = if let Ok(n) = resolved.parse::<u32>() {
-                    Ipv4Addr::from(n)
-                } else {
-                    Ipv4Addr::from_str(resolved).map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid ospf area '{resolved}': {e}"))
-                    })?
-                };
-                cur.expect(&TokKind::LBrace)?;
-                while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
-                    if cur.eat_if(&TokKind::Semi) {
-                        continue;
-                    }
-                    let akw = cur.next_word("area option")?;
-                    if akw == "interface" {
-                        let iface = cur.next_str_or_word("ospf interface")?;
-                        if cfg.raw_interface.is_none() && !iface.contains('*') {
-                            cfg.raw_interface = Some(iface);
-                        }
-                        if cur.eat_if(&TokKind::LBrace) {
-                            while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
-                                if cur.eat_if(&TokKind::Semi) {
-                                    continue;
-                                }
-                                let ikw = cur.next_word("interface option")?;
-                                match ikw.as_str() {
-                                    "hello" => {
-                                        let v = cur.next_word("hello")?;
-                                        cfg.hello_interval_secs =
-                                            state.resolve_value(&v).parse().map_err(|e| {
-                                                ConfigError::BirdConfParse(format!(
-                                                    "invalid ospf hello: {e}"
-                                                ))
-                                            })?;
-                                        cur.expect(&TokKind::Semi)?;
-                                    }
-                                    "dead" => {
-                                        if cur.eat_word("count") {
-                                            let v = cur.next_word("dead count")?;
-                                            dead_count = Some(state.resolve_value(&v).parse().map_err(|e| {
-                                                ConfigError::BirdConfParse(format!(
-                                                    "invalid ospf dead count: {e}"
-                                                ))
-                                            })?);
-                                            cur.expect(&TokKind::Semi)?;
-                                        } else {
-                                            let v = cur.next_word("dead")?;
-                                            cfg.dead_interval_secs =
-                                                state.resolve_value(&v).parse().map_err(|e| {
-                                                    ConfigError::BirdConfParse(format!(
-                                                        "invalid ospf dead: {e}"
-                                                    ))
-                                                })?;
-                                            explicit_dead = true;
-                                            cur.expect(&TokKind::Semi)?;
-                                        }
-                                    }
-                                    "cost" => {
-                                        let v = cur.next_word("ospf interface cost")?;
-                                        cfg.interface_cost =
-                                            state.resolve_value(&v).parse().map_err(|e| {
-                                                ConfigError::BirdConfParse(format!(
-                                                    "invalid ospf cost: {e}"
-                                                ))
-                                            })?;
-                                        cur.expect(&TokKind::Semi)?;
-                                    }
-                                    "priority" => {
-                                        let v = cur.next_word("priority")?;
-                                        cfg.router_priority =
-                                            state.resolve_value(&v).parse().map_err(|e| {
-                                                ConfigError::BirdConfParse(format!(
-                                                    "invalid ospf priority: {e}"
-                                                ))
-                                            })?;
-                                        cur.expect(&TokKind::Semi)?;
-                                    }
-                                    "type" => {
-                                        let t = cur.next_word("ospf link type")?;
-                                        cfg.broadcast = match t.as_str() {
-                                            "broadcast" => true,
-                                            "ptp" | "pointopoint" => false,
-                                            other => {
-                                                return Err(ConfigError::BirdConfParse(format!(
-                                                    "unsupported ospf interface type '{other}'"
-                                                )));
-                                            }
-                                        };
-                                        cur.expect(&TokKind::Semi)?;
-                                    }
-                                    "bfd" => {
-                                        cfg.bfd = parse_on_off_opt(cur, true);
-                                        cur.expect(&TokKind::Semi)?;
-                                    }
-                                    "authentication" => {
-                                        let mode = cur.next_word("ospf auth mode")?;
-                                        match mode.as_str() {
-                                            "none" | "simple" => {}
-                                            "cryptographic" => {
-                                                if cfg.auth_key_id.is_none() {
-                                                    cfg.auth_key_id = Some(1);
-                                                }
-                                            }
-                                            other => {
-                                                return Err(ConfigError::BirdConfParse(format!(
-                                                    "unsupported ospf authentication '{other}'"
-                                                )));
-                                            }
-                                        }
-                                        cur.expect(&TokKind::Semi)?;
-                                    }
-                                    "password" => {
-                                        if cfg.auth_password.is_some() {
-                                            return Err(ConfigError::BirdConfParse(
-                                                "multiple OSPF passwords per interface are not supported (CFG-16)"
-                                                    .into(),
-                                            ));
-                                        }
-                                        let pw = cur.next_str_or_word("ospf password")?;
-                                        cfg.auth_password = Some(pw);
-                                        if cur.eat_if(&TokKind::LBrace) {
-                                            while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
-                                                if cur.eat_if(&TokKind::Semi) {
-                                                    continue;
-                                                }
-                                                let pkw = cur.next_word("password option")?;
-                                                if pkw == "id" {
-                                                    let idv = cur.next_word("key id")?;
-                                                    cfg.auth_key_id = Some(
-                                                        state.resolve_value(&idv).parse().map_err(
-                                                            |e| {
-                                                                ConfigError::BirdConfParse(format!(
-                                                                    "invalid ospf key id: {e}"
-                                                                ))
-                                                            },
-                                                        )?,
-                                                    );
-                                                    cur.expect(&TokKind::Semi)?;
-                                                } else if pkw == "algorithm" {
-                                                    let alg = cur.read_raw_until_semi()?;
-                                                    let alg_norm = alg.trim().to_ascii_lowercase();
-                                                    if alg_norm != "keyed md5" && alg_norm != "md5" {
-                                                        return Err(ConfigError::BirdConfParse(format!(
-                                                            "unsupported OSPF auth algorithm '{alg_norm}' (only keyed md5 is supported, CFG-16)"
-                                                        )));
-                                                    }
-                                                } else {
-                                                    return Err(ConfigError::BirdConfParse(format!(
-                                                        "unsupported ospf password option '{pkw}' (P0-8)"
-                                                    )));
-                                                }
-                                            }
-                                            cur.eat_if(&TokKind::Semi);
-                                        } else {
-                                            cur.expect(&TokKind::Semi)?;
-                                        }
-                                    }
-                                    other => {
-                                        return Err(ConfigError::BirdConfParse(format!(
-                                            "unsupported ospf interface option '{other}' (P0-8)"
-                                        )));
-                                    }
-                                }
-                            }
-                            cur.eat_if(&TokKind::Semi);
-                        } else {
-                            cur.eat_if(&TokKind::Semi);
-                        }
-                    } else if akw == "stub" {
-                        cfg.stub_area = parse_on_off_opt(cur, true);
-                        cur.expect(&TokKind::Semi)?;
-                    } else if akw == "default" {
-                        if cur.eat_word("cost") {
-                            let c = cur.next_word("ospf default cost")?;
-                            cfg.default_cost = Some(
-                                state.resolve_value(&c).parse().map_err(|e| {
-                                    ConfigError::BirdConfParse(format!(
-                                        "invalid ospf default cost: {e}"
-                                    ))
-                                })?,
-                            );
-                            cur.expect(&TokKind::Semi)?;
-                        } else {
-                            return Err(ConfigError::BirdConfParse(
-                                "expected 'default cost <n>;' in ospf area block".into(),
-                            ));
-                        }
-                    } else if akw == "networks" {
-                        cur.expect(&TokKind::LBrace)?;
-                        while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
-                            if cur.eat_if(&TokKind::Semi) {
-                                continue;
-                            }
-                            let pfx = cur.next_word("summary prefix")?;
-                            cur.expect(&TokKind::Semi)?;
-                            cfg.summaries.push(OspfStubEntryConfig {
-                                prefix: state.resolve_value(&pfx).to_string(),
-                                cost: 10,
-                            });
-                        }
-                        cur.eat_if(&TokKind::Semi);
+                "ipv4" | "ipv6" => {
+                    let fam = if kw == "ipv6" {
+                        AddrFamily::Ipv6
                     } else {
+                        AddrFamily::Ipv4
+                    };
+                    let ch = parse_channel_block(cur, state, &name, fam)?;
+                    ch.note_unused(state, cur.line());
+                    if let Some(t) = ch.table {
+                        cfg.table = t;
+                    }
+                    if let Some(pref) = ch.preference {
+                        cfg.preference = pref;
+                    }
+                    if let Some(f) = ch.import_filter {
+                        cfg.import_filter = f;
+                    }
+                    if let Some(f) = ch.export_filter {
+                        cfg.export_filter = f;
+                    }
+                }
+                "bind" => {
+                    let v = cur.next_str_or_word("ospf bind_addr")?;
+                    cfg.bind_addr =
+                        Some(SocketAddr::from_str(state.resolve_value(&v)).map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid ospf bind addr '{v}': {e}"))
+                        })?);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "stub" => {
+                    let pfx = cur.next_word("stub prefix")?;
+                    let mut cost = 10u16;
+                    if cur.eat_word("cost") {
+                        let c = cur.next_word("stub cost")?;
+                        cost = state.resolve_value(&c).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid stub cost: {e}"))
+                        })?;
+                    }
+                    cur.expect(&TokKind::Semi)?;
+                    cfg.stubs.push(OspfStubEntryConfig {
+                        prefix: state.resolve_value(&pfx).to_string(),
+                        cost,
+                    });
+                }
+                "area" => {
+                    let raw_area = cur.next_word("ospf area id")?;
+                    let resolved = state.resolve_value(&raw_area).to_string();
+                    let area_id = if let Ok(n) = resolved.parse::<u32>() {
+                        Ipv4Addr::from(n)
+                    } else {
+                        Ipv4Addr::from_str(&resolved).map_err(|e| {
+                            ConfigError::BirdConfParse(format!(
+                                "invalid ospf area '{resolved}': {e}"
+                            ))
+                        })?
+                    };
+                    if std::mem::replace(&mut has_area, true) {
                         return Err(ConfigError::BirdConfParse(format!(
-                            "unsupported ospf area option '{akw}' (P0-8)"
+                            "area '{resolved}' was left out: Iris runs one area per OSPF instance"
                         )));
                     }
+                    cfg.area_id = area_id;
+                    cur.expect(&TokKind::LBrace)?;
+                    parse_ospf_area(cur, state, &mut cfg, &mut link)?;
                 }
-                cur.eat_if(&TokKind::Semi);
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
+                }
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported ospf option '{other}'"
+                    )));
+                }
             }
-            "debug" => {
-                cur.skip_statement()?;
-            }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported ospf option '{other}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
-    // OSPF-2: BIRD computes `dead = hello * dead_count` (default 4) unless `dead <secs>` was set explicitly
-    if !explicit_dead {
-        let mult = dead_count.unwrap_or(4);
-        cfg.dead_interval_secs = u32::from(cfg.hello_interval_secs).saturating_mul(mult);
-    }
-    if version == 2 && cfg.bind_addr.is_none() && cfg.raw_local_ip.is_none() {
+    cfg.broadcast = link.broadcast.unwrap_or(false);
+    cfg.dead_interval_secs = match link.dead {
+        DeadInterval::Secs(secs) => secs,
+        DeadInterval::Count(n) => u32::from(cfg.hello_interval_secs).saturating_mul(n),
+    };
+    if version == 3 {
+        if cfg.bind_addr.is_none() {
+            return Err(ConfigError::BirdConfParse(format!(
+                "ospf v3 '{name}' was left out: BIRD speaks OSPFv3 over IP, Iris only over UDP"
+            )));
+        }
+        let before = format!("{cfg:?}");
+        cfg.raw_interface = None;
+        cfg.router_priority = 1;
+        cfg.broadcast = false;
+        cfg.bfd = false;
+        cfg.stub_area = false;
+        cfg.auth_password = None;
+        cfg.auth_key_id = None;
+        if before != format!("{cfg:?}") {
+            state.lossy(
+                cur.line(),
+                format!(
+                    "ospf v3 '{name}': interface, priority, link type, BFD, stub area \
+                     and authentication only work with OSPFv2 and were left out"
+                ),
+            );
+        }
+    } else if cfg.bind_addr.is_none() {
+        if cfg.bfd {
+            state.note_bfd(cur.line(), &name);
+        }
         cfg.raw_local_ip = state.router_id;
+        state.lossy(
+            cur.line(),
+            format!(
+                "ospf '{name}': check `transport raw`; it must be the interface's own address, \
+                 which BIRD looks up by itself, and the router ID was filled in"
+            ),
+        );
+        if link.broadcast.is_none() {
+            cfg.broadcast = true;
+            state.lossy(
+                cur.line(),
+                format!(
+                    "ospf '{name}': no 'type' was set, so BIRD chooses by interface; \
+                     `network-type broadcast` is right for Ethernet, but remove it for a \
+                     point-to-point link such as a tunnel"
+                ),
+            );
+        }
     }
     state.protocols.push(ProtocolConfig::Ospf(cfg));
     Ok(())
@@ -2705,85 +2933,74 @@ fn parse_bfd_proto(
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("bfd option")?;
-        match kw.as_str() {
-            "disabled" => {
-                cfg.disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "bind" => {
-                let v = cur.next_str_or_word("bfd bind addr")?;
-                cfg.bind_addr = SocketAddr::from_str(state.resolve_value(&v)).map_err(|e| {
-                    ConfigError::BirdConfParse(format!("invalid bfd bind addr '{v}': {e}"))
-                })?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "neighbor" => {
-                let ip_raw = cur.next_word("bfd neighbor ip")?;
-                let ip = IpAddr::from_str(state.resolve_value(&ip_raw)).map_err(|e| {
-                    ConfigError::BirdConfParse(format!("invalid bfd neighbor ip: {e}"))
-                })?;
-                let mut port = 3784u16;
-                if cur.eat_word("port") {
-                    let p = cur.next_word("bfd neighbor port")?;
-                    port = state.resolve_value(&p).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid bfd port: {e}"))
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("bfd option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    cfg.disabled = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "bind" => {
+                    let v = cur.next_str_or_word("bfd bind addr")?;
+                    cfg.bind_addr = SocketAddr::from_str(state.resolve_value(&v)).map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid bfd bind addr '{v}': {e}"))
                     })?;
+                    cur.expect(&TokKind::Semi)?;
                 }
-                let mut nb = BfdNeighborEntryConfig {
-                    peer_addr: SocketAddr::new(ip, port),
-                    min_tx_ms: 100,
-                    min_rx_ms: 100,
-                    multiplier: 3,
-                };
-                if cur.eat_if(&TokKind::LBrace) {
-                    while !cur.eof() && !cur.eat_if(&TokKind::RBrace) {
-                        if cur.eat_if(&TokKind::Semi) {
-                            continue;
-                        }
-                        let nkw = cur.next_word("bfd neighbor option")?;
-                        match nkw.as_str() {
-                            "interval" => {
-                                let v = cur.next_word("interval")?;
-                                let ms: u32 = state.resolve_value(&v).parse().map_err(|e| {
-                                    ConfigError::BirdConfParse(format!("invalid interval: {e}"))
-                                })?;
-                                let _ = cur.eat_word("ms");
-                                nb.min_tx_ms = ms;
-                                nb.min_rx_ms = ms;
-                                cur.expect(&TokKind::Semi)?;
-                            }
-                            "multiplier" => {
-                                let v = cur.next_word("multiplier")?;
-                                nb.multiplier = state.resolve_value(&v).parse().map_err(|e| {
-                                    ConfigError::BirdConfParse(format!("invalid multiplier: {e}"))
-                                })?;
-                                cur.expect(&TokKind::Semi)?;
-                            }
-                            other => {
-                                return Err(ConfigError::BirdConfParse(format!(
-                                    "unsupported bfd neighbor option '{other}' (P0-8)"
-                                )));
-                            }
-                        }
+                "neighbor" => {
+                    let ip_raw = cur.next_word("bfd neighbor ip")?;
+                    let ip = IpAddr::from_str(state.resolve_value(&ip_raw)).map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid bfd neighbor ip: {e}"))
+                    })?;
+                    let mut port = 3784u16;
+                    if cur.eat_word("port") {
+                        let p = cur.next_word("bfd neighbor port")?;
+                        port = state.resolve_value(&p).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid bfd port: {e}"))
+                        })?;
                     }
+                    let mut nb = BfdNeighborEntryConfig {
+                        peer_addr: SocketAddr::new(ip, port),
+                        min_tx_ms: 100,
+                        min_rx_ms: 10,
+                        multiplier: 5,
+                    };
+                    if cur.eat_if(&TokKind::LBrace) {
+                        each_stmt(cur, state, |kw, cur, state| {
+                            match kw {
+                                "interval" => {
+                                    nb.min_tx_ms = value(cur, state, "interval")?;
+                                    nb.min_rx_ms = nb.min_tx_ms;
+                                    let _ = cur.eat_word("ms");
+                                }
+                                "multiplier" => nb.multiplier = value(cur, state, "multiplier")?,
+                                other => return Err(unsupported("bfd neighbor option", other)),
+                            }
+                            cur.expect(&TokKind::Semi)
+                        })?;
+                    }
+                    cur.eat_if(&TokKind::Semi);
+                    cfg.neighbors.push(nb);
                 }
-                cur.eat_if(&TokKind::Semi);
-                cfg.neighbors.push(nb);
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
+                }
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                other => {
+                    return Err(ConfigError::BirdConfParse(format!(
+                        "unsupported bfd option '{other}'"
+                    )));
+                }
             }
-            "debug" => {
-                cur.skip_statement()?;
-            }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported bfd option '{other}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
     state.protocols.push(ProtocolConfig::Bfd(cfg));
@@ -2800,8 +3017,8 @@ fn parse_rpki_proto(
         table: "master4".to_string(),
         disabled: false,
         remote: None,
-        refresh_secs: 600,
-        retry_secs: 30,
+        refresh_secs: 3600,
+        retry_secs: 600,
         static_roas: Vec::new(),
     };
     cur.expect(&TokKind::LBrace)?;
@@ -2809,603 +3026,127 @@ fn parse_rpki_proto(
         if cur.eat_if(&TokKind::Semi) {
             continue;
         }
-        let kw = cur.next_word("rpki option")?;
-        match kw.as_str() {
-            "disabled" => {
-                cfg.disabled = parse_on_off_opt(cur, true);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "remote" => {
-                let raw = cur.next_str_or_word("rpki remote")?;
-                let resolved = state.resolve_value(&raw);
-                let mut port = 323u16;
-                if cur.eat_word("port") {
-                    let p = cur.next_word("rpki port")?;
-                    port = state.resolve_value(&p).parse().map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid rpki port: {e}"))
-                    })?;
+        let start = cur.pos;
+        let result = (|| {
+            let kw = cur.next_word("rpki option")?;
+            match kw.as_str() {
+                "disabled" => {
+                    cfg.disabled = parse_on_off_opt(cur, true);
+                    cur.expect(&TokKind::Semi)?;
                 }
-                let sock = if let Ok(sa) = SocketAddr::from_str(resolved) {
-                    sa
-                } else {
-                    let ip = IpAddr::from_str(resolved).map_err(|e| {
-                        ConfigError::BirdConfParse(format!("invalid rpki remote '{resolved}': {e}"))
-                    })?;
-                    SocketAddr::new(ip, port)
-                };
-                cfg.remote = Some(sock);
-                cur.expect(&TokKind::Semi)?;
-            }
-            "refresh" => {
-                let v = cur.next_word("refresh")?;
-                cfg.refresh_secs = state.resolve_value(&v).parse().map_err(|e| {
-                    ConfigError::BirdConfParse(format!("invalid rpki refresh: {e}"))
-                })?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "retry" => {
-                let v = cur.next_word("retry")?;
-                cfg.retry_secs = state.resolve_value(&v).parse().map_err(|e| {
-                    ConfigError::BirdConfParse(format!("invalid rpki retry: {e}"))
-                })?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            "roa" => {
-                let pfx = cur.next_word("roa prefix")?;
-                let _ = cur.eat_word("max");
-                let max_len: u8 = state
-                    .resolve_value(&cur.next_word("roa max_len")?)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid roa max_len: {e}")))?;
-                let _ = cur.eat_word("as");
-                let asn: u32 = state
-                    .resolve_value(&cur.next_word("roa asn")?)
-                    .parse()
-                    .map_err(|e| ConfigError::BirdConfParse(format!("invalid roa asn: {e}")))?;
-                cur.expect(&TokKind::Semi)?;
-                cfg.static_roas.push(StaticRoaEntryConfig {
-                    prefix: state.resolve_value(&pfx).to_string(),
-                    max_len,
-                    asn,
-                });
-            }
-            "transport" => {
-                let mode = cur.next_word("rpki transport")?;
-                if mode == "tcp" {
-                    if cur.peek().is_some_and(|t| t.kind == TokKind::LBrace) {
-                        let _ = cur.read_raw_block()?;
+                "remote" => {
+                    let raw = cur.next_str_or_word("rpki remote")?;
+                    let resolved = state.resolve_value(&raw);
+                    let mut port = 323u16;
+                    if cur.eat_word("port") {
+                        let p = cur.next_word("rpki port")?;
+                        port = state.resolve_value(&p).parse().map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid rpki port: {e}"))
+                        })?;
                     }
+                    let sock = if let Ok(sa) = SocketAddr::from_str(resolved) {
+                        sa
+                    } else {
+                        let ip = IpAddr::from_str(resolved).map_err(|e| {
+                            ConfigError::BirdConfParse(format!(
+                                "invalid rpki remote '{resolved}': {e}"
+                            ))
+                        })?;
+                        SocketAddr::new(ip, port)
+                    };
+                    cfg.remote = Some(sock);
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "refresh" => {
+                    let v = cur.next_word("refresh")?;
+                    cfg.refresh_secs = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid rpki refresh: {e}"))
+                    })?;
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "retry" => {
+                    let v = cur.next_word("retry")?;
+                    cfg.retry_secs = state.resolve_value(&v).parse().map_err(|e| {
+                        ConfigError::BirdConfParse(format!("invalid rpki retry: {e}"))
+                    })?;
+                    cur.expect(&TokKind::Semi)?;
+                }
+                "roa" => {
+                    let pfx = cur.next_word("roa prefix")?;
+                    let _ = cur.eat_word("max");
+                    let max_len: u8 = state
+                        .resolve_value(&cur.next_word("roa max_len")?)
+                        .parse()
+                        .map_err(|e| {
+                            ConfigError::BirdConfParse(format!("invalid roa max_len: {e}"))
+                        })?;
+                    let _ = cur.eat_word("as");
+                    let asn: u32 = state
+                        .resolve_value(&cur.next_word("roa asn")?)
+                        .parse()
+                        .map_err(|e| ConfigError::BirdConfParse(format!("invalid roa asn: {e}")))?;
+                    cur.expect(&TokKind::Semi)?;
+                    cfg.static_roas.push(StaticRoaEntryConfig {
+                        prefix: state.resolve_value(&pfx).to_string(),
+                        max_len,
+                        asn,
+                    });
+                }
+                "transport" => {
+                    let mode = cur.next_word("rpki transport")?;
+                    if mode == "tcp" {
+                        if cur.peek().is_some_and(|t| t.kind == TokKind::LBrace) {
+                            let options = cur.read_raw_block()?;
+                            if !options.is_empty() {
+                                state.lossy(
+                                    cur.line(),
+                                    "the options of 'transport tcp' were left out",
+                                );
+                            }
+                        }
+                        cur.eat_if(&TokKind::Semi);
+                    } else {
+                        return Err(ConfigError::BirdConfParse(format!(
+                            "unsupported RPKI transport '{mode}' (only 'tcp' is supported; SSH is not implemented)"
+                        )));
+                    }
+                }
+                "roa4" | "roa6" => {
+                    let body = if cur.peek().is_some_and(|t| t.kind == TokKind::LBrace) {
+                        cur.read_raw_block()?
+                    } else {
+                        String::new()
+                    };
                     cur.eat_if(&TokKind::Semi);
-                } else {
+                    // Only naming the table loses nothing: Iris keeps one table for all ROAs.
+                    let plain = body
+                        .split(';')
+                        .map(str::trim)
+                        .all(|o| o.is_empty() || o.starts_with("table "));
+                    if !plain {
+                        state.lossy(cur.line(), format!("the options of '{kw}' were left out"));
+                    }
+                }
+                "debug" => {
+                    state.info(cur.line(), "'debug' was left out");
+                    cur.skip_statement()?;
+                }
+                "description" => {
+                    let text = cur.next_str_or_word("description")?;
+                    cur.expect(&TokKind::Semi)?;
+                    state.info(cur.line(), format!("description \"{text}\" was left out"));
+                }
+                other => {
                     return Err(ConfigError::BirdConfParse(format!(
-                        "unsupported RPKI transport '{mode}' (only 'tcp' is supported; SSH is not implemented, RPKI-3)"
+                        "unsupported rpki option '{other}'"
                     )));
                 }
             }
-            "roa4" | "roa6" => {
-                // REV-5 / REV-31: Standard BIRD2 RPKI channel syntax `roa4 { table r4; };` / `roa6 { table r6; };`
-                let raw_block = if cur.peek().is_some_and(|t| t.kind == TokKind::LBrace) {
-                    Some(cur.read_raw_block()?)
-                } else {
-                    None
-                };
-                cur.eat_if(&TokKind::Semi);
-                if let Some(body) = raw_block
-                    && !body.trim().is_empty()
-                {
-                    tracing::warn!(
-                        protocol = %cfg.name,
-                        channel = %kw,
-                        "REV-31: RPKI '{kw} {{ ... }}' channel options (table/filter) are accepted for BIRD2 compatibility but currently ignored; Iris populates the global ROA table"
-                    );
-                }
-            }
-            "debug" => {
-                cur.skip_statement()?;
-            }
-            "description" => {
-                let _ = cur.next_str_or_word("description")?;
-                cur.expect(&TokKind::Semi)?;
-            }
-            other => {
-                return Err(ConfigError::BirdConfParse(format!(
-                    "unsupported rpki option '{other}' (P0-8)"
-                )));
-            }
-        }
+            Ok(())
+        })();
+        state.skip_failed(cur, start, result)?;
     }
     cur.eat_if(&TokKind::Semi);
     state.protocols.push(ProtocolConfig::Rpki(cfg));
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use iris_types::RoaTable;
-
-    #[test]
-    fn parses_realistic_bird2_conf_with_defines_filters_and_protocols() {
-        let conf = r#"
-# Example BIRD2 configuration for Iris
-define MY_AS = 65001;
-define PEER_AS = 65002;
-define MY_RID = 10.255.0.1;
-
-router id MY_RID;
-log syslog all;
-ipv4 table cust4;
-
-function is_internal() -> bool {
-    if net ~ [ 10.0.0.0/8+ ] then return true;
-    return false;
-}
-
-filter bgp_in {
-    if roa_check() == ROA_INVALID then reject;
-    if is_internal() then {
-        bgp_local_pref = 150;
-        accept;
-    }
-    accept;
-}
-
-protocol device {
-    scan time 10;
-}
-
-protocol direct direct4 {
-    ipv4;
-    interface "eth*", -"lo";
-}
-
-protocol static static4 {
-    ipv4 {
-        table master4;
-        import all;
-    };
-    route 192.0.2.0/24 blackhole;
-    route 198.51.100.0/24 via 10.0.0.2 "eth0";
-}
-
-protocol pipe p_cust {
-    table master4;
-    peer table cust4;
-    import where net ~ [ 10.0.0.0/8+ ];
-    export none;
-}
-
-protocol kernel kernel4 {
-    kernel table 254;
-    learn;
-    persist;
-    merge paths on limit 8;
-    ipv4 {
-        import all;
-        export where proto != "direct4";
-    };
-}
-
-protocol bgp upstream1 {
-    local 192.0.2.1 as MY_AS;
-    neighbor 192.0.2.2 port 179 as PEER_AS;
-    hold time 60;
-    graceful restart on;
-    bfd on;
-    ipv4 {
-        table master4;
-        import filter bgp_in;
-        export none;
-        next hop self;
-        add paths on;
-        import keep filtered on;
-        import limit 1000 action warn;
-    };
-}
-
-protocol ospf v2 ospf4 {
-    bind 0.0.0.0:10089;
-    stub 10.10.0.0/24 cost 5;
-    area 0.0.0.0 {
-        interface "eth0" {
-            hello 5;
-            dead 20;
-            type broadcast;
-        };
-    };
-}
-"#;
-        let cfg = IrisConfig::from_bird_conf_str(conf).expect("valid bird.conf");
-        assert_eq!(cfg.router_id, Ipv4Addr::new(10, 255, 0, 1));
-        assert!(cfg.tables.iter().any(|t| t.name == "cust4"));
-        assert_eq!(cfg.protocols.len(), 6);
-
-        let bgp = cfg
-            .protocols
-            .iter()
-            .find_map(|p| match p {
-                ProtocolConfig::Bgp(b) => Some(b),
-                _ => None,
-            })
-            .expect("bgp protocol");
-        assert_eq!(bgp.local_as, 65001);
-        assert_eq!(bgp.peer_as, 65002);
-        assert_eq!(bgp.hold_time, 60);
-        assert!(bgp.next_hop_self);
-        assert!(bgp.add_path_rx && bgp.add_path_tx);
-        assert!(bgp.keep_filtered);
-        assert!(bgp.bfd);
-        assert_eq!(bgp.import_filter.as_deref(), Some("bgp_in"));
-        assert_eq!(bgp.export_filter.as_deref(), Some(REJECT_ALL_FILTER));
-        assert_eq!(bgp.import_limit.unwrap().max_routes, 1000);
-
-        let kernel = cfg
-            .protocols
-            .iter()
-            .find_map(|p| match p {
-                ProtocolConfig::Kernel(k) => Some(k),
-                _ => None,
-            })
-            .expect("kernel protocol");
-        assert!(kernel.learn && kernel.persist);
-        assert_eq!(kernel.ecmp_limit, Some(8));
-
-        // Verify all compiled filters (explicit + inline `where` + `none`) build cleanly
-        for fname in cfg.filters.keys() {
-            cfg.build_filter(Some(fname), Some(RoaTable::new()))
-                .expect("filter compiles");
-        }
-    }
-
-    #[test]
-    fn supports_bgp_template_inheritance() {
-        let conf = r#"
-router id 10.0.0.1;
-
-template bgp ibgp_base {
-    local as 65001;
-    hold time 45;
-    bfd on;
-    ipv4 {
-        next hop self;
-        add paths tx;
-    };
-}
-
-protocol bgp rr1 from ibgp_base {
-    neighbor 10.0.0.2 as 65001;
-    ipv4 {
-        import all;
-        export none;
-    };
-}
-"#;
-        let cfg = IrisConfig::from_bird_conf_str(conf).unwrap();
-        assert_eq!(cfg.protocols.len(), 1);
-        let ProtocolConfig::Bgp(b) = &cfg.protocols[0] else {
-            panic!("expected BGP");
-        };
-        assert_eq!(b.name, "rr1");
-        assert_eq!(b.local_as, 65001);
-        assert_eq!(b.peer_as, 65001);
-        assert_eq!(b.hold_time, 45);
-        assert_eq!(b.effective_listen_addr(), "0.0.0.0:179".parse().unwrap());
-        assert!(b.bfd);
-        assert!(b.next_hop_self);
-        assert!(b.add_path_tx);
-        assert_eq!(b.export_filter.as_deref(), Some(REJECT_ALL_FILTER));
-    }
-
-    #[test]
-    fn resolves_bird_conf_include_glob() {
-        let dir = std::env::temp_dir().join(format!("iris-bird-inc-{}", std::process::id()));
-        let peers_dir = dir.join("peers");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&peers_dir).unwrap();
-
-        std::fs::write(
-            peers_dir.join("p1.conf"),
-            r#"
-protocol static inc_static {
-    ipv4;
-    route 203.0.113.0/24 blackhole;
-}
-"#,
-        )
-        .unwrap();
-
-        let main_path = dir.join("bird.conf");
-        std::fs::write(
-            &main_path,
-            r#"
-router id 10.0.0.99;
-include "peers/*.conf";
-"#,
-        )
-        .unwrap();
-
-        let cfg = IrisConfig::from_file(&main_path).expect("from_file loads bird.conf + include");
-        assert_eq!(cfg.router_id, Ipv4Addr::new(10, 0, 0, 99));
-        assert_eq!(cfg.protocols.len(), 1);
-        assert_eq!(cfg.protocols[0].name(), "inc_static");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parses_ospf_stub_area_and_rejects_backbone_stub() {
-        let valid_conf = r#"
-router id 10.0.0.1;
-protocol ospf v2 ospf_stub {
-    ipv4 { import all; };
-    area 0.0.0.1 {
-        stub;
-        default cost 25;
-        interface "eth0" {
-            hello 5;
-            dead 20;
-        };
-    };
-}
-"#;
-        let cfg = IrisConfig::from_bird_conf_str(valid_conf).expect("stub area 0.0.0.1 parses");
-        let ProtocolConfig::Ospf(o) = &cfg.protocols[0] else {
-            panic!("expected OSPF");
-        };
-        assert_eq!(o.area_id, Ipv4Addr::new(0, 0, 0, 1));
-        assert!(o.stub_area);
-        assert_eq!(o.default_cost, Some(25));
-
-        let bad_backbone = r#"
-router id 10.0.0.1;
-protocol ospf v2 ospf_bad {
-    ipv4 { import all; };
-    area 0.0.0.0 {
-        stub;
-    };
-}
-"#;
-        let err = IrisConfig::from_bird_conf_str(bad_backbone).unwrap_err();
-        assert!(
-            err.to_string().contains("backbone area 0.0.0.0"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn audit_batch1_config_regressions() {
-        // P0-2: eBGP without explicit export policy MUST fail validation
-        let ebgp_no_export = r#"
-router id 10.0.0.1;
-protocol bgp peer1 {
-    local as 65001;
-    neighbor 10.0.0.2 as 65002;
-    ipv4 { import all; };
-}
-"#;
-        assert!(IrisConfig::from_bird_conf_str(ebgp_no_export).is_err());
-
-        // P0-8: unknown / unsupported BGP option `password` and RPKI `transport ssh` MUST fail
-        let bgp_pw = r#"
-router id 10.0.0.1;
-protocol bgp peer1 {
-    local as 65001;
-    neighbor 10.0.0.2 as 65001;
-    password "secret";
-    ipv4 { import all; export none; };
-}
-"#;
-        assert!(IrisConfig::from_bird_conf_str(bgp_pw).is_err());
-
-        let rpki_ssh = r#"
-router id 10.0.0.1;
-protocol rpki r1 {
-    transport ssh { user "rpki"; };
-    remote 192.0.2.1 port 323;
-}
-"#;
-        assert!(IrisConfig::from_bird_conf_str(rpki_ssh).is_err());
-
-        // CFG-3 (dual-stack direct), CFG-4 (static ECMP + dev + onlink + weight + ip%iface),
-        // CFG-9 (apostrophe in comment), CFG-10 (template table preserved), CFG-11 (channel pref),
-        // OSPF-2 (dead = hello * 4), DEV-3 (lo not excluded by default)
-        let rich = r#"
-router id 10.0.0.1;
-define MY_ASN = 65001;
-ipv4 table custom4;
-
-filter f_apostrophe {
-    # don't break define expansion!
-    if bgp_path.last == MY_ASN then accept;
-    reject;
-}
-
-template bgp tpl_custom {
-    local as MY_ASN;
-    ipv4 { table custom4; };
-}
-
-protocol bgp b1 from tpl_custom {
-    neighbor 10.0.0.2 as 65002;
-    ipv4 {
-        preference 120;
-        import filter f_apostrophe;
-        export none;
-    };
-    ipv6 {
-        source address 2001:db8::1;
-        import all;
-        export none;
-    };
-}
-
-protocol direct d_both {
-    ipv4;
-    ipv6;
-}
-
-protocol static s_ecmp {
-    ipv4 { preference 50; };
-    route 198.51.100.0/24 via 10.0.0.2 dev "eth0" onlink weight 2 via 10.0.0.3%eth1;
-}
-
-protocol ospf v2 o1 {
-    ipv4 { import all; export all; };
-    area 0 {
-        interface "eth0" {
-            hello 5;
-            cost 25;
-        };
-    };
-}
-"#;
-        let cfg = IrisConfig::from_bird_conf_str(rich).expect("rich bird.conf parses");
-
-        // CFG-9: define expanded after `# don't`
-        assert!(cfg.filters["f_apostrophe"].script.as_ref().unwrap().contains("65001"));
-
-        // CFG-10 + CFG-11 + CFG-6
-        let bgp = cfg.protocols.iter().find_map(|p| match p {
-            ProtocolConfig::Bgp(b) => Some(b),
-            _ => None,
-        }).unwrap();
-        assert_eq!(bgp.table, "custom4");
-        assert_eq!(bgp.preference, 120);
-        assert_eq!(bgp.secondary_table.as_deref(), Some("master6"));
-        assert_eq!(bgp.secondary_local_addr, Some(IpAddr::from_str("2001:db8::1").unwrap()));
-
-        // CFG-3 + DEV-3: two direct protocols (v4 + v6), neither excludes `lo`
-        let directs: Vec<&DirectProtoConfig> = cfg.protocols.iter().filter_map(|p| match p {
-            ProtocolConfig::Direct(d) => Some(d),
-            _ => None,
-        }).collect();
-        assert_eq!(directs.len(), 2);
-        assert!(directs[0].exclude.is_empty());
-
-        // CFG-4 + CFG-11: ECMP nexthops & channel preference
-        let st = cfg.protocols.iter().find_map(|p| match p {
-            ProtocolConfig::Static(s) => Some(s),
-            _ => None,
-        }).unwrap();
-        assert_eq!(st.preference, 50);
-        let (_, dest) = st.routes[0].to_prefix_and_dest().unwrap();
-        let iris_types::RouteDest::Unicast(nhs) = dest else { panic!("expected unicast") };
-        assert_eq!(nhs.len(), 2);
-        assert_eq!(nhs[0].interface.as_deref(), Some("eth0"));
-        assert!(nhs[0].onlink);
-        assert_eq!(nhs[0].weight, 2);
-        assert_eq!(nhs[1].interface.as_deref(), Some("eth1"));
-
-        // OSPF-1 (export all = Some) + OSPF-2 (dead = 5 * 4 = 20) + cost
-        let ospf = cfg.protocols.iter().find_map(|p| match p {
-            ProtocolConfig::Ospf(o) => Some(o),
-            _ => None,
-        }).unwrap();
-        assert_eq!(ospf.dead_interval_secs, 20);
-        assert_eq!(ospf.interface_cost, 25);
-        assert!(ospf.export_filter.is_some());
-
-        // CFG-15: duplicate filter, non-canonical static prefix, duplicate kernel table rejected
-        let dup_filter = "router id 10.0.0.1; filter a { accept; } filter a { reject; }";
-        assert!(IrisConfig::from_bird_conf_str(dup_filter).is_err());
-        let bad_hostbits = "router id 10.0.0.1; protocol static s { ipv4; route 10.0.0.1/24 blackhole; }";
-        assert!(IrisConfig::from_bird_conf_str(bad_hostbits).is_err());
-        let dup_krt = "router id 10.0.0.1; protocol kernel k1 { ipv4; } protocol kernel k2 { ipv4; }";
-        assert!(IrisConfig::from_bird_conf_str(dup_krt).is_err());
-
-        // CFG-14: ospf v3 without bind fails at parse/validate time
-        let v3_nobind = "router id 10.0.0.1; protocol ospf v3 o6 { ipv6; area 0 {}; }";
-        assert!(IrisConfig::from_bird_conf_str(v3_nobind).is_err());
-    }
-
-    #[test]
-    fn rev5_and_rev15_standard_bird2_options_and_channel_isolation() {
-        let conf = r#"
-router id 10.0.0.1;
-
-protocol rpki r1 {
-    debug all;
-    roa4 { table r4; };
-    roa6 { table r6; };
-    remote 192.0.2.10 port 3323;
-    refresh 60;
-    retry 10;
-}
-
-protocol static s1 {
-    debug { states, routes };
-    ipv4 {
-        import keep filtered;
-        import limit 50 action block;
-    };
-    route 198.51.100.0/24 blackhole;
-}
-
-protocol bgp dual {
-    debug all;
-    local as 65001;
-    neighbor 192.0.2.2 as 65002;
-    direct;
-    keepalive time 3;
-    enable route refresh on;
-    enable as4 on;
-    enable extended messages off;
-    capabilities on;
-    connect retry time 5;
-    startup hold time 10;
-    interpret communities on;
-    ipv4 {
-        preference 120;
-        keep filtered on;
-        import limit 100 action block;
-        add paths tx;
-        next hop keep on;
-        import all;
-        export all;
-    };
-    ipv6 {
-        preference 90;
-        keep filtered off;
-        import limit 200 action warn;
-        add paths rx;
-        next hop keep off;
-        import all;
-        export all;
-    };
-}
-"#;
-        let cfg = IrisConfig::from_bird_conf_str(conf).expect("REV-5/REV-15 bird.conf parses");
-
-        let st = cfg
-            .protocols
-            .iter()
-            .find_map(|p| match p {
-                ProtocolConfig::Static(s) => Some(s),
-                _ => None,
-            })
-            .unwrap();
-        assert!(st.keep_filtered);
-        assert_eq!(st.import_limit.unwrap().max_routes, 50);
-
-        let bgp = cfg
-            .protocols
-            .iter()
-            .find_map(|p| match p {
-                ProtocolConfig::Bgp(b) => Some(b),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(bgp.preference, 120);
-        assert!(bgp.keep_filtered);
-        assert_eq!(bgp.import_limit.unwrap().max_routes, 100);
-        assert!(bgp.add_path_tx && !bgp.add_path_rx);
-        assert!(bgp.next_hop_keep);
-
-        assert_eq!(bgp.secondary_preference, Some(90));
-        assert_eq!(bgp.secondary_keep_filtered, Some(false));
-        assert_eq!(bgp.secondary_import_limit.unwrap().max_routes, 200);
-        assert_eq!(bgp.secondary_add_path_rx, Some(true));
-        assert_eq!(bgp.secondary_add_path_tx, Some(false));
-        assert_eq!(bgp.secondary_next_hop_keep, Some(false));
-    }
 }

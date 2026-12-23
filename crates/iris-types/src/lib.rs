@@ -454,6 +454,15 @@ pub fn format_ext_community(ec: u64) -> String {
     }
 }
 
+/// How far a BGP speaker takes part in graceful restart (RFC 4724).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GracefulRestart {
+    Off,
+    /// Keep the routes of a neighbor that restarts, but do not ask the same of it.
+    Aware,
+    On,
+}
+
 /// RFC 9234 BGP peering role negotiated via Capability 9 and enforced via OTC (Attribute 35).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

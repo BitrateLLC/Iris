@@ -10,7 +10,4 @@ iris-filter.workspace = true
 iris-rib.workspace = true
 iris-sys.workspace = true
 ipnet.workspace = true
-serde.workspace = true
-toml.workspace = true
 thiserror.workspace = true
-tracing.workspace = true

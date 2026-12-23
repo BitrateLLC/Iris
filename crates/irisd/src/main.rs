@@ -3,14 +3,16 @@
 //! Supports incremental hot-reconfigure via `SIGHUP` or `irisctl configure`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use ipnet::{Ipv4Net, Ipv6Net};
 use iris_config::{IrisConfig, ProtocolConfig};
 use iris_core::{IrisDaemon, Protocol};
@@ -38,8 +40,11 @@ use tracing::{error, info, warn};
 #[derive(Debug, Parser)]
 #[command(name = "irisd", version, about = "Iris Linux Routing Daemon")]
 struct Cli {
-    /// Path to Iris TOML configuration file
-    #[arg(short = 'c', long = "config", default_value = "/etc/iris/iris.toml")]
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Path to the Iris configuration file
+    #[arg(short = 'c', long = "config", default_value = "/etc/iris/iris.conf")]
     config: PathBuf,
 
     /// Override Unix control socket path
@@ -53,6 +58,59 @@ struct Cli {
     /// Run with an in-memory kernel backend instead of Linux Netlink
     #[arg(long = "dry-run")]
     dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Convert a BIRD2 configuration to the Iris format and list what could not be converted
+    ///
+    /// Exits with status 2 if something could not be converted.
+    Convert {
+        /// BIRD2 configuration file; its includes are merged into the result
+        input: PathBuf,
+
+        /// Write to this new file instead of standard output
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
+}
+
+fn convert(input: &Path, output: Option<&Path>) -> Result<ExitCode> {
+    let result = iris_config::convert_bird_file(input)
+        .with_context(|| format!("failed converting {}", input.display()))?;
+    match output {
+        Some(output) => {
+            // The configuration may hold passwords, so keep the original's permissions.
+            let mode = std::fs::metadata(input)?.permissions();
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(output)
+                .with_context(|| format!("failed creating {}", output.display()))?;
+            file.set_permissions(mode)?;
+            file.write_all(result.text.as_bytes())?;
+        }
+        None => match std::io::stdout().write_all(result.text.as_bytes()) {
+            // Whoever reads the output may stop early, as `head` does.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written.context("failed writing the result")?,
+        },
+    }
+
+    let (lossy, harmless): (Vec<_>, Vec<_>) = result.notes.iter().partition(|n| n.lossy);
+    for (title, notes) in [
+        ("Left out, no effect on routing:", harmless),
+        ("NOT CONVERTED, check each of these:", lossy.clone()),
+    ] {
+        if !notes.is_empty() {
+            let mut report = format!("{title}\n");
+            for note in notes {
+                report.push_str(&format!("  {}: {}\n", note.at, note.text));
+            }
+            let _ = std::io::stderr().write_all(report.as_bytes());
+        }
+    }
+    Ok(ExitCode::from(if lossy.is_empty() { 0 } else { 2 }))
 }
 
 struct Reconfigurator {
@@ -175,23 +233,25 @@ async fn apply_config(
         );
     }
     if let Some(active_sock) = active_control_socket
-        && cfg.control_socket != active_sock {
-            anyhow::bail!(
-                "live reconfigure cannot change control_socket ('{active_sock}' -> '{}'); restart irisd",
-                cfg.control_socket
-            );
-        }
+        && cfg.control_socket != active_sock
+    {
+        anyhow::bail!(
+            "live reconfigure cannot change control_socket ('{active_sock}' -> '{}'); restart irisd",
+            cfg.control_socket
+        );
+    }
 
     let existing_tables = daemon.table_families().await;
     for t in &cfg.tables {
         if let Some(&old_family) = existing_tables.get(&t.name)
-            && old_family != t.family {
-                anyhow::bail!(
-                    "live reconfigure cannot change address family of table '{}' ({old_family} -> {})",
-                    t.name,
-                    t.family
-                );
-            }
+            && old_family != t.family
+        {
+            anyhow::bail!(
+                "live reconfigure cannot change address family of table '{}' ({old_family} -> {})",
+                t.name,
+                t.family
+            );
+        }
     }
 
     // Phase 2: Create any new tables (tracking them for rollback if protocol build fails)
@@ -279,9 +339,11 @@ async fn apply_config(
                     ProtocolConfig::Bgp(b) => {
                         if let Some(ref st) = b.secondary_table {
                             sec_tbl = Some(st.clone());
-                            sec_in = Some(
-                                cfg.build_filter(b.secondary_import_filter.as_deref(), roa.clone())?,
-                            );
+                            sec_in =
+                                Some(cfg.build_filter(
+                                    b.secondary_import_filter.as_deref(),
+                                    roa.clone(),
+                                )?);
                             sec_out = Some(cfg.build_export_filter(
                                 b.secondary_export_filter.as_deref(),
                                 roa.clone(),
@@ -540,7 +602,8 @@ async fn build_protocol(
                         .get_table(sec_name)
                         .await
                         .with_context(|| format!("unknown secondary table '{sec_name}'"))?;
-                    let sec_in = cfg.build_filter(b.secondary_import_filter.as_deref(), roa.clone())?;
+                    let sec_in =
+                        cfg.build_filter(b.secondary_import_filter.as_deref(), roa.clone())?;
                     let sec_out =
                         cfg.build_export_filter(b.secondary_export_filter.as_deref(), roa)?;
                     (Some(sec_tbl.family()), Some(sec_in), Some(sec_out))
@@ -581,11 +644,7 @@ async fn build_protocol(
                 allow_local_as: b.allow_local_as,
                 graceful_shutdown: b.graceful_shutdown,
                 graceful_shutdown_auto_lp: b.graceful_shutdown_auto_lp,
-                peer_range: b
-                    .peer_range
-                    .as_deref()
-                    .map(NetAddr::from_str)
-                    .transpose()?,
+                peer_range: b.peer_range.as_deref().map(NetAddr::from_str).transpose()?,
                 secondary_table: b.secondary_table.clone(),
                 secondary_family,
                 secondary_local_addr: b.secondary_local_addr,
@@ -859,7 +918,12 @@ async fn build_protocol(
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    if let Some(Command::Convert { input, output }) = &cli.command {
+        return convert(input, output.as_deref());
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -867,13 +931,12 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
     let cfg = IrisConfig::from_file(&cli.config)
         .with_context(|| format!("failed loading config from {}", cli.config.display()))?;
 
     if cli.parse_only {
-        info!(config = %cli.config.display(), "configuration syntax is valid");
-        return Ok(());
+        info!(config = %cli.config.display(), "configuration is valid");
+        return Ok(ExitCode::SUCCESS);
     }
 
     let (socket_path, active_control_socket) = match cli.socket {
@@ -931,7 +994,7 @@ async fn main() -> Result<()> {
     daemon.shutdown().await;
     let _ = rpc_handle.await;
     info!("irisd exited cleanly");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn create_kernel_backend(dry_run: bool) -> Result<Arc<dyn KernelBackend>> {
@@ -955,10 +1018,7 @@ fn create_kernel_backend(dry_run: bool) -> Result<Arc<dyn KernelBackend>> {
     }
 }
 
-async fn run_signal_loop(
-    cancel: tokio_util::sync::CancellationToken,
-    reconf: Arc<Reconfigurator>,
-) {
+async fn run_signal_loop(cancel: tokio_util::sync::CancellationToken, reconf: Arc<Reconfigurator>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -1011,13 +1071,13 @@ mod tests {
     use iris_types::{NetAddr, RoaStatus};
 
     #[tokio::test]
-    async fn irisd_unix_rpc_lifecycle_and_hitless_bird_conf_reload() {
+    async fn irisd_unix_rpc_lifecycle_and_hitless_reload() {
         let dir = std::env::temp_dir().join(format!("irisd-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         let sock_path = dir.join("iris.ctl");
-        let conf_path = dir.join("bird.conf");
+        let conf_path = dir.join("iris.conf");
 
         let make_conf = |pipe_accept_second: bool| {
             let allow_pfx = if pipe_accept_second {
@@ -1027,35 +1087,34 @@ mod tests {
             };
             format!(
                 r#"
-router id 10.255.0.1;
-control socket "{}";
-ipv4 table vrf100;
+router-id 10.255.0.1;
+control-socket "{}";
+table vrf100 ipv4;
 
 filter pipe_out {{
     if net ~ [ {allow_pfx} ] then accept;
     reject;
 }}
 
-protocol rpki rpki1 {{
+rpki rpki1 {{
     roa 203.0.113.0/24 max 24 as 65001;
 }}
 
-protocol static static4 {{
-    ipv4 {{ table master4; import all; }};
+static static4 {{
+    ipv4;
     route 198.51.100.0/24 blackhole;
     route 203.0.113.0/24 blackhole;
 }}
 
-protocol pipe p_vrf {{
+pipe p_vrf {{
     table master4;
-    peer table vrf100;
+    peer-table vrf100;
     import none;
     export filter pipe_out;
 }}
 
-protocol kernel kernel4 {{
-    kernel table 254;
-    ipv4 {{ import none; export all; }};
+kernel kernel4 {{
+    ipv4 {{ import none; export all; }}
 }}
 "#,
                 sock_path.display()
@@ -1093,7 +1152,9 @@ protocol kernel kernel4 {{
         let st = iris_rpc::send_unix(&sock_path, &RpcRequest::Status)
             .await
             .unwrap();
-        assert!(matches!(st, RpcResponse::Status(s) if s.router_id == std::net::Ipv4Addr::new(10, 255, 0, 1)));
+        assert!(
+            matches!(st, RpcResponse::Status(s) if s.router_id == std::net::Ipv4Addr::new(10, 255, 0, 1))
+        );
 
         let protos = iris_rpc::send_unix(&sock_path, &RpcRequest::ShowProtocols { name: None })
             .await

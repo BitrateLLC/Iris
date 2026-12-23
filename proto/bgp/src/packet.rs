@@ -228,9 +228,13 @@ impl OpenMessage {
         })
     }
 
+    /// How long to keep this peer's routes when it restarts. `None` if it lists no address
+    /// family, which means it only helps others to restart (RFC 4724 §3).
     pub fn graceful_restart_time(&self) -> Option<u16> {
         for cap in &self.capabilities {
-            if let BgpCapability::GracefulRestart { restart_time, .. } = cap {
+            if let BgpCapability::GracefulRestart { restart_time, afis } = cap
+                && !afis.is_empty()
+            {
                 return Some(*restart_time);
             }
         }
@@ -1717,6 +1721,18 @@ mod tests {
         let raw = encode_message(&open, true).unwrap();
         let decoded = decode_body(raw[18], &raw[19..], true).unwrap();
         assert_eq!(open, decoded);
+
+        // A peer that lists no family is only aware of graceful restart; its routes must go.
+        let BgpMessage::Open(mut open) = decoded else {
+            panic!("expected OPEN")
+        };
+        assert_eq!(open.graceful_restart_time(), Some(120));
+        for cap in &mut open.capabilities {
+            if let BgpCapability::GracefulRestart { afis, .. } = cap {
+                afis.clear();
+            }
+        }
+        assert_eq!(open.graceful_restart_time(), None);
     }
 
     #[test]

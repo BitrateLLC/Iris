@@ -20,7 +20,7 @@ use iris_rib::{
     TableChangeEvent,
 };
 use iris_types::{
-    AddrFamily, AsPathSegment, BgpRole, ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, ProtoClass,
+    AddrFamily, AsPathSegment, BgpRole, ExtAttrKey, ExtAttrValue, GracefulRestart, NetAddr, Nexthop, ProtoClass,
     RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId, as_path_first_as, as_path_len,
     as_path_prepend,
 };
@@ -93,7 +93,7 @@ pub struct BgpPeerConfig {
     pub igp_table: Option<String>,
     pub rr_client: bool,
     pub rr_cluster_id: Option<Ipv4Addr>,
-    pub graceful_restart: bool,
+    pub graceful_restart: GracefulRestart,
     pub gr_time: u16,
     pub bfd: bool,
     pub rpki_reload: bool,
@@ -1025,10 +1025,13 @@ impl BgpProtocol {
                 safi: SAFI_UNICAST,
             });
         }
-        if self.cfg.graceful_restart {
-            let mut afis = vec![(self.afi(), SAFI_UNICAST, false)];
-            if let Some(sec_afi) = self.secondary_afi() {
-                afis.push((sec_afi, SAFI_UNICAST, false));
+        if self.cfg.graceful_restart != GracefulRestart::Off {
+            let mut afis = Vec::new();
+            if self.cfg.graceful_restart == GracefulRestart::On {
+                afis.push((self.afi(), SAFI_UNICAST, false));
+                if let Some(sec_afi) = self.secondary_afi() {
+                    afis.push((sec_afi, SAFI_UNICAST, false));
+                }
             }
             caps.push(BgpCapability::GracefulRestart {
                 restart_time: self.cfg.gr_time,
@@ -1470,25 +1473,69 @@ impl BgpProtocol {
         }
     }
 
+    /// The table that resolves next hops of `nh_family` for routes of `pfx_family`, or `None` if
+    /// they are not resolved recursively. The families differ with RFC 8950 (IPv4 routes via
+    /// IPv6); the order is that of BIRD's `bgp_default_igp_table`.
+    fn igp_table_for(&self, pfx_family: AddrFamily, nh_family: AddrFamily) -> Option<&str> {
+        let first = (Some(&self.cfg.table), self.cfg.igp_table.as_deref());
+        let second = (
+            self.cfg.secondary_table.as_ref(),
+            self.cfg.secondary_igp_table.as_deref(),
+        );
+        let ((_, own_igp), (paired_table, paired_igp)) =
+            if Some(pfx_family) == self.cfg.secondary_family {
+                (second, first)
+            } else {
+                (first, second)
+            };
+        if pfx_family == nh_family {
+            return own_igp;
+        }
+        paired_igp.or_else(|| {
+            own_igp?;
+            Some(paired_table.map_or(
+                match nh_family {
+                    AddrFamily::Ipv4 => "master4",
+                    AddrFamily::Ipv6 => "master6",
+                },
+                String::as_str,
+            ))
+        })
+    }
+
+    /// Every table next hops are looked up in: at most one per family.
+    fn igp_tables(&self) -> Vec<&str> {
+        let mut pairs = vec![(self.cfg.family, self.cfg.family)];
+        pairs.extend(self.cfg.secondary_family.map(|f| (f, f)));
+        if self.cfg.extended_next_hop {
+            pairs.push((AddrFamily::Ipv4, AddrFamily::Ipv6));
+        }
+        let mut tables = Vec::new();
+        for (pfx, nh) in pairs {
+            if let Some(table) = self.igp_table_for(pfx, nh)
+                && !tables.contains(&table)
+            {
+                tables.push(table);
+            }
+        }
+        tables
+    }
+
     /// Resolves `raw_nh` via `igp_table` HostCache (per-family when configured) or validates
     /// direct eBGP subnet reachability via cached OS connected subnets (BGP-17 / REV-2 / CFG-5).
     async fn resolve_bgp_nexthop(
         &self,
         ctx: &ProtocolContext,
+        pfx_family: AddrFamily,
         raw_nh: IpAddr,
         is_ebgp: bool,
         connected_subnets: Option<&[NetAddr]>,
     ) -> (RouteDest, Option<u32>) {
-        let igp_name_opt = if Some(match raw_nh {
+        let nh_family = match raw_nh {
             IpAddr::V4(_) => AddrFamily::Ipv4,
             IpAddr::V6(_) => AddrFamily::Ipv6,
-        }) == self.cfg.secondary_family
-        {
-            self.cfg.secondary_igp_table.as_ref()
-        } else {
-            self.cfg.igp_table.as_ref()
         };
-        if let Some(igp_name) = igp_name_opt
+        if let Some(igp_name) = self.igp_table_for(pfx_family, nh_family)
             && let Some(igp_tbl) = ctx.tables.get(igp_name).await
         {
             match igp_tbl.resolve_nexthop(raw_nh).await {
@@ -1921,7 +1968,7 @@ impl BgpProtocol {
             }
 
             let (dest, igp_metric) = self
-                .resolve_bgp_nexthop(ctx, nh, is_ebgp, connected_subnets)
+                .resolve_bgp_nexthop(ctx, pfx.family(), nh, is_ebgp, connected_subnets)
                 .await;
             let is_sec_pfx = Some(pfx.family()) == self.cfg.secondary_family;
             let has_igp_table = if is_sec_pfx {
@@ -2081,7 +2128,7 @@ impl BgpProtocol {
             return;
         }
         // BGP-22: Deduplicate unique nexthops so full BGP tables make O(unique NHs) lookups, not O(N)
-        let mut nh_cache: HashMap<IpAddr, (RouteDest, Option<u32>)> = HashMap::new();
+        let mut nh_cache: HashMap<(AddrFamily, IpAddr), (RouteDest, Option<u32>)> = HashMap::new();
         for (&(pfx, pid), imp) in adj_rib_in.iter_mut() {
             // BGP-22: During Graceful Restart before EoR, skip un-refreshed stale routes so we
             // don't accidentally clear their stale flag and leave orphaned routes behind!
@@ -2090,13 +2137,14 @@ impl BgpProtocol {
             {
                 continue;
             }
-            let (new_dest, new_metric) = if let Some(cached) = nh_cache.get(&imp.raw_nexthop) {
+            let nh_key = (pfx.family(), imp.raw_nexthop);
+            let (new_dest, new_metric) = if let Some(cached) = nh_cache.get(&nh_key) {
                 cached.clone()
             } else {
                 let res = self
-                    .resolve_bgp_nexthop(ctx, imp.raw_nexthop, is_ebgp, connected_subnets)
+                    .resolve_bgp_nexthop(ctx, nh_key.0, nh_key.1, is_ebgp, connected_subnets)
                     .await;
-                nh_cache.insert(imp.raw_nexthop, res.clone());
+                nh_cache.insert(nh_key, res.clone());
                 res
             };
             if imp.base_entry.attrs.dest != new_dest || imp.base_entry.attrs.igp_metric != new_metric
@@ -2217,15 +2265,10 @@ impl Protocol for BgpProtocol {
         {
             tables.push(sec.clone());
         }
-        if let Some(ref igp) = self.cfg.igp_table
-            && !tables.contains(igp)
-        {
-            tables.push(igp.clone());
-        }
-        if let Some(ref sec_igp) = self.cfg.secondary_igp_table
-            && !tables.contains(sec_igp)
-        {
-            tables.push(sec_igp.clone());
+        for igp in self.igp_tables() {
+            if !tables.iter().any(|t| t == igp) {
+                tables.push(igp.to_string());
+            }
         }
         tables
     }
@@ -2318,15 +2361,14 @@ impl Protocol for BgpProtocol {
             };
 
         // Subscribe to IGP table changes for reactive Next-Hop Updates (BIRD `rt_schedule_nhu`)
-        let mut igp_changes = match &self.cfg.igp_table {
+        let igp_tables = self.igp_tables();
+        let mut igp_changes = match igp_tables.first() {
             Some(name) => ctx.tables.get(name).await.map(|t| t.subscribe_changes()),
             None => None,
         };
-        let mut sec_igp_changes = match &self.cfg.secondary_igp_table {
-            Some(name) if self.cfg.igp_table.as_deref() != Some(name.as_str()) => {
-                ctx.tables.get(name).await.map(|t| t.subscribe_changes())
-            }
-            _ => None,
+        let mut sec_igp_changes = match igp_tables.get(1) {
+            Some(name) => ctx.tables.get(name).await.map(|t| t.subscribe_changes()),
+            None => None,
         };
         // BGP-16: Subscribe to OS interface state events for immediate direct-eBGP tear-down on link down
         let mut iface_events = ctx.kernel.subscribe_interface_events();
@@ -3471,7 +3513,7 @@ impl Protocol for BgpProtocol {
                     }
                     colliding = collision_accept_fut => {
                         if let Some(mut dup_stream) = colliding {
-                            if self.cfg.graceful_restart && peer_gr_time.is_some() {
+                            if self.cfg.graceful_restart != GracefulRestart::Off && peer_gr_time.is_some() {
                                 // BGP-10: Peer reconnected while old TCP socket is still Established -> treat as Graceful Restart!
                                 info!(protocol = %self.cfg.name, "inbound BGP reconnect while Established with GR -> transitioning to Graceful Restart");
                                 pending_gr_stream = Some(dup_stream);
@@ -4005,7 +4047,7 @@ impl Protocol for BgpProtocol {
                 .report_down(&self.cfg.name, down_reason, down_notify_pdu.take());
 
             if !clean_shutdown
-                && self.cfg.graceful_restart
+                && self.cfg.graceful_restart != GracefulRestart::Off
                 && peer_gr_time.is_some()
                 && !adj_rib_in.is_empty()
             {

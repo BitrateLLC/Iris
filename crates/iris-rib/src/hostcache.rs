@@ -295,8 +295,11 @@ fn resolve_branch<T, E>(
                     continue;
                 }
 
-                // Case 2: Explicitly pinned `onlink` gateway + interface
-                if nh.onlink && nh.interface.is_some() && nh.gateway.is_some() {
+                // Case 2: Gateway on the link of a known interface, either because it is pinned
+                // `onlink` or because it is link-local, as with every IPv6 IGP
+                let link_local =
+                    matches!(nh.gateway, Some(IpAddr::V6(ip)) if ip.is_unicast_link_local());
+                if nh.interface.is_some() && (link_local || nh.onlink && nh.gateway.is_some()) {
                     record_resolved_hop(nh.clone(), next_metric, out_nhs, best_metric);
                     continue;
                 }

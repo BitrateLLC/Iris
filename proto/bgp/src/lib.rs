@@ -18,8 +18,8 @@ mod tests {
     use iris_rib::{ChannelConfig, RoutingTableHandle};
     use iris_sys::memory::MemoryKernelBackend;
     use iris_types::{
-        AddrFamily, AsPathSegment, BgpRole, ExtAttrKey, ExtAttrValue, NetAddr, RouteAttrs,
-        RouteDest, RouteEntry, RouteSource, RouteSourceId,
+        AddrFamily, AsPathSegment, BgpRole, ExtAttrKey, ExtAttrValue, GracefulRestart, NetAddr,
+        Nexthop, RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId,
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
@@ -68,7 +68,7 @@ mod tests {
             igp_table: None,
             rr_client: false,
             rr_cluster_id: None,
-            graceful_restart: false,
+            graceful_restart: GracefulRestart::Off,
             gr_time: 60,
             bfd: false,
             rpki_reload: false,
@@ -307,6 +307,55 @@ mod tests {
         ] {
             assert_eq!(rt.attrs.ext_attrs.get(&key), Some(&want), "{key:?}");
         }
+
+        d1.shutdown().await;
+        d2.shutdown().await;
+    }
+
+    /// IPv4 routes via IPv6 next hops are resolved in an IPv6 table, and follow its changes.
+    #[tokio::test]
+    async fn recursive_ipv6_next_hop_of_ipv4_route_uses_ipv6_table() {
+        let v6_lo = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let port = free_port(v6_lo);
+        let (d1, t1) = daemon(23).await;
+        let (d2, t2) = daemon(24).await;
+        let t2_v6 = d2.create_table("master6", AddrFamily::Ipv6).await.unwrap();
+        let pfx = inject(&t1, "static1", "203.0.113.0/24", static_attrs(200)).await;
+        spawn(
+            &d1,
+            BgpPeerConfig {
+                local_addr: Some("2001:db8::1".parse().unwrap()),
+                extended_next_hop: true,
+                ..passive(65001, 65001, v6_lo, port)
+            },
+        )
+        .await;
+        spawn(
+            &d2,
+            BgpPeerConfig {
+                extended_next_hop: true,
+                igp_table: Some("master4".into()),
+                ..peer(65001, 65001, v6_lo, port)
+            },
+        )
+        .await;
+        let learned = &wait_paths(&t2, pfx, 1).await[0];
+        assert_eq!(learned.attrs.dest, RouteDest::Unreachable);
+
+        // The next hop becomes reachable only after the route was learned.
+        let via = RouteDest::Unicast(vec![Nexthop {
+            interface: Some("eth0".into()),
+            ..Nexthop::via("fe80::9".parse().unwrap())
+        }]);
+        let igp = RouteAttrs::new(150, RouteSource::Ospf, via.clone());
+        inject(&t2_v6, "ospf1", "2001:db8::/64", igp).await;
+        timeout(Duration::from_secs(4), async {
+            while wait_paths(&t2, pfx, 1).await[0].attrs.dest != via {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("not resolved through master6"));
 
         d1.shutdown().await;
         d2.shutdown().await;

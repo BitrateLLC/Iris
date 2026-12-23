@@ -31,8 +31,12 @@ use crate::{FilterAction, RouteFilter};
 pub enum DslError {
     #[error("lexer error at byte {pos}: {msg}")]
     Lex { pos: usize, msg: String },
-    #[error("parse error: {0}")]
+    #[error("{0}")]
     Parse(String),
+    /// An error with its 1-based line in the script; what [`DslFilter::compile`] returns
+    /// whenever the position is known.
+    #[error("line {line}: {msg}")]
+    At { line: usize, msg: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,12 +318,20 @@ enum Token {
     OrOr,
 }
 
-fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
+/// Returns the tokens and, in parallel, the byte offset each one starts at.
+fn tokenize(input: &str) -> Result<(Vec<Token>, Vec<usize>), DslError> {
     let bytes = input.as_bytes();
     let mut i = 0;
     let mut tokens = Vec::new();
+    let mut offsets = Vec::new();
+    let mut start_of_last = 0;
 
     while i < bytes.len() {
+        // Each pass adds at most one token, so the previous pass's start is that token's offset.
+        if offsets.len() < tokens.len() {
+            offsets.push(start_of_last);
+        }
+        start_of_last = i;
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
@@ -501,8 +513,11 @@ fn tokenize(input: &str) -> Result<Vec<Token>, DslError> {
             msg: format!("unexpected character '{}'", b as char),
         });
     }
+    if offsets.len() < tokens.len() {
+        offsets.push(start_of_last);
+    }
 
-    Ok(tokens)
+    Ok((tokens, offsets))
 }
 
 struct Parser {
@@ -1864,9 +1879,23 @@ impl DslFilter {
         default_action: FilterAction,
         roa_table: Option<RoaTable>,
     ) -> Result<Self, DslError> {
-        let tokens = tokenize(script)?;
+        let at = |offset: usize, msg: String| DslError::At {
+            line: script.as_bytes()[..offset].iter().filter(|b| **b == b'\n').count() + 1,
+            msg,
+        };
+        let (tokens, offsets) = tokenize(script).map_err(|e| match e {
+            DslError::Lex { pos, msg } => at(pos, msg),
+            other => other,
+        })?;
         let mut parser = Parser::new(tokens);
-        let stmts = parser.parse_program()?;
+        let stmts = parser.parse_program().map_err(|e| {
+            // The parser has usually just consumed the offending token.
+            let last = parser.pos.saturating_sub(1).min(offsets.len().saturating_sub(1));
+            match (e, offsets.get(last)) {
+                (DslError::Parse(msg), Some(&offset)) => at(offset, msg),
+                (other, _) => other,
+            }
+        })?;
         // P0-7: Validate all function calls and argument arities at compile time
         for fdef in parser.functions.values() {
             validate_stmts_calls(&fdef.body, &parser.functions)?;
