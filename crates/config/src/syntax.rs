@@ -1,0 +1,500 @@
+//! Scanner for the native format: turns text into a tree of statements.
+//!
+//! A statement is a list of words that ends in `;` or in a `{ ... }` block. Filter and function
+//! bodies are written in the filter language, so they are kept as raw text. `define` and
+//! `include` are resolved here; which statements are allowed where is up to [`crate::native`].
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use crate::ConfigError;
+use crate::include::resolve_include_paths;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Loc {
+    file: Rc<str>,
+    line: usize,
+}
+
+impl Loc {
+    pub(crate) fn new(path: &Path, line: usize) -> Self {
+        Self {
+            file: path.display().to_string().into(),
+            line,
+        }
+    }
+
+    /// Another line of the same file.
+    pub(crate) fn at(&self, line: usize) -> Self {
+        Self {
+            file: Rc::clone(&self.file),
+            line,
+        }
+    }
+
+    pub(crate) fn line(&self) -> usize {
+        self.line
+    }
+
+    pub(crate) fn err(&self, msg: impl Into<String>) -> ConfigError {
+        ConfigError::Syntax {
+            file: self.file.to_string(),
+            line: self.line,
+            msg: msg.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Word {
+    pub(crate) text: String,
+    pub(crate) quoted: bool,
+    pub(crate) line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Body {
+    None,
+    Block(Vec<Stmt>),
+    /// Filter language source, and the line it starts on.
+    Raw(String, usize),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Stmt {
+    pub(crate) loc: Loc,
+    pub(crate) words: Vec<Word>,
+    pub(crate) body: Body,
+}
+
+impl Stmt {
+    pub(crate) fn key(&self) -> &str {
+        &self.words[0].text
+    }
+}
+
+/// Scans `text` and everything it includes.
+pub(crate) fn load(text: &str, path: &Path) -> Result<Vec<Stmt>, ConfigError> {
+    let mut loader = Loader {
+        defines: HashMap::new(),
+        open_files: Vec::new(),
+        stmts: Vec::new(),
+    };
+    loader.file(text, path)?;
+    Ok(loader.stmts)
+}
+
+struct Loader {
+    defines: HashMap<String, String>,
+    open_files: Vec<PathBuf>,
+    stmts: Vec<Stmt>,
+}
+
+impl Loader {
+    fn file(&mut self, text: &str, path: &Path) -> Result<(), ConfigError> {
+        self.open_files
+            .push(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        let mut scan = Scanner {
+            src: text,
+            pos: 0,
+            line: 1,
+            loc: Loc::new(path, 1),
+        };
+        while let Some(stmt) = scan.next_stmt(&self.defines, None)? {
+            match stmt.key() {
+                "define" => self.define(&stmt)?,
+                "include" => self.include(&stmt, path)?,
+                _ => self.stmts.push(stmt),
+            }
+        }
+        self.open_files.pop();
+        Ok(())
+    }
+
+    fn define(&mut self, stmt: &Stmt) -> Result<(), ConfigError> {
+        let (Some(name), Body::Raw(value, _)) = (stmt.words.get(1), &stmt.body) else {
+            return Err(stmt.loc.err("expected `define NAME = value;`"));
+        };
+        if self
+            .defines
+            .insert(name.text.clone(), value.clone())
+            .is_some()
+        {
+            return Err(stmt.loc.err(format!("`{}` is already defined", name.text)));
+        }
+        Ok(())
+    }
+
+    fn include(&mut self, stmt: &Stmt, from: &Path) -> Result<(), ConfigError> {
+        let ([_, pattern], Body::None) = (stmt.words.as_slice(), &stmt.body) else {
+            return Err(stmt.loc.err("expected `include \"path\";`"));
+        };
+        let fail = |what: &str, e: std::io::Error| stmt.loc.err(format!("cannot read {what}: {e}"));
+        let paths = resolve_include_paths(&pattern.text, from.parent())
+            .map_err(|e| fail(&pattern.text, e))?;
+        for path in paths {
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if self.open_files.contains(&canonical) {
+                let msg = format!("{} includes itself", path.display());
+                return Err(stmt.loc.err(msg));
+            }
+            let text =
+                std::fs::read_to_string(&path).map_err(|e| fail(&path.display().to_string(), e))?;
+            self.file(&text, &path)?;
+        }
+        Ok(())
+    }
+}
+
+type Defines = HashMap<String, String>;
+
+struct Scanner<'a> {
+    src: &'a str,
+    pos: usize,
+    line: usize,
+    loc: Loc,
+}
+
+impl Scanner<'_> {
+    fn err(&self, line: usize, msg: impl Into<String>) -> ConfigError {
+        self.loc.at(line).err(msg)
+    }
+
+    fn rest(&self) -> &str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek()?;
+        self.pos += c.len_utf8();
+        if c == '\n' {
+            self.line += 1;
+        }
+        Some(c)
+    }
+
+    /// Consumes one comment, if there is one here.
+    fn comment(&mut self) -> Result<bool, ConfigError> {
+        if self.rest().starts_with('#') || self.rest().starts_with("//") {
+            while self.peek().is_some_and(|c| c != '\n') {
+                self.bump();
+            }
+            return Ok(true);
+        }
+        if self.rest().starts_with("/*") {
+            let start = self.line;
+            let Some(len) = self.rest()[2..].find("*/") else {
+                return Err(self.err(start, "comment is never closed with `*/`"));
+            };
+            let end = self.pos + len + 4;
+            while self.pos < end {
+                self.bump();
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn skip_space(&mut self) -> Result<(), ConfigError> {
+        loop {
+            if self.peek().is_some_and(char::is_whitespace) {
+                self.bump();
+            } else if !self.comment()? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reads the next statement, or `None` at the end of the file or enclosing block.
+    /// `block` is the line the enclosing `{` is on; `None` at the top level.
+    fn next_stmt(
+        &mut self,
+        defines: &Defines,
+        block: Option<usize>,
+    ) -> Result<Option<Stmt>, ConfigError> {
+        self.skip_space()?;
+        while self.peek() == Some(';') {
+            self.bump();
+            self.skip_space()?;
+        }
+        match (self.peek(), block) {
+            (None, None) => return Ok(None),
+            (None, Some(open)) => return Err(self.err(open, "`{` is never closed")),
+            (Some('}'), Some(_)) => {
+                self.bump();
+                return Ok(None);
+            }
+            (Some('}'), None) => return Err(self.err(self.line, "unexpected `}`")),
+            (Some('{'), _) => return Err(self.err(self.line, "unexpected `{`")),
+            _ => {}
+        }
+
+        let start = self.pos;
+        let line = self.line;
+        let top = block.is_none();
+        let mut words: Vec<Word> = Vec::new();
+        let body = loop {
+            self.skip_space()?;
+            let unfinished = |s: &Self, before: &str| {
+                let last = words.last().map_or(line, |w| w.line);
+                s.err(last, format!("missing `;` before {before}"))
+            };
+            match self.peek() {
+                None => return Err(unfinished(self, "the end of the file")),
+                Some('}') => return Err(unfinished(self, "`}`")),
+                Some(';') => {
+                    self.bump();
+                    break Body::None;
+                }
+                Some('{') => {
+                    let open = self.line;
+                    self.bump();
+                    let is_filter = matches!(
+                        words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>()[..],
+                        ["import" | "export", "filter"]
+                    ) || (top && words[0].text == "filter");
+                    if is_filter {
+                        let body_line = self.line;
+                        let text = self.raw(defines, '}', open)?;
+                        break Body::Raw(text, body_line);
+                    }
+                    let mut stmts = Vec::new();
+                    while let Some(stmt) = self.next_stmt(defines, Some(open))? {
+                        stmts.push(stmt);
+                    }
+                    break Body::Block(stmts);
+                }
+                Some('"') => {
+                    let text = self.quoted()?;
+                    words.push(Word {
+                        text,
+                        quoted: true,
+                        line: self.line,
+                    });
+                }
+                Some(_) => {
+                    let word = self.word(defines)?;
+                    words.push(word);
+                }
+            }
+            match words.as_slice() {
+                // The whole definition, header included, is filter language.
+                [w] if top && w.text == "function" => {
+                    while !matches!(self.peek(), None | Some('{' | ';')) {
+                        self.bump();
+                    }
+                    if self.peek() != Some('{') {
+                        return Err(self.err(line, "expected `function name(...) { ... }`"));
+                    }
+                    self.bump();
+                    let header = self.src[start..self.pos].to_string();
+                    let text = self.raw(defines, '}', line)?;
+                    break Body::Raw(format!("{header}{text}}}"), line);
+                }
+                [_, w] if top && words[0].text == "define" => {
+                    let name = w.text.clone();
+                    let valid = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && name.chars().all(is_define_char);
+                    self.skip_space()?;
+                    if !valid || self.bump() != Some('=') {
+                        return Err(self.err(line, "expected `define NAME = value;`"));
+                    }
+                    let value = self.raw(defines, ';', line)?;
+                    let value = flatten(&value);
+                    if value.is_empty() {
+                        return Err(self.err(line, format!("`{name}` has no value")));
+                    }
+                    break Body::Raw(value, line);
+                }
+                [w0, w1]
+                    if matches!(w0.text.as_str(), "import" | "export") && w1.text == "where" =>
+                {
+                    self.skip_space()?;
+                    let expr_line = self.line;
+                    let text = self.raw(defines, ';', line)?;
+                    break Body::Raw(text.trim_end().to_string(), expr_line);
+                }
+                _ => {}
+            }
+        };
+        if words.first().is_none_or(|w| w.quoted) {
+            return Err(self.err(line, "a statement cannot start with a quoted string"));
+        }
+        Ok(Some(Stmt {
+            loc: self.loc.at(line),
+            words,
+            body,
+        }))
+    }
+
+    fn quoted(&mut self) -> Result<String, ConfigError> {
+        let line = self.line;
+        self.bump();
+        let mut text = String::new();
+        loop {
+            match self.bump() {
+                None | Some('\n') => return Err(self.err(line, "string is never closed with `\"`")),
+                Some('"') => return Ok(text),
+                Some('\\') => match self.bump() {
+                    Some(c @ ('"' | '\\')) => text.push(c),
+                    _ => return Err(self.err(line, "only `\\\"` and `\\\\` can be escaped")),
+                },
+                Some(c) => text.push(c),
+            }
+        }
+    }
+
+    fn word(&mut self, defines: &Defines) -> Result<Word, ConfigError> {
+        let line = self.line;
+        let start = self.pos;
+        // `define X=1;` works without spaces; other words only have `=` in comparisons.
+        while self
+            .peek()
+            .is_some_and(|c| !c.is_whitespace() && !matches!(c, '{' | '}' | ';' | '"' | '#'))
+            && (self.peek() != Some('=') || self.src[start..self.pos].ends_with(['<', '>', '!']))
+            && !self.rest().starts_with("/*")
+            && !self.rest().starts_with("//")
+        {
+            self.bump();
+        }
+        if self.pos == start {
+            return Err(self.err(line, "unexpected `=`"));
+        }
+        let text = &self.src[start..self.pos];
+        let Some(name) = text.strip_prefix('$') else {
+            if text.contains('$') {
+                return Err(self.err(line, format!("`{text}`: `$` only works at the start")));
+            }
+            return Ok(Word {
+                text: text.to_string(),
+                quoted: false,
+                line,
+            });
+        };
+        let value = lookup(defines, name).ok_or_else(|| self.err(line, undefined(name)))?;
+        // A define may hold a quoted string.
+        if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+            && !inner.contains(['"', '\\'])
+        {
+            return Ok(Word {
+                text: inner.to_string(),
+                quoted: true,
+                line,
+            });
+        }
+        if value.contains(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '"')) {
+            let msg = format!("`${name}` is not a single value, so it only works in filters");
+            return Err(self.err(line, msg));
+        }
+        Ok(Word {
+            text: value.to_string(),
+            quoted: false,
+            line,
+        })
+    }
+
+    /// Reads filter language up to and including `end`, expanding `$NAME`. Comments are kept, and
+    /// nothing inside comments or strings is interpreted.
+    fn raw(&mut self, defines: &Defines, end: char, open: usize) -> Result<String, ConfigError> {
+        let mut out = String::new();
+        let mut depth = 0usize;
+        loop {
+            let from = self.pos;
+            if self.comment()? {
+                out.push_str(&self.src[from..self.pos]);
+                continue;
+            }
+            let line = self.line;
+            let Some(c) = self.bump() else {
+                let msg = if end == ';' {
+                    "missing `;`"
+                } else {
+                    "`{` is never closed"
+                };
+                return Err(self.err(open, msg));
+            };
+            match c {
+                _ if c == end && depth == 0 => return Ok(out),
+                '{' => depth += 1,
+                '}' if depth == 0 => return Err(self.err(line, "missing `;` before `}`")),
+                '}' => depth -= 1,
+                '"' | '\'' => {
+                    while let Some(s) = self.bump() {
+                        if s == c {
+                            break;
+                        }
+                    }
+                    if !self.src[from + 1..self.pos].ends_with(c) {
+                        return Err(self.err(line, format!("string is never closed with `{c}`")));
+                    }
+                    out.push_str(&self.src[from..self.pos]);
+                    continue;
+                }
+                '$' => {
+                    let len = self
+                        .rest()
+                        .find(|c| !is_define_char(c))
+                        .unwrap_or(self.rest().len());
+                    let name = self.rest()[..len].to_string();
+                    self.pos += len;
+                    let value =
+                        lookup(defines, &name).ok_or_else(|| self.err(line, undefined(&name)))?;
+                    out.push_str(value);
+                    continue;
+                }
+                _ => {}
+            }
+            out.push(c);
+        }
+    }
+}
+
+fn is_define_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn lookup<'a>(defines: &'a Defines, name: &str) -> Option<&'a str> {
+    defines.get(name).map(String::as_str)
+}
+
+fn undefined(name: &str) -> String {
+    format!("`${name}` is not defined (a `define` must come before its first use)")
+}
+
+/// Puts a `define` value on one line without its comments, so expanding it moves no other line.
+fn flatten(value: &str) -> String {
+    let mut scan = Scanner {
+        src: value,
+        pos: 0,
+        line: 1,
+        loc: Loc::new(Path::new(""), 1),
+    };
+    let mut out = String::new();
+    while let Some(c) = scan.peek() {
+        if scan.comment().unwrap_or(false) || c.is_whitespace() {
+            if c.is_whitespace() {
+                scan.bump();
+            }
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        scan.bump();
+        out.push(c);
+        if c == '"' || c == '\'' {
+            while let Some(s) = scan.bump() {
+                out.push(s);
+                if s == c {
+                    break;
+                }
+            }
+        }
+    }
+    out.trim().to_string()
+}

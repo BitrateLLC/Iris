@@ -1,13 +1,15 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/iris-types",
-    "crates/iris-filter",
-    "crates/iris-rib",
-    "crates/iris-sys",
-    "crates/iris-core",
-    "crates/iris-config",
-    "crates/iris-rpc",
+    "crates/types",
+    "crates/auth",
+    "crates/filter",
+    "crates/rib",
+    "crates/sys",
+    "crates/core",
+    "crates/config",
+    "crates/rpc",
+    "crates/mgmt",
     "crates/irisd",
     "crates/irisctl",
     "proto/static",
@@ -21,8 +23,21 @@ members = [
     "proto/bmp",
     "proto/aggregator",
     "proto/babel",
+    "proto/ldp",
     "proto/kernel",
     "proto/vrrp",
+    "proto/radv",
+    "proto/flow",
+    "proto/l3vpn",
+    "proto/evpn",
+    "proto/srpolicy",
+    "proto/rsvp",
+    "proto/rip",
+    "proto/isis",
+    "proto/pim",
+    "proto/nhrp",
+    "proto/rift",
+    "proto/pcep",
 ]
 
 [workspace.package]
@@ -32,13 +47,15 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 # Core workspace crates
-iris-types = { path = "crates/iris-types" }
-iris-filter = { path = "crates/iris-filter" }
-iris-rib = { path = "crates/iris-rib" }
-iris-sys = { path = "crates/iris-sys" }
-iris-core = { path = "crates/iris-core" }
-iris-config = { path = "crates/iris-config" }
-iris-rpc = { path = "crates/iris-rpc" }
+iris-types = { path = "crates/types" }
+iris-auth = { path = "crates/auth" }
+iris-filter = { path = "crates/filter" }
+iris-rib = { path = "crates/rib" }
+iris-sys = { path = "crates/sys" }
+iris-core = { path = "crates/core" }
+iris-config = { path = "crates/config" }
+iris-rpc = { path = "crates/rpc" }
+iris-mgmt = { path = "crates/mgmt" }
 
 # Protocol plugins
 iris-static = { path = "proto/static" }
@@ -52,8 +69,21 @@ iris-mrt = { path = "proto/mrt" }
 iris-bmp = { path = "proto/bmp" }
 iris-aggregator = { path = "proto/aggregator" }
 iris-babel = { path = "proto/babel" }
+iris-ldp = { path = "proto/ldp" }
 iris-kernel = { path = "proto/kernel" }
 iris-vrrp = { path = "proto/vrrp" }
+iris-radv = { path = "proto/radv" }
+iris-flow = { path = "proto/flow" }
+iris-l3vpn = { path = "proto/l3vpn" }
+iris-evpn = { path = "proto/evpn" }
+iris-srpolicy = { path = "proto/srpolicy" }
+iris-rsvp = { path = "proto/rsvp" }
+iris-rip = { path = "proto/rip" }
+iris-isis = { path = "proto/isis" }
+iris-pim = { path = "proto/pim" }
+iris-nhrp = { path = "proto/nhrp" }
+iris-rift = { path = "proto/rift" }
+iris-pcep = { path = "proto/pcep" }
 
 # Async & networking
 tokio = { version = "1", features = ["full"] }
@@ -67,11 +97,16 @@ socket2 = "0.6"
 rtnetlink = "0.14"
 netlink-packet-core = "0.7"
 netlink-packet-route = "0.19"
+netlink-packet-utils = "0.5"
 netlink-sys = "0.8"
 
 # Serialization & config
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+quick-xml = "0.43"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 # CLI & observability
 clap = { version = "4", features = ["derive"] }

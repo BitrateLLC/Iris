@@ -6,7 +6,8 @@
 //! - Deletes previously installed `RTPROT_IRIS` route if optimal path reverts to a learned kernel route
 //! - Supports periodic kernel table reconciliation (`scan_interval`) + real-time Netlink route events
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -52,6 +53,15 @@ fn dests_match(actual: &RouteDest, expected: &RouteDest) -> bool {
     }
 }
 
+/// Whether an interface address (which keeps its host bits) is `ip`.
+fn has_addr(addr: &NetAddr, ip: IpAddr) -> bool {
+    match (addr, ip) {
+        (NetAddr::V4(net), IpAddr::V4(ip)) => net.addr() == ip,
+        (NetAddr::V6(net), IpAddr::V6(ip)) => net.addr() == ip,
+        _ => false,
+    }
+}
+
 fn needs_delete_before_replace(prefix: NetAddr, prev: &KernelRoute, next: &KernelRoute) -> bool {
     if !metrics_match(prefix.family(), prev.metric, next.metric) {
         return true;
@@ -83,6 +93,7 @@ pub struct KernelProtocol {
     learn: bool,
     persist: bool,
     ecmp_limit: Option<usize>,
+    preferred_source: Option<IpAddr>,
     in_filter: Arc<dyn RouteFilter>,
     out_filter: Arc<dyn RouteFilter>,
 }
@@ -112,6 +123,7 @@ impl KernelProtocol {
             learn,
             persist,
             ecmp_limit,
+            preferred_source: None,
             in_filter,
             out_filter,
         }
@@ -125,6 +137,32 @@ impl KernelProtocol {
     pub fn with_scan_time_secs(mut self, secs: u64) -> Self {
         self.scan_time_secs = secs.max(1);
         self
+    }
+
+    /// Makes this host use `addr` as its own address for traffic that follows the routes.
+    pub fn with_preferred_source(mut self, addr: Option<IpAddr>) -> Self {
+        self.preferred_source = addr;
+        self
+    }
+
+    /// Whether no interface has the preferred source, in which case Linux refuses the routes.
+    async fn is_source_missing(&self, ctx: &ProtocolContext, was_missing: bool) -> bool {
+        let Some(src) = self.preferred_source else {
+            return false;
+        };
+        let Ok(ifaces) = ctx.list_interfaces().await else {
+            return was_missing;
+        };
+        let missing = !ifaces.is_empty()
+            && !ifaces
+                .iter()
+                .any(|ifi| ifi.up && ifi.addrs.iter().any(|a| has_addr(a, src)));
+        if missing && !was_missing {
+            warn!(protocol = %self.name, %src, "no interface has the preferred source address; the kernel refuses the routes until one does");
+        } else if was_missing && !missing {
+            info!(protocol = %self.name, %src, "an interface has the preferred source address now");
+        }
+        missing
     }
 
     /// Scans the OS routing table: imports foreign routes (when `learn = true`), reconciles
@@ -180,6 +218,7 @@ impl KernelProtocol {
                         if !exact_match
                             && dests_match(&actual.dest, &expected.dest)
                             && metrics_match(pfx.family(), actual.metric, expected.metric)
+                            && actual.pref_src == expected.pref_src
                         {
                             exact_match = true;
                         } else {
@@ -254,6 +293,8 @@ impl Protocol for KernelProtocol {
             out_filter: Arc::clone(&self.out_filter),
             export_enabled: true,
             export_mode,
+            source_specific: true,
+            tunnels: true,
             ..ChannelConfig::new(self.name.clone())
         }
     }
@@ -265,7 +306,12 @@ impl Protocol for KernelProtocol {
     ) -> anyhow::Result<()> {
         let since = SystemTime::now();
         let mut installed: HashMap<NetAddr, KernelRoute> = HashMap::new();
+        // Those of them that the kernel did not take
+        let mut refused: HashSet<NetAddr> = HashSet::new();
+        // The routes of an earlier process, as far as nobody has asked for others yet
+        let mut inherited: HashSet<NetAddr> = HashSet::new();
         let mut initial_feed_done = false;
+        let mut source_missing = self.is_source_missing(&ctx, false).await;
 
         if self.learn {
             match self.scan_and_reconcile(&ctx, &installed, false).await {
@@ -281,7 +327,45 @@ impl Protocol for KernelProtocol {
         let mut rt_events = ctx.kernel.subscribe_route_events();
         let mut if_events = ctx.kernel.subscribe_interface_events();
 
+        while ctx.restart.is_recovering() {
+            tokio::select! {
+                () = ctx.restart.recovered() => {}
+                () = ctx.cancel.cancelled() => break,
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(ProtoCmd::GetStatus(reply)) => {
+                        let missing = ctx.restart.waiting_for().join(", ");
+                        let _ = reply.send(ProtoStatus {
+                            name: self.name.clone(),
+                            class: ProtoClass::Kernel,
+                            table: self.table.clone(),
+                            state: ProtoState::Start,
+                            info: format!("graceful restart: waiting for {missing}"),
+                            since,
+                        });
+                    }
+                    Some(ProtoCmd::Reload(reply)) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    Some(ProtoCmd::Shutdown) | None => break,
+                },
+            }
+        }
+        if let Ok(old) = ctx.kernel.list_routes(self.family, self.kernel_table).await {
+            let ours = old.into_iter().filter(|r| r.protocol == RTPROT_IRIS);
+            installed.extend(ours.map(|r| (r.prefix, r)));
+            inherited.extend(installed.keys().copied());
+        }
+
+        // After the initial feed, once no more routes come in for a moment
+        let mut sweep_old_routes = false;
         loop {
+            let sweep = async {
+                if sweep_old_routes {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                } else {
+                    std::future::pending().await
+                }
+            };
             let nl_fut = async {
                 match rt_events.as_mut() {
                     Some(rx) => rx.recv().await,
@@ -299,6 +383,15 @@ impl Protocol for KernelProtocol {
                 _ = ctx.cancel.cancelled() => {
                     debug!(protocol = %self.name, "cancelled");
                     break;
+                }
+                () = sweep => {
+                    sweep_old_routes = false;
+                    initial_feed_done = true;
+                    installed.retain(|prefix, _| !inherited.contains(prefix));
+                    inherited.clear();
+                    if let Err(err) = self.scan_and_reconcile(&ctx, &installed, true).await {
+                        debug!(protocol = %self.name, error = %err, "cannot remove the routes of an earlier process");
+                    }
                 }
                 ev = nl_fut => {
                     if ev.is_some() {
@@ -318,6 +411,7 @@ impl Protocol for KernelProtocol {
                         if let Some(ref mut rx) = if_events {
                             while rx.try_recv().is_ok() {}
                         }
+                        source_missing = self.is_source_missing(&ctx, source_missing).await;
                         let _ = self.scan_and_reconcile(&ctx, &installed, initial_feed_done).await;
                     } else {
                         if_events = None;
@@ -332,19 +426,21 @@ impl Protocol for KernelProtocol {
                     let Some(ev) = event else {
                         break;
                     };
+                    if ctx.restart.is_leaving() {
+                        // The other protocols end, too, but their routes stay.
+                        break;
+                    }
                     match ev {
+                        RouteEvent::ImportLimit => {}
                         RouteEvent::FeedBegin => {
                             debug!(protocol = %self.name, "kernel export feed started");
                         }
                         RouteEvent::FeedEnd => {
-                            initial_feed_done = true;
+                            sweep_old_routes = true;
                             debug!(protocol = %self.name, installed = installed.len(), "kernel export feed finished");
-                            // Clean up any orphaned RTPROT_IRIS routes left from an earlier crash
-                            if let Err(err) = self.scan_and_reconcile(&ctx, &installed, true).await {
-                                debug!(protocol = %self.name, error = %err, "post-feed kernel orphan cleanup failed");
-                            }
                         }
                         RouteEvent::RouteChanged { prefix, new, .. } => {
+                            inherited.remove(&prefix);
                             match new {
                                 // KRT-7: Only suppress exporting routes learned by THIS kernel
                                 // protocol instance (`bird/sysdep/unix/krt.c:942`), allowing
@@ -364,13 +460,25 @@ impl Protocol for KernelProtocol {
                                     // P0-1 / KRT-6: Use fixed configured kernel metric (default 32,
                                     // matching BIRD2) so Iris routes never overwrite `proto kernel`
                                     // metric-0 connected routes and never flap on IGP cost changes.
+                                    let dest = route.attrs.dest.clone();
+                                    // A route that discards packets has no use for a source.
+                                    let pref_src = self
+                                        .preferred_source
+                                        .filter(|_| matches!(dest, RouteDest::Unicast(_)));
                                     let kroute = KernelRoute {
                                         table_id: self.kernel_table,
                                         prefix,
-                                        dest: route.attrs.dest.clone(),
+                                        dest,
                                         protocol: RTPROT_IRIS,
                                         metric: Some(self.metric),
+                                        pref_src,
                                     };
+                                    // Often, only the metric of a routing protocol has changed.
+                                    if installed.get(&prefix) == Some(&kroute)
+                                        && !refused.contains(&prefix)
+                                    {
+                                        continue;
+                                    }
                                     // Linux treats (prefix, priority) as distinct keys: delete old route if metric
                                     // or IPv6 route type / ECMP shape changed.
                                     if let Some(prev) = installed.get(&prefix)
@@ -383,12 +491,21 @@ impl Protocol for KernelProtocol {
                                     // KRT-4: Track desired state even if initial netlink call fails
                                     // transiently so periodic/event reconciliation installs the latest
                                     // route instead of reverting to an older cached entry.
-                                    if let Err(err) = ctx.kernel.replace_route(&kroute).await {
-                                        warn!(protocol = %self.name, %prefix, error = %err, "failed installing route into kernel (will retry on reconcile)");
+                                    match ctx.kernel.replace_route(&kroute).await {
+                                        Ok(()) => {
+                                            refused.remove(&prefix);
+                                        }
+                                        Err(err) => {
+                                            refused.insert(prefix);
+                                            if !source_missing {
+                                                warn!(protocol = %self.name, %prefix, error = %err, "failed installing route into kernel (will retry on reconcile)");
+                                            }
+                                        }
                                     }
                                     installed.insert(prefix, kroute);
                                 }
                                 None => {
+                                    refused.remove(&prefix);
                                     if let Some(prev) = installed.remove(&prefix)
                                         && let Err(err) = ctx
                                             .kernel
@@ -410,11 +527,18 @@ impl Protocol for KernelProtocol {
                                 class: ProtoClass::Kernel,
                                 table: self.table.clone(),
                                 state: ProtoState::Up,
-                                info: format!(
-                                    "table {} ({} routes installed)",
-                                    self.kernel_table,
-                                    installed.len()
-                                ),
+                                info: match self.preferred_source {
+                                    Some(src) if source_missing => format!(
+                                        "table {} (waiting to install {} routes: no interface has {src})",
+                                        self.kernel_table,
+                                        installed.len()
+                                    ),
+                                    _ => format!(
+                                        "table {} ({} routes installed)",
+                                        self.kernel_table,
+                                        installed.len()
+                                    ),
+                                },
                                 since,
                             });
                         }
@@ -432,7 +556,7 @@ impl Protocol for KernelProtocol {
             }
         }
 
-        if !self.persist && !installed.is_empty() {
+        if !self.persist && !ctx.restart.is_leaving() && !installed.is_empty() {
             info!(
                 protocol = %self.name,
                 count = installed.len(),
@@ -459,7 +583,7 @@ mod tests {
     use super::*;
     use iris_core::IrisDaemon;
     use iris_filter::AcceptAllFilter;
-    use iris_sys::memory::MemoryKernelBackend;
+    use iris_sys::{KernelBackend, memory::MemoryKernelBackend};
     use iris_types::{Nexthop, RouteDest};
     use std::net::Ipv4Addr;
     use std::str::FromStr;
@@ -485,7 +609,8 @@ mod tests {
             Some(4),
             Arc::new(AcceptAllFilter),
             Arc::new(AcceptAllFilter),
-        );
+        )
+        .with_preferred_source(Some(Ipv4Addr::new(10, 0, 0, 1).into()));
         daemon.spawn_protocol(Box::new(kproto)).await.unwrap();
 
         let ch = table
@@ -514,6 +639,18 @@ mod tests {
         assert_eq!(installed.len(), 1);
         assert_eq!(installed[0].prefix, pfx);
         assert_eq!(installed[0].protocol, RTPROT_IRIS);
+        assert_eq!(installed[0].pref_src, Some("10.0.0.1".parse().unwrap()));
+
+        // A route that lost its source, as when Linux drops the address, is put right.
+        backend
+            .replace_route(&KernelRoute {
+                pref_src: None,
+                ..installed[0].clone()
+            })
+            .await
+            .unwrap();
+        daemon.reload_protocol("kernel4").await.unwrap();
+        assert_eq!(backend.snapshot_routes(), installed);
 
         daemon.shutdown().await;
         assert!(backend.snapshot_routes().is_empty());

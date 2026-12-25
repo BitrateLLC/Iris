@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use iris_sys::internet_checksum;
 use thiserror::Error;
 
 pub const IP_PROTO_VRRP: u8 = 112;
@@ -250,17 +251,6 @@ fn packet_checksum(source: IpAddr, pseudo_header: bool, packet: &[u8]) -> u16 {
         IpAddr::V6(src) => ipv6_pseudo_header(src, GROUP_V6, IP_PROTO_VRRP, packet.len()),
     };
     internet_checksum(&[&pseudo, packet])
-}
-
-/// RFC 1071. All parts but the last must have an even length.
-fn internet_checksum(parts: &[&[u8]]) -> u16 {
-    let sum: u32 = parts
-        .iter()
-        .flat_map(|part| part.chunks(2))
-        .map(|pair| u32::from(pair[0]) << 8 | u32::from(pair.get(1).copied().unwrap_or(0)))
-        .sum();
-    let folded = (sum & 0xffff) + (sum >> 16);
-    !((folded & 0xffff) + (folded >> 16)) as u16
 }
 
 fn extend_ip(out: &mut Vec<u8>, addr: IpAddr) {

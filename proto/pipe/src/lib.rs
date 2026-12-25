@@ -114,6 +114,8 @@ impl Protocol for PipeProtocol {
             out_filter: Arc::clone(&self.export_filter),
             export_enabled: true,
             export_mode: self.export_mode(),
+            source_specific: true,
+            tunnels: false,
             ..ChannelConfig::new(format!("{}:main", self.name))
         }
     }
@@ -157,6 +159,8 @@ impl Protocol for PipeProtocol {
                 out_filter: Arc::clone(&self.import_filter),
                 export_enabled: true,
                 export_mode: self.export_mode(),
+            source_specific: true,
+            tunnels: false,
                 ..ChannelConfig::new(format!("{}:peer", self.name))
             })
             .await?;

@@ -1,0 +1,136 @@
+//! The blocks of [`crate::more`]
+
+use std::collections::BTreeSet;
+
+use iris_types::csid::Flavor;
+use iris_types::{AddrFamily, Rd};
+
+use super::Writer;
+use super::isis::isis;
+use super::nhrp::nhrp;
+use super::pcep::pcep;
+use super::pim::pim;
+use super::rift::rift;
+use super::rip::rip;
+use super::rsvp::rsvp;
+use crate::IrisConfig;
+use crate::more::{
+    EvpnSettings, L3vpnSettings, MoreKind, MoreProtoConfig, PolicyPath, PolicySegments,
+};
+
+fn targets(w: &mut Writer, key: &str, all: &BTreeSet<u64>) {
+    if !all.is_empty() {
+        // The same as a route distinguisher but for the kind
+        let rd = |t: &u64| Rd(t >> 56 << 48 | t & 0xffff_ffff_ffff);
+        let all: Vec<String> = all.iter().map(|t| rd(t).to_string()).collect();
+        w.line(format!("{key} {}", all.join(" ")));
+    }
+}
+
+pub(super) fn more(w: &mut Writer, cfg: &IrisConfig, c: &MoreProtoConfig) {
+    match &c.kind {
+        MoreKind::L3vpn(vpn) => l3vpn(w, vpn),
+        MoreKind::Evpn(evpn) => self::evpn(w, evpn),
+        MoreKind::Srpolicy(paths) => sr_policies(w, paths),
+        MoreKind::Rsvp(c) => rsvp(w, c),
+        MoreKind::Pcep(c) => pcep(w, c),
+        MoreKind::Rip(c) => rip(w, c),
+        MoreKind::Isis(c) => isis(w, c),
+        MoreKind::Nhrp(c) => nhrp(w, c),
+        MoreKind::Rift(c) => rift(w, c),
+        MoreKind::Pim(settings) => {
+            let is_v6 = c.channels.iter().any(|c| c.family == AddrFamily::Ipv6);
+            pim(w, settings, is_v6);
+        }
+    }
+    for channel in &c.channels {
+        w.channel(cfg, &channel.table, |w| {
+            w.opt(
+                "preference",
+                channel.preference,
+                c.kind.default_preference(),
+            );
+            w.policy(cfg, "import", &channel.import_filter);
+            w.policy(cfg, "export", &channel.export_filter);
+        });
+    }
+}
+
+fn both_targets(w: &mut Writer, import: &BTreeSet<u64>, export: &BTreeSet<u64>) {
+    if import == export {
+        targets(w, "target", import);
+    } else {
+        targets(w, "import-target", import);
+        targets(w, "export-target", export);
+    }
+}
+
+fn evpn(w: &mut Writer, c: &EvpnSettings) {
+    w.some("as", c.asn);
+    if !c.interfaces.is_empty() {
+        w.line(format!("interface {}", c.interfaces.join(" ")));
+    }
+    w.flag("advertise-gateway", c.advertise_gateway);
+    for (vni, n) in &c.networks {
+        w.block(&format!("vni {vni}"), |w| {
+            w.some("rd", n.rd);
+            both_targets(w, &n.import_targets, &n.export_targets);
+            w.some("vlan", n.vlan);
+        });
+    }
+}
+
+fn sr_policies(w: &mut Writer, paths: &[PolicyPath]) {
+    for all in paths.chunk_by(|a, b| a.policy == b.policy && b.number > a.number) {
+        let first = &all[0];
+        w.block(&format!("policy {}", first.policy), |w| {
+            w.line(format!("color {}", first.color));
+            w.line(format!("endpoint {}", first.endpoint));
+            if !first.headends.is_empty() {
+                let all: Vec<String> = first.headends.iter().map(ToString::to_string).collect();
+                w.line(format!("headend {}", all.join(" ")));
+            }
+            if first.binding != 0 {
+                let only = if first.binding_only { " only" } else { "" };
+                w.line(format!("binding {}{only}", first.binding));
+            }
+            w.flag("drop-if-invalid", first.drop_if_invalid);
+            for path in all {
+                let name = path.name.as_ref().map(|n| format!(" {n}"));
+                w.block(&format!("path{}", name.unwrap_or_default()), |w| {
+                    w.opt("preference", path.preference, 100);
+                    for (weight, segments) in &path.lists {
+                        let segments: Vec<String> = match segments {
+                            PolicySegments::Labels(all) => all.iter().map(u32::to_string).collect(),
+                            PolicySegments::Sids(all) => {
+                                let mut out: Vec<_> =
+                                    all.iter().map(|s| s.address.to_string()).collect();
+                                if let Some((behavior, structure)) = all[0].kind {
+                                    let flavor = match behavior {
+                                        Flavor::END_WITH_NEXT => "next-csid",
+                                        _ => "replace-csid",
+                                    };
+                                    out.push(format!("{flavor} {structure}"));
+                                }
+                                out
+                            }
+                        };
+                        let weight = match weight {
+                            1 => String::new(),
+                            weight => format!(" weight {weight}"),
+                        };
+                        w.line(format!("segments {}{weight}", segments.join(" ")));
+                    }
+                });
+            }
+        });
+    }
+}
+
+fn l3vpn(w: &mut Writer, c: &L3vpnSettings) {
+    w.line(format!("rd {}", c.rd));
+    both_targets(w, &c.import_targets, &c.export_targets);
+    w.some("srv6-sid", c.sid.as_ref().map(|s| s.address));
+    w.some("vxlan", c.vxlan.as_ref());
+    w.flag("without-tunnels", c.without_tunnels);
+}

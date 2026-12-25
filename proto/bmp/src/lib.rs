@@ -7,17 +7,21 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod sessions;
+
 use async_trait::async_trait;
 use iris_bgp::packet::{
-    AFI_IPV4, AFI_IPV6, BgpCapability, BgpMessage, BgpOrigin, OpenMessage, PathAttribute,
-    SAFI_UNICAST, UpdateMessage, encode_message,
+    AFI_IPV4, AFI_IPV6, BgpCapability, BgpCodecOpts, BgpMessage, OpenMessage, SAFI_UNICAST,
+    encode_message, encode_message_opts,
 };
+use iris_bgp::record::{end_of_rib, update_for};
 use iris_core::{
     BgpSessionEvent, BgpSessionInfo, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext,
+    WatchRequest, WatchedUpdate,
 };
 use iris_rib::{ChannelConfig, RouteEvent};
 use iris_types::{
-    AddrFamily, ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteDest, RouteEntry, RouteSource,
+    AddrFamily, ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteEntry, RouteSource,
     as_path_first_as,
 };
 use tokio::io::AsyncWriteExt;
@@ -27,6 +31,7 @@ use tracing::{debug, info, warn};
 
 pub const BMP_VERSION: u8 = 3;
 pub const BMP_TYPE_ROUTE_MONITORING: u8 = 0;
+pub const BMP_TYPE_STATISTICS: u8 = 1;
 pub const BMP_TYPE_PEER_DOWN: u8 = 2;
 pub const BMP_TYPE_PEER_UP: u8 = 3;
 pub const BMP_TYPE_INITIATION: u8 = 4;
@@ -72,6 +77,8 @@ pub fn encode_termination() -> Vec<u8> {
 }
 
 const BMP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Messages of sessions go out together, up to about this many bytes.
+const MAX_WRITE: usize = 64 << 10;
 
 async fn write_bmp_timeout(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
     match tokio::time::timeout(BMP_IO_TIMEOUT, stream.write_all(data)).await {
@@ -115,8 +122,23 @@ fn extract_peer_meta(
     (peer_ip, peer_bgp_id, peer_as)
 }
 
+/// The header for the best routes of a table, which the import filters have changed.
 fn push_per_peer_header(
     payload: &mut Vec<u8>,
+    peer_ip: IpAddr,
+    peer_bgp_id: Ipv4Addr,
+    peer_as: u32,
+) {
+    let peer_flags = match peer_ip {
+        IpAddr::V6(_) => 0x80 | sessions::FLAG_POST_POLICY,
+        IpAddr::V4(_) => sessions::FLAG_POST_POLICY,
+    };
+    push_peer_header_with(payload, peer_flags, peer_ip, peer_bgp_id, peer_as);
+}
+
+fn push_peer_header_with(
+    payload: &mut Vec<u8>,
+    peer_flags: u8,
     peer_ip: IpAddr,
     peer_bgp_id: Ipv4Addr,
     peer_as: u32,
@@ -128,10 +150,6 @@ fn push_per_peer_header(
     let ts_usec = now.subsec_micros();
 
     payload.push(0); // Peer Type: Global Instance Peer
-    let peer_flags = match peer_ip {
-        IpAddr::V6(_) => 0x80 | 0x40, // V-flag (IPv6) + L-flag (Post-Policy)
-        IpAddr::V4(_) => 0x40,        // L-flag (Post-Policy)
-    };
     payload.push(peer_flags);
     payload.extend_from_slice(&[0u8; 8]); // Peer Distinguisher
     match peer_ip {
@@ -263,6 +281,13 @@ pub fn encode_peer_up_from_session(router_id: Ipv4Addr, info: &BgpSessionInfo) -
     payload.extend_from_slice(&info.peer_port.to_be_bytes());
     payload.extend_from_slice(&info.sent_open);
     payload.extend_from_slice(&info.recv_open);
+    for label in &info.labels {
+        // RFC 8671: Admin Label
+        let end = label.floor_char_boundary(usize::from(u16::MAX));
+        payload.extend_from_slice(&4u16.to_be_bytes());
+        payload.extend_from_slice(&(end as u16).to_be_bytes());
+        payload.extend_from_slice(&label.as_bytes()[..end]);
+    }
     encode_bmp_message(BMP_TYPE_PEER_UP, &payload)
 }
 
@@ -295,21 +320,6 @@ pub fn encode_peer_down(
     reason: u8,
 ) -> Vec<u8> {
     encode_peer_down_with_notify(peer_ip, peer_bgp_id, peer_as, reason, None)
-}
-
-fn end_of_rib(family: AddrFamily) -> UpdateMessage {
-    match family {
-        AddrFamily::Ipv4 => UpdateMessage::default(),
-        AddrFamily::Ipv6 => UpdateMessage {
-            attributes: vec![PathAttribute::MpUnreachNlri {
-                afi: AFI_IPV6,
-                safi: SAFI_UNICAST,
-                withdrawn: Vec::new(),
-                path_ids: Vec::new(),
-            }],
-            ..UpdateMessage::default()
-        },
-    }
 }
 
 /// Encodes an RFC 7854 §4.6 / §5 End-of-RIB Route Monitoring marker for `family`.
@@ -350,170 +360,10 @@ pub fn encode_route_monitoring_with_as(
         extract_peer_meta(router_id, local_as, route.or(old_route));
     let mut payload = Vec::new();
     push_per_peer_header(&mut payload, peer_ip, peer_bgp_id, peer_as);
-    let update = build_update(router_id, prefix, route);
-    payload.extend(encode_message(&BgpMessage::Update(update), true).ok()?);
+    let update = update_for(router_id, prefix, None, route);
+    let opts = BgpCodecOpts::new(true, false).with_extended_messages(true);
+    payload.extend(encode_message_opts(&BgpMessage::Update(update), opts).ok()?);
     Some(encode_bmp_message(BMP_TYPE_ROUTE_MONITORING, &payload))
-}
-
-/// The UPDATE that announces `route`, or withdraws `prefix` if there is none.
-fn build_update(router_id: Ipv4Addr, prefix: NetAddr, route: Option<&RouteEntry>) -> UpdateMessage {
-    match route {
-        Some(r) => {
-            let origin = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpOrigin) {
-                Some(ExtAttrValue::U32(1)) => BgpOrigin::Egp,
-                Some(ExtAttrValue::U32(2)) => BgpOrigin::Incomplete,
-                _ => BgpOrigin::Igp,
-            };
-            let mut attrs = vec![PathAttribute::Origin(origin)];
-            let as_segs = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-                Some(ExtAttrValue::AsPath(segs)) => segs.clone(),
-                _ => Vec::new(),
-            };
-            attrs.push(PathAttribute::AsPath(as_segs));
-            if let Some(ExtAttrValue::U32(lp)) = r.attrs.ext_attrs.get(&ExtAttrKey::BgpLocalPref) {
-                attrs.push(PathAttribute::LocalPref(*lp));
-            }
-            if let Some(ExtAttrValue::U32(med)) = r.attrs.ext_attrs.get(&ExtAttrKey::BgpMed) {
-                attrs.push(PathAttribute::Med(*med));
-            }
-            // BMP-5: Preserve ATOMIC_AGGREGATE, AGGREGATOR, Extended Communities, ORIGINATOR_ID,
-            // CLUSTER_LIST, OTC, and unknown transitive attributes in BMP UPDATE frames
-            if matches!(
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpAtomicAggregate),
-                Some(ExtAttrValue::Bool(true))
-            ) {
-                attrs.push(PathAttribute::AtomicAggregate);
-            }
-            if let Some(ExtAttrValue::Aggregator(asn, ip)) =
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpAggregator)
-            {
-                attrs.push(PathAttribute::Aggregator { asn: *asn, ip: *ip });
-            }
-            if let Some(ExtAttrValue::Communities(comms)) =
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity)
-                && !comms.is_empty()
-            {
-                attrs.push(PathAttribute::Communities(comms.clone()));
-            }
-            if let Some(ExtAttrValue::ExtCommunities(ecomms)) =
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpExtCommunity)
-                && !ecomms.is_empty()
-            {
-                attrs.push(PathAttribute::ExtCommunities(ecomms.clone()));
-            }
-            if let Some(ExtAttrValue::LargeCommunities(lcomms)) =
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity)
-                && !lcomms.is_empty()
-            {
-                attrs.push(PathAttribute::LargeCommunities(lcomms.clone()));
-            }
-            if let Some(ExtAttrValue::Ipv4(oid)) =
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpOriginatorId)
-            {
-                attrs.push(PathAttribute::OriginatorId(*oid));
-            }
-            if let Some(ExtAttrValue::Ipv4List(cl)) =
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpClusterList)
-                && !cl.is_empty()
-            {
-                attrs.push(PathAttribute::ClusterList(cl.clone()));
-            }
-            if let Some(ExtAttrValue::U32(otc)) = r.attrs.ext_attrs.get(&ExtAttrKey::BgpOtc) {
-                attrs.push(PathAttribute::Otc(*otc));
-            }
-            if let Some(ExtAttrValue::RawAttrs(raw)) =
-                r.attrs.ext_attrs.get(&ExtAttrKey::BgpUnknownTransitive)
-            {
-                for (flags, type_code, data) in raw {
-                    attrs.push(PathAttribute::Unknown {
-                        flags: *flags,
-                        type_code: *type_code,
-                        data: data.clone(),
-                    });
-                }
-            }
-
-            // BMP-2: Prefer the original BGP NEXT_HOP over recursively resolved IGP gateway!
-            let orig_bgp_nh = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHop) {
-                Some(ExtAttrValue::Ip(ip)) => Some(*ip),
-                Some(ExtAttrValue::Ipv4(v4)) => Some(IpAddr::V4(*v4)),
-                _ => None,
-            };
-
-            match prefix {
-                NetAddr::V4(v4) => {
-                    let gw = match orig_bgp_nh {
-                        Some(IpAddr::V4(ip)) => ip,
-                        _ => match &r.attrs.dest {
-                            RouteDest::Unicast(nhs) => nhs
-                                .first()
-                                .and_then(|n| match n.gateway {
-                                    Some(IpAddr::V4(ip)) => Some(ip),
-                                    _ => None,
-                                })
-                                .unwrap_or(router_id),
-                            _ => router_id,
-                        },
-                    };
-                    attrs.push(PathAttribute::NextHop(gw));
-                    UpdateMessage {
-                        withdrawn_routes: Vec::new(),
-                        withdrawn_path_ids: Vec::new(),
-                        attributes: attrs,
-                        nlri: vec![v4],
-                        nlri_path_ids: Vec::new(),
-                    }
-                }
-                NetAddr::V6(_) => {
-                    let gw = orig_bgp_nh
-                        .filter(|ip| ip.is_ipv6())
-                        .or_else(|| match &r.attrs.dest {
-                            RouteDest::Unicast(nhs) => nhs.first().and_then(|n| n.gateway),
-                            _ => None,
-                        })
-                        .unwrap_or(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
-                    attrs.push(PathAttribute::MpReachNlri {
-                        afi: AFI_IPV6,
-                        safi: SAFI_UNICAST,
-                        nexthop: gw,
-                        nexthop_ll: None,
-                        nlri: vec![prefix],
-                        path_ids: Vec::new(),
-                    });
-                    UpdateMessage {
-                        withdrawn_routes: Vec::new(),
-                        withdrawn_path_ids: Vec::new(),
-                        attributes: attrs,
-                        nlri: Vec::new(),
-                        nlri_path_ids: Vec::new(),
-                    }
-                }
-            }
-        }
-        None => {
-            match prefix {
-                NetAddr::V4(v4) => UpdateMessage {
-                    withdrawn_routes: vec![v4],
-                    withdrawn_path_ids: Vec::new(),
-                    attributes: Vec::new(),
-                    nlri: Vec::new(),
-                    nlri_path_ids: Vec::new(),
-                },
-                NetAddr::V6(_) => UpdateMessage {
-                    withdrawn_routes: Vec::new(),
-                    withdrawn_path_ids: Vec::new(),
-                    attributes: vec![PathAttribute::MpUnreachNlri {
-                        afi: AFI_IPV6,
-                        safi: SAFI_UNICAST,
-                        withdrawn: vec![prefix],
-                        path_ids: Vec::new(),
-                    }],
-                    nlri: Vec::new(),
-                    nlri_path_ids: Vec::new(),
-                },
-            }
-        }
-    }
 }
 
 /// The Loc-RIB of one table, which RFC 9069 reports like a peer of its own.
@@ -602,7 +452,7 @@ impl LocRib {
     }
 
     fn route_monitoring(&self, prefix: NetAddr) -> Option<Vec<u8>> {
-        let update = build_update(self.router_id, prefix, self.routes.get(&prefix));
+        let update = update_for(self.router_id, prefix, None, self.routes.get(&prefix));
         let update = encode_message(&BgpMessage::Update(update), true).ok()?;
         Some(self.message(BMP_TYPE_ROUTE_MONITORING, &update))
     }
@@ -616,6 +466,11 @@ impl LocRib {
             write_bmp_timeout(stream, &frame).await?;
         }
         Ok(())
+    }
+
+    fn statistics(&self) -> Vec<u8> {
+        let body = sessions::table_statistics(self.family, self.routes.len());
+        self.message(BMP_TYPE_STATISTICS, &body)
     }
 
     fn record(&mut self, prefix: NetAddr, best: Option<&RouteEntry>) {
@@ -644,6 +499,12 @@ pub struct BmpConfig {
     pub local_as: Option<u32>,
     /// Also report the best routes of `table`, whatever their source, as a Loc-RIB (RFC 9069).
     pub loc_rib: bool,
+    /// Also report what neighbors send, before the import filter.
+    pub adj_rib_in: bool,
+    /// Also report what they get (RFC 8671).
+    pub adj_rib_out: bool,
+    /// How often to report statistics
+    pub statistics_interval: Option<Duration>,
 }
 
 pub struct BmpProtocol {
@@ -770,6 +631,19 @@ impl Protocol for BmpProtocol {
             // - Route withdrawals for an already-down peer NEVER synthesize a fake Peer Up or
             //   redundant withdraw (RFC 7854 §4.9: Peer Down already invalidates all peer routes).
             // - Broadcast lag triggers a full snapshot diff resync so no Up/Down is ever lost.
+            // Before the sessions are listed, so that none is missed.
+            let mut watched = (self.cfg.adj_rib_in || self.cfg.adj_rib_out).then(|| {
+                ctx.bgp_sessions.watchers.watch(WatchRequest {
+                    table: self.cfg.table.clone(),
+                    received: self.cfg.adj_rib_in,
+                    sent: self.cfg.adj_rib_out,
+                })
+            });
+            let mut statistics = self.cfg.statistics_interval.map(|every| {
+                let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                timer
+            });
             let (active_sessions, mut bgp_sess_rx) = ctx.bgp_sessions.snapshot_and_subscribe();
             let mut announced_peers: HashMap<(IpAddr, Ipv4Addr), u32> = HashMap::new();
             let mut replay_peer_families: HashMap<(IpAddr, Ipv4Addr, u32), HashSet<AddrFamily>> =
@@ -1093,7 +967,81 @@ impl Protocol for BmpProtocol {
             }
 
             loop {
+                // What sessions have told, or that it is time for statistics
+                let from_sessions = async {
+                    let next_update = async {
+                        match &mut watched {
+                            Some(watched) => watched.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    let next_report = async {
+                        match &mut statistics {
+                            Some(timer) => timer.tick().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::select! {
+                        update = next_update => Some(update),
+                        _ = next_report => None,
+                    }
+                };
                 tokio::select! {
+                    news = from_sessions => {
+                        // The collector has to know the session first.
+                        if !drain_session_events(
+                            ctx.router_id,
+                            local_as,
+                            &ctx,
+                            &mut stream,
+                            &mut announced_peers,
+                            &current_routes,
+                            &mut sent_events,
+                            &mut bgp_sess_rx,
+                        )
+                        .await
+                        {
+                            warn!(protocol = %self.cfg.name, "BMP session drain write failed, reconnecting");
+                            break;
+                        }
+                        let is_known = |info: &BgpSessionInfo| {
+                            announced_peers.contains_key(&(info.peer_addr, info.peer_bgp_id))
+                        };
+                        let mut frames = Vec::new();
+                        match news {
+                            Some(None) => {
+                                warn!(protocol = %self.cfg.name, "BMP collector is too slow, starting again");
+                                break;
+                            }
+                            Some(Some(mut update)) => loop {
+                                let WatchedUpdate { proto_name, session, .. } = &update;
+                                let info = ctx.bgp_sessions.get(proto_name);
+                                if let Some(info) = info.filter(|i| i.session == *session && is_known(i)) {
+                                    frames.extend(sessions::route_monitoring(&info, &update));
+                                    sent_events += 1;
+                                }
+                                if frames.len() > MAX_WRITE {
+                                    break;
+                                }
+                                match watched.as_mut().and_then(|w| w.try_recv()) {
+                                    Some(next) => update = next,
+                                    None => break,
+                                }
+                            },
+                            None => {
+                                for info in ctx.bgp_sessions.snapshot_and_subscribe().0 {
+                                    if is_known(&info) {
+                                        frames.extend(sessions::session_statistics(&info, &info.families));
+                                    }
+                                }
+                                frames.extend(loc_rib.iter().flat_map(LocRib::statistics));
+                            }
+                        }
+                        if let Err(err) = write_bmp_timeout(&mut stream, &frames).await {
+                            warn!(protocol = %self.cfg.name, error = %err, "BMP write failed, reconnecting");
+                            break;
+                        }
+                    }
                     _ = ctx.cancel.cancelled() => {
                         let _ = drain_session_events(
                             ctx.router_id,
@@ -1320,7 +1268,7 @@ mod tests {
     use super::*;
     use iris_core::IrisDaemon;
     use iris_sys::memory::MemoryKernelBackend;
-    use iris_types::{AddrFamily, RouteAttrs, RouteSource, RouteSourceId};
+    use iris_types::{AddrFamily, RouteAttrs, RouteDest, RouteSource, RouteSourceId};
     use std::str::FromStr;
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
@@ -1371,6 +1319,9 @@ mod tests {
             sys_name: "iris-test".into(),
             local_as: Some(65000),
             loc_rib: false,
+            adj_rib_in: false,
+            adj_rib_out: false,
+            statistics_interval: None,
         });
         daemon.spawn_protocol(Box::new(bmp)).await.unwrap();
 
@@ -1445,6 +1396,9 @@ mod tests {
                 sys_name: "iris".into(),
                 local_as: Some(65001),
                 loc_rib: true,
+                adj_rib_in: false,
+                adj_rib_out: false,
+                statistics_interval: None,
             })))
             .await
             .unwrap();
@@ -1573,6 +1527,9 @@ mod tests {
             sys_name: "iris-rev30".into(),
             local_as: Some(65001),
             loc_rib: false,
+            adj_rib_in: false,
+            adj_rib_out: false,
+            statistics_interval: None,
         });
         daemon.spawn_protocol(Box::new(bmp)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1664,6 +1621,9 @@ mod tests {
             sys_name: "iris-rev32".into(),
             local_as: Some(65001),
             loc_rib: false,
+            adj_rib_in: false,
+            adj_rib_out: false,
+            statistics_interval: None,
         });
         daemon.spawn_protocol(Box::new(bmp)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1691,6 +1651,10 @@ mod tests {
 
         // 1. Real session Up (local_port = 41234)
         daemon.bgp_sessions().report_up(BgpSessionInfo {
+            session: 0,
+            counts: Arc::default(),
+            families: Vec::new(),
+            labels: Vec::new(),
             proto_name: "bgp_peer10".into(),
             local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             local_port: 41234,
@@ -1732,6 +1696,10 @@ mod tests {
 
         // 4. Peer reconnects with new ephemeral port (local_port = 45678)
         daemon.bgp_sessions().report_up(BgpSessionInfo {
+            session: 0,
+            counts: Arc::default(),
+            families: Vec::new(),
+            labels: Vec::new(),
             proto_name: "bgp_peer10".into(),
             local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             local_port: 45678,
@@ -1815,6 +1783,9 @@ mod tests {
             sys_name: "iris-rev36".into(),
             local_as: Some(65001),
             loc_rib: false,
+            adj_rib_in: false,
+            adj_rib_out: false,
+            statistics_interval: None,
         });
         daemon.spawn_protocol(Box::new(bmp)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1842,6 +1813,10 @@ mod tests {
 
         // 1. Peer comes Up and installs 2 BGP routes
         daemon.bgp_sessions().report_up(BgpSessionInfo {
+            session: 0,
+            counts: Arc::default(),
+            families: Vec::new(),
+            labels: Vec::new(),
             proto_name: "bgp_gr_peer".into(),
             local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             local_port: 41111,
@@ -1883,6 +1858,10 @@ mod tests {
 
         // 3. Peer reconnects (same routes re-advertised -> RIB emits NO RouteChanged event)
         daemon.bgp_sessions().report_up(BgpSessionInfo {
+            session: 0,
+            counts: Arc::default(),
+            families: Vec::new(),
+            labels: Vec::new(),
             proto_name: "bgp_gr_peer".into(),
             local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
             local_port: 42222,
@@ -1972,6 +1951,10 @@ mod tests {
                 )
                 .unwrap();
                 ctx.bgp_sessions.report_up(BgpSessionInfo {
+                    session: 0,
+                    counts: Arc::default(),
+                    families: Vec::new(),
+                    labels: Vec::new(),
                     proto_name: self.name.clone(),
                     local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
                     local_port: 40000,
@@ -2035,6 +2018,9 @@ mod tests {
                 sys_name: "iris-rev39".into(),
                 local_as: Some(65001),
                 loc_rib: false,
+                adj_rib_in: false,
+                adj_rib_out: false,
+                statistics_interval: None,
             })))
             .await
             .unwrap();

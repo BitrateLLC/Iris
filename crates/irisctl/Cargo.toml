@@ -10,7 +10,10 @@ path = "src/main.rs"
 
 [dependencies]
 iris-types.workspace = true
+iris-core.workspace = true
 iris-rpc.workspace = true
+iris-mgmt.workspace = true
 clap.workspace = true
 tokio.workspace = true
+serde_json.workspace = true
 anyhow.workspace = true

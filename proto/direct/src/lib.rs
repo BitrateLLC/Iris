@@ -55,7 +55,7 @@ impl DirectProtocol {
     }
 
     fn iface_allowed(&self, ifname: &str) -> bool {
-        if self.exclude.iter().any(|pat| wildcard_match(pat, ifname)) {
+        if self.exclude.iter().any(|pat| iris_types::interface_matches(pat, ifname)) {
             return false;
         }
         if self.interfaces.is_empty() {
@@ -64,11 +64,11 @@ impl DirectProtocol {
         }
         self.interfaces
             .iter()
-            .any(|pat| wildcard_match(pat, ifname))
+            .any(|pat| iris_types::interface_matches(pat, ifname))
     }
 
     async fn scan_interfaces(&self, ctx: &ProtocolContext) -> anyhow::Result<usize> {
-        let ifaces = ctx.kernel.list_interfaces().await?;
+        let ifaces = ctx.list_interfaces().await?;
         ctx.channel.begin_refresh().await?;
 
         let mut count = 0usize;
@@ -99,7 +99,7 @@ impl DirectProtocol {
                 );
                 let local_ip = match addr {
                     iris_types::NetAddr::V4(v4) => std::net::IpAddr::V4(v4.addr()),
-                    iris_types::NetAddr::V6(v6) => std::net::IpAddr::V6(v6.addr()),
+                    iris_types::NetAddr::V6(v6) | iris_types::NetAddr::V6From(v6, _) => std::net::IpAddr::V6(v6.addr()),
                 };
                 // REV-17: Only mark `from = Some(local_ip)` for OUR OWN local interface addresses,
                 // NOT for P2P peer addresses (`iface.peer_addrs`), so HostCache accepts P2P peers as next-hops!
@@ -120,36 +120,6 @@ impl DirectProtocol {
         ctx.channel.end_refresh().await?;
         Ok(count)
     }
-}
-
-/// Full `*` glob matcher supporting arbitrary wildcards anywhere in the pattern (e.g. `eth*.*`, `*wg*`).
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx: usize = 0;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(s) = star_idx {
-            pi = s + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-    pi == p.len()
 }
 
 #[async_trait]
@@ -281,7 +251,7 @@ mod tests {
                 mtu: 65536,
                 carrier: true,
                 addrs: vec![NetAddr::from_str("127.0.0.1/8").unwrap()],
-                peer_addrs: Vec::new(),
+                ..Default::default()
             },
             InterfaceInfo {
                 index: 2,
@@ -293,7 +263,7 @@ mod tests {
                     NetAddr::from_str("10.0.1.5/24").unwrap(),
                     NetAddr::from_str("2001:db8::5/64").unwrap(),
                 ],
-                peer_addrs: Vec::new(),
+                ..Default::default()
             },
             InterfaceInfo {
                 index: 3,
@@ -302,7 +272,7 @@ mod tests {
                 mtu: 1500,
                 carrier: true,
                 addrs: vec![NetAddr::from_str("10.0.2.5/24").unwrap()],
-                peer_addrs: Vec::new(),
+                ..Default::default()
             },
         ]));
 

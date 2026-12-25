@@ -5,17 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+iris-auth.workspace = true
 iris-types.workspace = true
 iris-filter.workspace = true
 iris-rib.workspace = true
 iris-core.workspace = true
+iris-sys.workspace = true
 ipnet.workspace = true
 socket2.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-iris-sys.workspace = true

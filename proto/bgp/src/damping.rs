@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use iris_core::{DampedRoute, DampingSource, DampingState};
-use iris_types::{DampingConfig, NetAddr};
+use iris_types::{AddrFamily, DampingConfig, NetAddr};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -51,6 +51,10 @@ pub(crate) struct Damper {
 }
 
 impl Damper {
+    pub(crate) fn config(&self) -> Option<DampingConfig> {
+        self.state.lock().expect("damper lock poisoned").cfg
+    }
+
     /// Without a configuration, it ignores all flaps until it gets one.
     pub(crate) fn new(protocol: &str, cfg: Option<DampingConfig>) -> Self {
         Self {
@@ -103,6 +107,16 @@ impl Damper {
     }
 
     /// The number of suppressed paths for `irisctl show protocols`.
+    /// How many routes of an address family are not used.
+    pub(crate) fn suppressed(&self, family: AddrFamily) -> usize {
+        let state = self.state();
+        if state.cfg.is_none_or(|cfg| cfg.monitor_only) {
+            return 0;
+        }
+        let paths = state.suppressed.iter();
+        paths.filter(|(_, (prefix, _))| prefix.family() == family).count()
+    }
+
     pub(crate) fn summary(&self) -> String {
         let state = self.state();
         let count = state.suppressed.len();

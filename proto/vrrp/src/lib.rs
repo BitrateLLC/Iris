@@ -18,7 +18,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_rib::ChannelConfig;
 use iris_sys::VirtualLink;
-use iris_types::{InterfaceInfo, NetAddr, ProtoClass, VIRTUAL_LINK_V4, VIRTUAL_LINK_V6};
+use iris_types::{InterfaceInfo, NetAddr, ProtoClass, virtual_link_name};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, error, info, warn};
@@ -128,7 +128,7 @@ impl VrrpProtocol {
         let addrs = || {
             iface.addrs.iter().map(|net| match net {
                 NetAddr::V4(n) => IpAddr::V4(n.addr()),
-                NetAddr::V6(n) => IpAddr::V6(n.addr()),
+                NetAddr::V6(n) | NetAddr::V6From(n, _) => IpAddr::V6(n.addr()),
             })
         };
         if let Some(addr) = addrs().find(|a| self.cfg.addresses.contains(a)) {
@@ -149,13 +149,8 @@ impl VrrpProtocol {
     }
 
     fn virtual_link(&self, ifindex: u32) -> VirtualLink {
-        let prefix = if self.is_ipv6() {
-            VIRTUAL_LINK_V6
-        } else {
-            VIRTUAL_LINK_V4
-        };
         VirtualLink {
-            name: format!("{prefix}{ifindex:x}-{}", self.cfg.vrid),
+            name: virtual_link_name(ifindex, self.cfg.vrid, self.is_ipv6()),
             parent: self.cfg.interface.clone(),
             parent_index: ifindex,
             mac: packet::virtual_mac(self.cfg.vrid, self.is_ipv6()),

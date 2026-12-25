@@ -1,0 +1,381 @@
+//! Flow specifications (RFC 8955, RFC 8956) in a session. Rules from a neighbor are checked with
+//! RFC 9117 before anything happens to packets because of them.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Duration;
+
+use ipnet::IpNet;
+use iris_core::FlowTable;
+use iris_rib::{RoutingTableHandle, TableChangeEvent};
+use iris_types::{
+    AsPathSegment, ExtAttrKey, ExtAttrValue, FlowRule, NetAddr, RouteAttrs, RouteEntry,
+    RouteSource, RouteSourceId, as_path_first_as,
+};
+use tokio::sync::{broadcast, watch};
+use tokio::time::{Instant, sleep_until};
+use tracing::debug;
+
+use crate::packet::{
+    AFI_IPV4, AFI_IPV6, BgpMessage, PathAttribute, RR_SUBTYPE_BORR, RR_SUBTYPE_EORR,
+    SAFI_FLOW_SPEC, UpdateMessage,
+};
+
+/// How many bytes of withdrawn rules go into one message.
+const WITHDRAWN_BYTES: usize = 2048;
+
+/// How long to wait for more changes of unicast routes before looking at the rules again
+const SETTLE: Duration = Duration::from_secs(1);
+
+/// The routes that the rules of an address family are compared with
+struct Unicast {
+    table: RoutingTableHandle,
+    changes: broadcast::Receiver<TableChangeEvent>,
+}
+
+/// The part of a session for rules. What the neighbor said is gone together with it.
+pub(crate) struct FlowSession {
+    table: FlowTable,
+    protocol: String,
+    /// For IPv4 and IPv6: whether the neighbor takes part
+    families: [bool; 2],
+    /// Whether the neighbor's rules are checked, and with which routes
+    checked: bool,
+    unicast: [Option<Unicast>; 2],
+    changes: watch::Receiver<()>,
+    /// From the neighbor
+    learned: BTreeMap<FlowRule, RouteEntry>,
+    /// Those to check again, and when
+    doubtful: BTreeSet<FlowRule>,
+    check_at: Option<Instant>,
+    /// What the neighbor has. `None`: it needs the attributes again.
+    sent: BTreeMap<FlowRule, Option<Vec<PathAttribute>>>,
+    /// Rules to announce with their attributes, or to withdraw
+    queue: VecDeque<(FlowRule, Option<Vec<PathAttribute>>)>,
+    /// For when the queue is empty
+    finally: Vec<BgpMessage>,
+}
+
+/// What there is to do for a [`FlowSession`]
+pub(crate) enum FlowEvent {
+    /// [`FlowSession::compare`]
+    Changed,
+    /// [`FlowSession::check_again`]
+    Doubtful,
+}
+
+fn afi(v6: bool) -> u16 {
+    if v6 { AFI_IPV6 } else { AFI_IPV4 }
+}
+
+fn withdrawal(v6: bool, rules: Vec<FlowRule>) -> BgpMessage {
+    BgpMessage::Update(UpdateMessage {
+        attributes: vec![PathAttribute::FlowUnreach { v6, rules }],
+        ..Default::default()
+    })
+}
+
+fn refresh_marker(v6: bool, subtype: u8) -> BgpMessage {
+    BgpMessage::RouteRefresh {
+        afi: afi(v6),
+        subtype,
+        safi: SAFI_FLOW_SPEC,
+    }
+}
+
+/// The next change that can matter; waits forever if there are no routes to look at.
+async fn next_change(unicast: &mut Option<Unicast>) -> Option<TableChangeEvent> {
+    let Some(unicast) = unicast else {
+        return std::future::pending().await;
+    };
+    match unicast.changes.recv().await {
+        Ok(event) => Some(event),
+        // Too many at once: all rules are in doubt.
+        Err(broadcast::error::RecvError::Lagged(_)) => None,
+        Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+    }
+}
+
+impl FlowSession {
+    /// `tables`: the unicast routes of both families, `None` for one that the neighbor does not
+    /// want rules for. The caller has to [compare](Self::compare) next.
+    pub fn new(
+        table: FlowTable,
+        protocol: &str,
+        checked: bool,
+        tables: [Option<RoutingTableHandle>; 2],
+    ) -> Self {
+        let families = [tables[0].is_some(), tables[1].is_some()];
+        let ends = [false, true]
+            .into_iter()
+            .filter(|v6| families[usize::from(*v6)]);
+        Self {
+            changes: table.subscribe(),
+            table,
+            protocol: protocol.into(),
+            families,
+            checked,
+            finally: ends.map(|v6| withdrawal(v6, Vec::new())).collect(),
+            unicast: tables.map(|table| {
+                let table = table.filter(|_| checked)?;
+                let changes = table.subscribe_changes();
+                Some(Unicast { table, changes })
+            }),
+            learned: BTreeMap::new(),
+            doubtful: BTreeSet::new(),
+            check_at: None,
+            sent: BTreeMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn takes(&self, v6: bool) -> bool {
+        self.families[usize::from(v6)]
+    }
+
+    /// Queues what the neighbor does not know yet. `attributes` makes those of a route, or returns
+    /// `None` if the neighbor must not get it.
+    pub fn compare(&mut self, attributes: impl Fn(&RouteEntry) -> Option<Vec<PathAttribute>>) {
+        let best = self.table.best().into_iter();
+        let best = best.filter(|(rule, _)| self.takes(rule.is_v6()));
+        let wanted: BTreeMap<_, _> = best
+            .filter_map(|(rule, route)| Some((rule, attributes(&route)?)))
+            .collect();
+        let gone = self.sent.keys().filter(|rule| !wanted.contains_key(*rule));
+        self.queue = gone.map(|rule| (rule.clone(), None)).collect();
+        for (rule, attributes) in wanted {
+            if self.sent.get(&rule).and_then(Option::as_ref) != Some(&attributes) {
+                self.queue.push_back((rule, Some(attributes)));
+            }
+        }
+    }
+
+    /// Waits for something to do.
+    pub async fn event(&mut self) -> FlowEvent {
+        loop {
+            let [v4, v6] = &mut self.unicast;
+            let check_at = self.check_at;
+            let event = tokio::select! {
+                changed = self.changes.changed() => match changed {
+                    Ok(()) => return FlowEvent::Changed,
+                    Err(_) => std::future::pending().await,
+                },
+                () = sleep_until(check_at.unwrap_or_else(Instant::now)), if check_at.is_some() => {
+                    return FlowEvent::Doubtful;
+                }
+                event = next_change(v4) => event,
+                event = next_change(v6) => event,
+            };
+            let overlaps = |rule: &FlowRule| {
+                let Some(event) = &event else { return true };
+                match (rule.destination(), event.prefix) {
+                    (Some(IpNet::V4(a)), NetAddr::V4(b)) => a.contains(&b) || b.contains(&a),
+                    (Some(IpNet::V6(a)), NetAddr::V6(b)) => a.contains(&b) || b.contains(&a),
+                    _ => false,
+                }
+            };
+            let affected = self.learned.keys().filter(|rule| overlaps(rule));
+            self.doubtful.extend(affected.cloned());
+            if !self.doubtful.is_empty() && check_at.is_none() {
+                self.check_at = Some(Instant::now() + SETTLE);
+            }
+        }
+    }
+
+    /// Starts to send everything again. Returns the message that has to come first.
+    pub fn resend(&mut self, v6: bool, enhanced: bool) -> Option<BgpMessage> {
+        let known = self.sent.iter_mut().filter(|(rule, _)| rule.is_v6() == v6);
+        known.for_each(|(_, attributes)| *attributes = None);
+        if !enhanced || !self.takes(v6) {
+            return None;
+        }
+        self.finally.push(refresh_marker(v6, RR_SUBTYPE_EORR));
+        Some(refresh_marker(v6, RR_SUBTYPE_BORR))
+    }
+
+    pub fn next_message(&mut self) -> Option<BgpMessage> {
+        let Some((rule, attributes)) = self.queue.pop_front() else {
+            return (!self.finally.is_empty()).then(|| self.finally.remove(0));
+        };
+        let v6 = rule.is_v6();
+        let Some(attributes) = attributes else {
+            let mut size = rule.nlri().len();
+            let mut withdrawn = vec![rule];
+            while size < WITHDRAWN_BYTES
+                && let Some((rule, _)) = self
+                    .queue
+                    .pop_front_if(|(rule, a)| a.is_none() && rule.is_v6() == v6)
+            {
+                size += rule.nlri().len();
+                withdrawn.push(rule);
+            }
+            for rule in &withdrawn {
+                self.sent.remove(rule);
+            }
+            return Some(withdrawal(v6, withdrawn));
+        };
+        let mut update = UpdateMessage::default();
+        update.attributes.push(PathAttribute::FlowReach {
+            v6,
+            rules: vec![rule.clone()],
+        });
+        update.attributes.extend(attributes.iter().cloned());
+        self.sent.insert(rule, Some(attributes));
+        Some(BgpMessage::Update(update))
+    }
+
+    /// Takes rules from the neighbor. Without attributes, it must not announce them.
+    pub async fn receive(
+        &mut self,
+        announced: Vec<FlowRule>,
+        withdrawn: Vec<FlowRule>,
+        attrs: Option<RouteAttrs>,
+    ) {
+        for rule in withdrawn {
+            self.forget(&rule);
+        }
+        let attrs = attrs.map(std::sync::Arc::new);
+        for rule in announced {
+            if !self.takes(rule.is_v6()) {
+                continue;
+            }
+            let Some(attrs) = attrs.clone() else {
+                self.forget(&rule);
+                continue;
+            };
+            let net: NetAddr = match rule.is_v6() {
+                false => IpAddr::V4(Ipv4Addr::UNSPECIFIED).into(),
+                true => IpAddr::V6(Ipv6Addr::UNSPECIFIED).into(),
+            };
+            let source = RouteSourceId::new(self.protocol.clone(), 0);
+            let route = RouteEntry::new(net, source, attrs);
+            self.learned.insert(rule.clone(), route.clone());
+            let is_feasible = self.is_feasible(&rule, &route).await;
+            self.table.update(rule, route, is_feasible);
+        }
+    }
+
+    fn forget(&mut self, rule: &FlowRule) {
+        self.learned.remove(rule);
+        self.doubtful.remove(rule);
+        self.table.withdraw(rule, &self.protocol);
+    }
+
+    /// Checks the rules that changed unicast routes may matter for.
+    pub async fn check_again(&mut self) {
+        self.check_at = None;
+        for rule in std::mem::take(&mut self.doubtful) {
+            if let Some(route) = self.learned.get(&rule) {
+                let is_feasible = self.is_feasible(&rule, route).await;
+                self.table.set_feasible(&rule, &self.protocol, is_feasible);
+            }
+        }
+    }
+
+    /// Whether the neighbor may decide about these packets (RFC 8955 6, RFC 9117 4): only who
+    /// gets them anyway may ask for something else to happen to them.
+    async fn is_feasible(&self, rule: &FlowRule, route: &RouteEntry) -> bool {
+        if !self.checked {
+            return true;
+        }
+        let Some(destination) = rule.destination() else {
+            return false;
+        };
+        let path = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+            Some(ExtAttrValue::AsPath(path)) => &path[..],
+            _ => &[],
+        };
+        if path.iter().all(AsPathSegment::is_confed) {
+            // From our own network
+            return true;
+        }
+        let Some(unicast) = &self.unicast[usize::from(rule.is_v6())] else {
+            return false;
+        };
+        let Some(best) = best_match(&unicast.table, destination).await else {
+            return false;
+        };
+        if best.attrs.source != RouteSource::Bgp || originator(&best) != originator(route) {
+            return false;
+        }
+        let is_external = matches!(
+            route.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
+            Some(ExtAttrValue::Bool(true))
+        );
+        if is_external && as_path_first_as(path) != first_as(&best) {
+            debug!(protocol = %self.protocol, %rule, "the AS path of a flow rule starts elsewhere");
+            return false;
+        }
+        // Nobody else may have announced a part of the network.
+        let mut inside = unicast.table.walk(Some(NetAddr::from(destination)));
+        while let Ok(Some(page)) = inside.next().await {
+            let mut routes = page.iter().flat_map(|p| &p.routes);
+            if routes.any(|r| {
+                r.is_valid()
+                    && r.attrs.source == RouteSource::Bgp
+                    && NetAddr::from(destination) != r.prefix
+                    && peer_as(r) != peer_as(&best)
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Drop for FlowSession {
+    fn drop(&mut self) {
+        self.table.release_all(&self.protocol);
+    }
+}
+
+/// The best route to the longest prefix that covers all of a network
+async fn best_match(table: &RoutingTableHandle, net: IpNet) -> Option<RouteEntry> {
+    let covers = |route: &RouteEntry| match (route.prefix, net) {
+        (NetAddr::V4(a), IpNet::V4(b)) => a.contains(&b),
+        (NetAddr::V6(a), IpNet::V6(b)) => a.contains(&b),
+        _ => false,
+    };
+    if let Some(route) = table.lookup_lpm(net.network()).await.ok()?
+        && covers(&route)
+    {
+        return Some(route);
+    }
+    // There is a longer one.
+    let mut net = Some(net);
+    while let Some(candidate) = net {
+        let found = table.query_routes(Some(candidate.into())).await.ok()?;
+        let routes = found.into_iter().flat_map(|p| p.routes);
+        if let Some(best) = routes.into_iter().find(RouteEntry::is_valid) {
+            return Some(best);
+        }
+        net = candidate.supernet();
+    }
+    None
+}
+
+fn originator(route: &RouteEntry) -> Option<IpAddr> {
+    match route.attrs.ext_attrs.get(&ExtAttrKey::BgpOriginatorId) {
+        Some(ExtAttrValue::Ipv4(id)) => Some((*id).into()),
+        _ => route.attrs.from,
+    }
+}
+
+fn first_as(route: &RouteEntry) -> Option<u32> {
+    match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+        Some(ExtAttrValue::AsPath(path)) => as_path_first_as(path),
+        _ => None,
+    }
+}
+
+fn peer_as(route: &RouteEntry) -> Option<u32> {
+    let is_external = matches!(
+        route.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
+        Some(ExtAttrValue::Bool(true))
+    );
+    match route.attrs.ext_attrs.get(&ExtAttrKey::BgpPeerAs) {
+        Some(ExtAttrValue::U32(asn)) if is_external => Some(*asn),
+        // The neighbor of our network that it came from
+        _ => first_as(route),
+    }
+}

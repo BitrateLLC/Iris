@@ -1,0 +1,18 @@
+[package]
+name = "iris-l3vpn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-sys.workspace = true
+iris-types.workspace = true
+iris-rib.workspace = true
+iris-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

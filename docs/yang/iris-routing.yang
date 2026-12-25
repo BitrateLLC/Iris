@@ -1,0 +1,185 @@
+module iris-routing {
+  yang-version 1.1;
+  namespace "https://github.com/BitrateLLC/Iris/yang/iris-routing";
+  prefix iris;
+
+  import ietf-inet-types {
+    prefix inet;
+  }
+  import ietf-routing {
+    prefix rt;
+  }
+
+  organization
+    "The Iris project";
+  contact
+    "https://github.com/BitrateLLC/Iris";
+  description
+    "What `irisctl show yang` shows beyond the modules of RFC 8349 and RFC 9647.";
+
+  revision 2026-12-24 {
+    description
+      "The first version.";
+  }
+
+  identity kernel {
+    base rt:routing-protocol;
+    description
+      "Routes of the operating system that Iris did not make.";
+  }
+  identity pipe {
+    base rt:routing-protocol;
+    description
+      "Copies routes between routing tables.";
+  }
+  identity bgp {
+    base rt:routing-protocol;
+    description
+      "BGP.";
+  }
+  identity rpki {
+    base rt:control-plane-protocol;
+    description
+      "RPKI to Router.";
+  }
+  identity mrt {
+    base rt:control-plane-protocol;
+    description
+      "Writes MRT files.";
+  }
+  identity bmp {
+    base rt:control-plane-protocol;
+    description
+      "BMP.";
+  }
+  identity aggregate {
+    base rt:routing-protocol;
+    description
+      "Announces aggregates of other routes.";
+  }
+  identity vrrp {
+    base rt:control-plane-protocol;
+    description
+      "VRRP.";
+  }
+  identity radv {
+    base rt:control-plane-protocol;
+    description
+      "IPv6 router advertisements.";
+  }
+
+  identity flowspec {
+    base rt:control-plane-protocol;
+    description
+      "Flow specifications: rules for packets.";
+  }
+  identity l3vpn {
+    base rt:control-plane-protocol;
+    description "VPNs of BGP";
+  }
+  identity evpn {
+    base rt:control-plane-protocol;
+    description "Ethernet VPNs";
+  }
+  identity sr-policy {
+    base rt:control-plane-protocol;
+    description "Segment routing policies";
+  }
+  identity rsvp {
+    base rt:control-plane-protocol;
+    description "RSVP-TE";
+  }
+  identity pcep {
+    base rt:control-plane-protocol;
+    description "Path computation";
+  }
+  identity rip {
+    base rt:control-plane-protocol;
+    description "RIP and RIPng";
+  }
+  identity isis {
+    base rt:control-plane-protocol;
+    description "IS-IS";
+  }
+  identity pim {
+    base rt:control-plane-protocol;
+    description "PIM, IGMP and MLD";
+  }
+  identity msdp {
+    base rt:control-plane-protocol;
+    description "MSDP";
+  }
+  identity nhrp {
+    base rt:control-plane-protocol;
+    description "NHRP";
+  }
+  identity rift {
+    base rt:control-plane-protocol;
+    description "RIFT";
+  }
+  identity ldp {
+    base rt:control-plane-protocol;
+    description
+      "LDP.";
+  }
+  identity device {
+    base rt:control-plane-protocol;
+    description
+      "Watches the network interfaces.";
+  }
+
+  grouping next-hop {
+    description
+      "What a next hop may have beyond RFC 8349.";
+    leaf gateway {
+      type inet:ipv6-address;
+      description
+        "The next hop of an IPv4 route, if that is an IPv6 address.";
+    }
+    leaf-list label {
+      type uint32 {
+        range "0..1048575";
+      }
+      ordered-by user;
+      description
+        "The MPLS labels that packets get, the outermost first.";
+    }
+    leaf-list segment {
+      type inet:ipv6-address;
+      ordered-by user;
+      description
+        "The SRv6 segments that packets travel along.";
+    }
+  }
+
+  augment "/rt:routing/rt:ribs/rt:rib/rt:routes/rt:route" {
+    description
+      "What Iris knows about routes beyond RFC 8349.";
+    leaf protocol-name {
+      type string;
+      description
+        "The name of the protocol in the configuration.";
+    }
+    leaf preference {
+      type uint16;
+      description
+        "The preference of the route. Unlike for `route-preference`, the highest is best.";
+    }
+    leaf source-prefix {
+      type inet:ipv6-prefix;
+      description
+        "The route is only for packets from these addresses.";
+    }
+  }
+  augment "/rt:routing/rt:ribs/rt:rib/rt:routes/rt:route/rt:next-hop" {
+    description
+      "A single next hop.";
+    uses next-hop;
+  }
+  augment "/rt:routing/rt:ribs/rt:rib/rt:routes/rt:route/rt:next-hop/rt:next-hop-options/"
+        + "rt:next-hop-list/rt:next-hop-list/rt:next-hop" {
+    description
+      "One of several next hops.";
+    uses next-hop;
+  }
+}

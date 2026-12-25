@@ -3,27 +3,39 @@
 //! Supports RFC 4271 (BGP-4), RFC 4760 (MP-BGP IPv4/IPv6), RFC 6793 (4-octet ASN),
 //! RFC 2918 (Route Refresh), AS-Path loop prevention, and recursive HostCache next-hop resolution.
 
+mod adj_rib_in;
 mod damping;
 pub mod fsm;
+mod flow;
+mod overlay;
+mod link_state;
+mod listener;
+mod monitor;
 mod orf;
 pub mod packet;
+mod range;
+pub mod record;
+mod secure;
+mod srv6;
 
+pub use secure::Bgpsec;
 pub use fsm::{BgpFsmState, BgpPeerConfig, BgpProtocol};
 pub use packet::{BgpCapability, BgpCodecError, BgpMessage, BgpOrigin, PathAttribute, UpdateMessage};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_auth::TcpAuth;
     use crate::packet::{
-        AFI_IPV4, NotificationMessage, ORF_SEND, OrfChange, OrfEntry, SAFI_UNICAST, encode_message, read_message, write_message,
+        AFI_IPV4, AFI_IPV6, NotificationMessage, ORF_SEND, OrfChange, OrfEntry, SAFI_UNICAST, encode_message, read_message, write_message,
     };
     use iris_core::IrisDaemon;
     use iris_filter::AcceptAllFilter;
     use iris_rib::{ChannelConfig, RoutingTableHandle};
     use iris_sys::memory::MemoryKernelBackend;
-    use iris_types::{
+    use iris_types::{FlowField, FlowPart, FlowRule, FlowSpecMode, 
         AddrFamily, AsPathSegment, BgpRole, ExtAttrKey, ExtAttrValue, GracefulRestart, NetAddr,
-        Nexthop, RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId,
+        NextHopScope, Nexthop, RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId,
     };
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
@@ -31,6 +43,10 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::time::timeout;
+
+    mod policy;
+    mod secure;
+    mod watching;
 
     const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const LO2: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -58,6 +74,7 @@ mod tests {
             family: AddrFamily::Ipv4,
             local_as,
             peer_as,
+            peer_external: false,
             peer_addr,
             peer_interface: None,
             peer_port: port,
@@ -66,8 +83,8 @@ mod tests {
             local_addr: None,
             hold_time: 30,
             preference: 100,
-            next_hop_self: true,
-            next_hop_keep: false,
+            next_hop_self: NextHopScope::Always,
+            next_hop_keep: NextHopScope::Never,
             rs_client: false,
             enforce_first_as: false,
             igp_table: None,
@@ -75,7 +92,18 @@ mod tests {
             rr_cluster_id: None,
             graceful_restart: GracefulRestart::Off,
             gr_time: 60,
-            bfd: false,
+            long_lived_gr: GracefulRestart::Off,
+            long_lived_gr_time: 60,
+            tcp_auth: TcpAuth::None,
+            extended_messages: false,
+            link_state: false,
+            flow_spec: FlowSpecMode::Off,
+            overlays: Vec::new(),
+            confederation: None,
+            confederation_member: false,
+            aigp: None,
+            prefer_older: false,
+            bfd: None,
             rpki_reload: false,
             graceful_notification: false,
             honor_blackhole: false,
@@ -91,9 +119,19 @@ mod tests {
             extended_next_hop: false,
             local_role: None,
             allow_local_as: 0,
+            allow_as_sets: false,
+            previous_as: None,
+            bgpsec: None,
+            labels: Vec::new(),
+            send_hold_time: None,
             graceful_shutdown: false,
             graceful_shutdown_auto_lp: false,
             peer_range: None,
+            labeled: false,
+            secondary_labeled: false,
+            srv6: false,
+            srv6_sid: None,
+            secondary_srv6_sid: None,
             secondary_table: None,
             secondary_family: None,
             secondary_local_addr: None,
@@ -105,9 +143,13 @@ mod tests {
             secondary_add_path_tx: None,
             secondary_keep_filtered: None,
             secondary_import_limit: None,
+            secondary_receive_limit: None,
+            secondary_export_limit: None,
             secondary_in_filter: None,
             secondary_out_filter: None,
             import_limit: None,
+            receive_limit: None,
+            export_limit: None,
             in_filter: Arc::new(AcceptAllFilter),
             out_filter: Arc::new(AcceptAllFilter),
         }
@@ -580,7 +622,7 @@ mod tests {
         let cfg = BgpPeerConfig {
             graceful_restart: GracefulRestart::On,
             graceful_notification: true,
-            bfd: true,
+            bfd: Some(Default::default()),
             ..passive(65001, 65002, LO, port)
         };
         spawn(&d, cfg).await;
@@ -588,6 +630,7 @@ mod tests {
             vec![BgpCapability::GracefulRestart {
                 restart_time: 60,
                 notification: true,
+                restarting: false,
                 afis: vec![(AFI_IPV4, SAFI_UNICAST, true)],
             }]
         };
@@ -786,11 +829,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bgp_passive_neighbor_range_accepts_dynamic_peer() {
+    async fn a_range_serves_many_neighbors() {
         let port = free_port(LO);
         let (d1, t1) = daemon(31).await;
         let (d2, t2) = daemon(32).await;
+        let (d3, t3) = daemon(33).await;
         let pfx = inject(&t2, "static2", "192.0.2.0/24", static_attrs(200)).await;
+        let other = inject(&t3, "static3", "198.51.100.0/24", static_attrs(200)).await;
 
         // Passive route server accepting ANY peer in 127.0.0.0/8 with wildcard peer_as = 0
         spawn(
@@ -802,11 +847,124 @@ mod tests {
             },
         )
         .await;
-        spawn(&d2, peer(65123, 65000, LO, port)).await;
+        let from = |ip, cfg| BgpPeerConfig {
+            local_addr: Some(ip),
+            ..cfg
+        };
+        spawn(&d2, from(LO2, peer(65123, 65000, LO, port))).await;
+        spawn(&d3, from("127.0.0.3".parse().unwrap(), peer(65124, 65000, LO, port))).await;
 
+        // Each has a session of its own, also for the routes of the other one.
         let learned = &wait_paths(&t1, pfx, 1).await[0];
-        assert_eq!(learned.attrs.source, RouteSource::Bgp);
+        assert_eq!(learned.source.proto_name, "bgp_as0/127.0.0.2");
+        wait_paths(&t1, other, 1).await;
+        wait_paths(&t2, other, 1).await;
+        wait_paths(&t3, pfx, 1).await;
+        let names = || async {
+            let all = d1.list_protocols().await;
+            all.into_iter().map(|p| p.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names().await, ["bgp_as0", "bgp_as0/127.0.0.2", "bgp_as0/127.0.0.3"]);
 
+        d3.shutdown().await;
+        wait_paths(&t1, other, 0).await;
+        let gone = async {
+            while names().await.len() > 2 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), gone).await.unwrap();
+        d1.shutdown().await;
+        d2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn limits_leave_routes_out_or_end_the_session() {
+        use iris_rib::{ChannelLimit, LimitAction};
+        let at = |max_routes, action| Some(ChannelLimit { max_routes, action });
+        let port = free_port(LO);
+        let (d1, t1) = daemon(34).await;
+        let (d2, t2) = daemon(35).await;
+        let prefixes = ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"];
+        inject(&t2, "s0", prefixes[0], static_attrs(200)).await;
+        inject(&t2, "s1", prefixes[1], static_attrs(200)).await;
+        let count = |t: &RoutingTableHandle| {
+            let t = t.clone();
+            async move { t.query_routes(None).await.unwrap().len() }
+        };
+        let status = || async { d1.list_protocols().await.remove(0) };
+        let wait = |want: iris_core::ProtoState| async move {
+            while status().await.state != want {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        // The second and third one are left out.
+        let limited = BgpPeerConfig {
+            receive_limit: at(1, LimitAction::Block),
+            ..passive(65001, 65002, LO, port)
+        };
+        spawn(&d1, limited).await;
+        spawn(&d2, peer(65002, 65001, LO, port)).await;
+        timeout(Duration::from_secs(10), wait(iris_core::ProtoState::Up)).await.unwrap();
+        while count(&t1).await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        inject(&t2, "s2", prefixes[2], static_attrs(200)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(&t1).await, 1);
+        d1.stop_protocol("bgp_as65002").await.unwrap();
+
+        for (what, cfg) in [
+            ("import", BgpPeerConfig {
+                import_limit: at(2, LimitAction::Disable),
+                ..passive(65001, 65002, LO, port)
+            }),
+            ("receive", BgpPeerConfig {
+                receive_limit: at(2, LimitAction::Restart),
+                ..passive(65001, 65002, LO, port)
+            }),
+        ] {
+            let restarts = what == "receive";
+            spawn(&d1, cfg).await;
+            timeout(Duration::from_secs(20), wait(iris_core::ProtoState::Down)).await.unwrap();
+            let info = status().await.info;
+            assert!(info.contains(&format!("over the {what} limit")), "{info}");
+            assert_eq!(info.contains("tries again in"), restarts, "{info}");
+            assert_eq!(count(&t1).await, 0);
+            d1.stop_protocol("bgp_as65002").await.unwrap();
+        }
+        d1.shutdown().await;
+        d2.shutdown().await;
+    }
+
+    /// Without an `igp-table`, the next hops of iBGP routes are looked up in the same table.
+    #[tokio::test]
+    async fn internal_next_hops_are_resolved_by_default() {
+        let port = free_port(LO);
+        let (d1, t1) = daemon(36).await;
+        let (d2, t2) = daemon(37).await;
+        let mut attrs = static_attrs(200);
+        attrs.dest = RouteDest::Unicast(vec![Nexthop::via("10.9.0.1".parse().unwrap())]);
+        let pfx = inject(&t2, "s", "192.0.2.0/24", attrs).await;
+        spawn(&d1, passive(65001, 65001, LO, port)).await;
+        let keeps = BgpPeerConfig {
+            next_hop_self: NextHopScope::Never,
+            ..peer(65001, 65001, LO, port)
+        };
+        spawn(&d2, keeps).await;
+
+        assert_eq!(wait_paths(&t1, pfx, 1).await[0].attrs.dest, RouteDest::Unreachable);
+        let mut igp = static_attrs(200);
+        let via = Nexthop::via("192.168.7.1".parse().unwrap());
+        igp.dest = RouteDest::Unicast(vec![via.clone()]);
+        inject(&t1, "igp", "10.9.0.0/24", igp).await;
+        let resolved = async {
+            while wait_paths(&t1, pfx, 1).await[0].attrs.dest != RouteDest::Unicast(vec![via.clone()]) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(Duration::from_secs(10), resolved).await.unwrap();
         d1.shutdown().await;
         d2.shutdown().await;
     }
@@ -1860,5 +2018,567 @@ mod tests {
         );
 
         dm.shutdown().await;
+    }
+
+    fn ext(route: &RouteEntry, key: ExtAttrKey) -> Option<&ExtAttrValue> {
+        route.attrs.ext_attrs.get(&key)
+    }
+
+    #[tokio::test]
+    async fn rfc8277_the_middle_router_swaps_labels() {
+        let (port1, port2) = (free_port(LO), free_port(LO));
+        let (d1, t1) = daemon(75).await;
+        let (d2, t2) = daemon(76).await;
+        let (d3, t3) = daemon(77).await;
+        let labeled = |cfg: BgpPeerConfig| BgpPeerConfig {
+            labeled: true,
+            ..cfg
+        };
+        let pfx = inject(&t1, "s1", "203.0.113.0/24", static_attrs(200)).await;
+        spawn(&d1, labeled(passive(65101, 65102, LO, port1))).await;
+        spawn(&d2, labeled(peer(65102, 65101, LO, port1))).await;
+        spawn(&d2, labeled(passive(65102, 65103, LO, port2))).await;
+        spawn(&d3, labeled(peer(65103, 65102, LO, port2))).await;
+        let labels = |route: &RouteEntry| match &route.attrs.dest {
+            RouteDest::Unicast(hops) => hops[0].labels.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        // It ends at the first router, which wants no label (implicit null).
+        let middle = &wait_paths(&t2, pfx, 1).await[0];
+        assert_eq!(ext(middle, ExtAttrKey::BgpLabel), Some(&ExtAttrValue::U32(3)));
+        assert!(labels(middle).is_empty());
+        let last = &wait_paths(&t3, pfx, 1).await[0];
+        let table = d2.labels().await;
+        let entry = table.list().pop().unwrap();
+        assert_eq!(labels(last), [entry.label]);
+        assert_eq!(entry.hops.unwrap()[0].gateway, Some(LO));
+
+        d1.shutdown().await;
+        wait_paths(&t3, pfx, 0).await;
+        assert!(table.list().is_empty());
+        d2.shutdown().await;
+        d3.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rfc9252_packets_go_to_the_segment_of_the_next_hop() {
+        let ports: Vec<u16> = (0..3).map(|_| free_port(LO)).collect();
+        let (d1, t1) = daemon(81).await;
+        let (d2, _t2) = daemon(82).await;
+        let (d3, t3) = daemon(83).await;
+        let (d4, t4) = daemon(84).await;
+        let mut v6 = Vec::new();
+        for d in [&d2, &d3, &d4] {
+            v6.push(d.create_table("master6", AddrFamily::Ipv6).await.unwrap());
+        }
+        let segment = |address: &str| iris_types::Sid {
+            address: address.parse().unwrap(),
+            action: iris_types::SidAction::EndDt4(10),
+            next: None,
+        };
+        let with = |cfg: BgpPeerConfig, own: Option<&str>| BgpPeerConfig {
+            srv6: true,
+            srv6_sid: own.map(segment),
+            ..cfg
+        };
+        let to_client = BgpPeerConfig {
+            rr_client: true,
+            next_hop_self: NextHopScope::Never,
+            ..passive(65101, 65101, LO, ports[1])
+        };
+        // The second one reflects the route to the third, and is the next hop for the fourth.
+        let pfx = inject(&t1, "s1", "203.0.113.0/24", static_attrs(200)).await;
+        let own = Some("fc00:1::4");
+        // An address of its own, to tell the next hops apart
+        let first: IpAddr = "127.0.0.81".parse().unwrap();
+        let to_second = BgpPeerConfig {
+            local_addr: Some(first),
+            listen_addr: Some(SocketAddr::new(first, ports[0])),
+            ..passive(65101, 65101, LO, ports[0])
+        };
+        spawn(&d1, with(to_second, own)).await;
+        let from = with(peer(65101, 65101, first, ports[0]), None);
+        spawn(&d2, BgpPeerConfig { name: "up".into(), ..from }).await;
+        spawn(&d2, with(to_client, Some("fc00:2::4"))).await;
+        spawn(&d2, with(passive(65101, 65104, LO, ports[2]), Some("fc00:2::4"))).await;
+        spawn(&d3, with(peer(65101, 65101, LO, ports[1]), None)).await;
+        spawn(&d4, with(peer(65104, 65101, LO, ports[2]), None)).await;
+
+        let hop = |i: u8| Nexthop::via_dev(format!("fe80::{i}").parse().unwrap(), "e0");
+        for (table, i) in v6.iter().zip(1..) {
+            for locator in ["fc00:1::/64", "fc00:2::/64"] {
+                let mut attrs = static_attrs(200);
+                attrs.dest = RouteDest::Unicast(vec![hop(i)]);
+                inject(table, locator, locator, attrs).await;
+            }
+            // Without a route to the segment, the packets have nowhere to go.
+            if i == 1 {
+                let route = &wait_paths(&t3, pfx, 1).await[0];
+                assert_eq!(route.attrs.dest, RouteDest::Unreachable);
+            }
+        }
+        for (table, i, sid) in [(&t3, 2, "fc00:1::4"), (&t4, 3, "fc00:2::4")] {
+            let mut expected = hop(i);
+            expected.segments.push(sid.parse().unwrap());
+            let expected = RouteDest::Unicast(vec![expected]);
+            timeout(Duration::from_secs(4), async {
+                while wait_paths(table, pfx, 1).await[0].attrs.dest != expected {eprintln!("{:?}", wait_paths(table, pfx, 1).await[0].attrs);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no packets to {sid}"));
+        }
+        for d in [d1, d2, d3, d4] {
+            d.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn confederation_is_one_as_to_the_outside_and_keeps_aigp_inside() {
+        let (port1, port2) = (free_port(LO), free_port(LO));
+        let (d1, t1) = daemon(71).await;
+        let (d2, t2) = daemon(72).await;
+        let (d3, t3) = daemon(73).await;
+        let member = |cfg: BgpPeerConfig| BgpPeerConfig {
+            confederation: Some(65000),
+            confederation_member: true,
+            ..cfg
+        };
+        let mut attrs = static_attrs(200);
+        attrs.igp_metric = Some(30);
+        attrs.ext_attrs.insert(
+            ExtAttrKey::BgpLocalPref,
+            ExtAttrValue::U32(250),
+        );
+        let pfx = inject(&t1, "s1", "203.0.113.0/24", attrs).await;
+        spawn(
+            &d1,
+            BgpPeerConfig {
+                aigp: Some(iris_types::AigpMode::Originate),
+                ..member(passive(65101, 65102, LO, port1))
+            },
+        )
+        .await;
+        spawn(&d2, member(peer(65102, 65101, LO, port1))).await;
+        spawn(
+            &d2,
+            BgpPeerConfig {
+                confederation: Some(65000),
+                ..passive(65102, 65003, LO, port2)
+            },
+        )
+        .await;
+        // The outside only knows AS 65000.
+        spawn(&d3, peer(65003, 65000, LO, port2)).await;
+
+        let inside = &wait_paths(&t2, pfx, 1).await[0];
+        let path = |segs| Some(ExtAttrValue::AsPath(segs));
+        assert_eq!(
+            ext(inside, ExtAttrKey::BgpAsPath).cloned(),
+            path(vec![AsPathSegment::ConfedSequence(vec![65101])])
+        );
+        assert_eq!(ext(inside, ExtAttrKey::BgpAigp), Some(&ExtAttrValue::U64(30)));
+        assert_eq!(
+            ext(inside, ExtAttrKey::BgpLocalPref),
+            Some(&ExtAttrValue::U32(250))
+        );
+        assert_eq!(
+            ext(inside, ExtAttrKey::BgpIsEbgp),
+            Some(&ExtAttrValue::Bool(false))
+        );
+        let outside = &wait_paths(&t3, pfx, 1).await[0];
+        assert_eq!(
+            ext(outside, ExtAttrKey::BgpAsPath).cloned(),
+            path(vec![AsPathSegment::AsSequence(vec![65000])])
+        );
+        assert_eq!(ext(outside, ExtAttrKey::BgpAigp), None);
+        for d in [d1, d2, d3] {
+            d.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rfc9494_keeps_routes_as_last_resort_until_the_stale_time_ends() {
+        let port = free_port(LO);
+        let (d, table) = daemon(74).await;
+        let cfg = BgpPeerConfig {
+            graceful_restart: GracefulRestart::Aware,
+            long_lived_gr: GracefulRestart::Aware,
+            ..passive(65001, 65002, LO, port)
+        };
+        spawn(&d, cfg).await;
+        let caps = vec![
+            BgpCapability::GracefulRestart {
+                restart_time: 0,
+                notification: false,
+                restarting: false,
+                afis: vec![(AFI_IPV4, SAFI_UNICAST, true)],
+            },
+            BgpCapability::LongLivedGracefulRestart(vec![(AFI_IPV4, SAFI_UNICAST, true, 2)]),
+        ];
+        let (mut s, open) = establish_with(port, 75, caps).await;
+        assert!(open.supports_long_lived_gr());
+        let kept: ipnet::Ipv4Net = "198.51.100.0/24".parse().unwrap();
+        let dropped: ipnet::Ipv4Net = "192.0.2.0/24".parse().unwrap();
+        write_message(&mut s, &announce(kept, 1), true).await.unwrap();
+        let BgpMessage::Update(mut no_llgr) = announce(dropped, 1) else {
+            unreachable!()
+        };
+        no_llgr
+            .attributes
+            .push(PathAttribute::Communities(vec![crate::packet::COMM_NO_LLGR]));
+        write_message(&mut s, &BgpMessage::Update(no_llgr), true).await.unwrap();
+        wait_paths(&table, NetAddr::V4(kept), 1).await;
+        wait_paths(&table, NetAddr::V4(dropped), 1).await;
+        drop(s);
+
+        wait_paths(&table, NetAddr::V4(dropped), 0).await;
+        let stale = &wait_paths(&table, NetAddr::V4(kept), 1).await[0];
+        assert!(iris_rib::best_path::is_llgr_stale(stale));
+        wait_paths(&table, NetAddr::V4(kept), 0).await;
+        d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn end_of_rib_counts_along_with_link_state() {
+        let port = free_port(LO);
+        let (d, table) = daemon(78).await;
+        let cfg = BgpPeerConfig {
+            graceful_restart: GracefulRestart::Aware,
+            link_state: true,
+            ..passive(65001, 65002, LO, port)
+        };
+        spawn(&d, cfg).await;
+        let caps = || {
+            vec![
+                BgpCapability::GracefulRestart {
+                    restart_time: 60,
+                    notification: false,
+                    restarting: false,
+                    afis: vec![(AFI_IPV4, SAFI_UNICAST, true)],
+                },
+                BgpCapability::Multiprotocol { afi: AFI_IPV4, safi: SAFI_UNICAST },
+                BgpCapability::Multiprotocol {
+                    afi: crate::packet::AFI_LINK_STATE,
+                    safi: crate::packet::SAFI_LINK_STATE,
+                },
+            ]
+        };
+        let nets: [ipnet::Ipv4Net; 2] = ["198.51.100.0/24", "192.0.2.0/24"].map(|n| n.parse().unwrap());
+        let (mut s, _) = establish_with(port, 79, caps()).await;
+        for net in nets {
+            write_message(&mut s, &announce(net, 1), true).await.unwrap();
+            wait_paths(&table, NetAddr::V4(net), 1).await;
+        }
+        drop(s);
+        let (mut s, _) = establish_with(port, 79, caps()).await;
+        write_message(&mut s, &announce(nets[0], 1), true).await.unwrap();
+        let end_of_rib = BgpMessage::Update(UpdateMessage::default());
+        write_message(&mut s, &end_of_rib, true).await.unwrap();
+        wait_paths(&table, NetAddr::V4(nets[1]), 0).await;
+        wait_paths(&table, NetAddr::V4(nets[0]), 1).await;
+        d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rfc9494_each_family_has_its_own_stale_time() {
+        let port = free_port(LO);
+        let (d, table) = daemon(80).await;
+        let table6 = d.create_table("master6", AddrFamily::Ipv6).await.unwrap();
+        let cfg = BgpPeerConfig {
+            graceful_restart: GracefulRestart::Aware,
+            long_lived_gr: GracefulRestart::Aware,
+            secondary_table: Some("master6".into()),
+            secondary_family: Some(AddrFamily::Ipv6),
+            secondary_local_addr: Some("2001:db8::1".parse().unwrap()),
+            secondary_in_filter: Some(Arc::new(AcceptAllFilter)),
+            secondary_out_filter: Some(Arc::new(AcceptAllFilter)),
+            multihop: Some(2),
+            ..passive(65001, 65002, LO, port)
+        };
+        spawn(&d, cfg).await;
+        let caps = || {
+            let families = [AFI_IPV4, AFI_IPV6].map(|afi| (afi, SAFI_UNICAST, true));
+            vec![
+                BgpCapability::Multiprotocol { afi: AFI_IPV4, safi: SAFI_UNICAST },
+                BgpCapability::Multiprotocol { afi: AFI_IPV6, safi: SAFI_UNICAST },
+                BgpCapability::GracefulRestart {
+                    restart_time: 0,
+                    notification: false,
+                    restarting: false,
+                    afis: families.into(),
+                },
+                BgpCapability::LongLivedGracefulRestart(vec![
+                    (AFI_IPV4, SAFI_UNICAST, true, 2),
+                    (AFI_IPV6, SAFI_UNICAST, true, 100),
+                ]),
+            ]
+        };
+        let net: ipnet::Ipv4Net = "198.51.100.0/24".parse().unwrap();
+        let net6: NetAddr = "2001:db8:42::/48".parse().unwrap();
+        let v6 = BgpMessage::Update(UpdateMessage {
+            attributes: vec![
+                PathAttribute::MpReachNlri {
+                    afi: AFI_IPV6,
+                    safi: SAFI_UNICAST,
+                    nexthop: "2001:db8::2".parse().unwrap(),
+                    nexthop_ll: None,
+                    nlri: vec![net6],
+                    path_ids: vec![],
+                    labels: vec![],
+                },
+                PathAttribute::Origin(BgpOrigin::Igp),
+                PathAttribute::AsPath(vec![AsPathSegment::AsSequence(vec![65002])]),
+            ],
+            ..Default::default()
+        });
+        let (mut s, _) = establish_with(port, 81, caps()).await;
+        write_message(&mut s, &announce(net, 1), true).await.unwrap();
+        write_message(&mut s, &v6, true).await.unwrap();
+        wait_paths(&table6, net6, 1).await;
+        drop(s);
+        for _ in 0..60 {
+            if iris_rib::best_path::is_llgr_stale(&wait_paths(&table, NetAddr::V4(net), 1).await[0]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // It is back, but has not sent anything yet when the time of the first family is over.
+        let (_s, _) = establish_with(port, 81, caps()).await;
+        wait_paths(&table, NetAddr::V4(net), 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        wait_paths(&table6, net6, 1).await;
+        d.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rfc9552_neighbors_learn_the_topology() {
+        use iris_core::link_state::{Node, Object, ObjectKind, TLV_NODE_FLAGS, write_tlvs};
+        let object = |id: u8, flags: u8| {
+            let object = Object {
+                protocol: 3,
+                instance: 0,
+                node: Node {
+                    area: Some(Ipv4Addr::UNSPECIFIED),
+                    id: vec![10, 0, 0, id],
+                },
+                kind: ObjectKind::Node,
+            };
+            (object, write_tlvs(&[(TLV_NODE_FLAGS, vec![flags])]))
+        };
+        let port = free_port(LO);
+        let ((a, _), (b, _)) = (daemon(1).await, daemon(2).await);
+        a.link_state().publish("ospf", [object(1, 0x10), object(2, 0)].into());
+        for (d, mut cfg) in [
+            (&b, passive(65002, 65001, LO, port)),
+            (&a, peer(65001, 65002, LO, port)),
+        ] {
+            cfg.link_state = true;
+            spawn(d, cfg).await;
+        }
+        let expect = async |want: &[&str]| {
+            let shown = || {
+                let entries = b.link_state().list().into_iter();
+                let text = entries.map(|e| format!("{} [{}]", e.object, e.attributes));
+                text.collect::<Vec<_>>()
+            };
+            for _ in 0..100 {
+                if shown() == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{:?} instead of {want:?}", shown());
+        };
+        let (one, two) = ("ospf2 node 10.0.0.1 area 0.0.0.0", "ospf2 node 10.0.0.2 area 0.0.0.0");
+        expect(&[&format!("{one} [border]"), &format!("{two} []")]).await;
+        a.link_state().publish("ospf", [object(1, 0x20)].into());
+        expect(&[&format!("{one} [external]")]).await;
+        a.stop_protocol("bgp_as65002").await.unwrap();
+        expect(&[]).await;
+    }
+
+    /// `a` announces rules to `b`, which checks them and passes them on to `c`.
+    #[tokio::test]
+    async fn rfc8955_rules_are_checked_and_passed_on() {
+        let rule = |text: &str| {
+            let to = FlowPart::Destination(text.parse().unwrap());
+            let tcp = FlowField::Protocol.read_tests("tcp").unwrap();
+            FlowRule::new(false, vec![to, FlowPart::Tests(FlowField::Protocol, tcp)]).unwrap()
+        };
+        let route = |rate: u64| {
+            let actions = iris_types::FlowActions {
+                rate: Some(rate),
+                ..Default::default()
+            };
+            let mut attrs = static_attrs(200);
+            let communities = ExtAttrValue::ExtCommunities(actions.plain_communities());
+            attrs.ext_attrs.insert(ExtAttrKey::BgpExtCommunity, communities);
+            let any = "0.0.0.0/0".parse().unwrap();
+            RouteEntry::new(any, RouteSourceId::new("flow", 0), Arc::new(attrs))
+        };
+        let shown = |d: &IrisDaemon| {
+            let list = d.flows().list().into_iter();
+            let text = list.map(|e| format!("{}: {} {}", e.rule, e.actions, e.is_feasible));
+            text.collect::<Vec<_>>()
+        };
+        async fn expect(what: &str, shown: impl Fn() -> Vec<String>, want: &[&str]) {
+            for _ in 0..120 {
+                if shown() == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{what}: {:?} instead of {want:?}", shown());
+        }
+
+        let (port1, port2) = (free_port(LO), free_port(LO));
+        let ((a, ta), (b, tb), (c, _)) = (daemon(1).await, daemon(2).await, daemon(3).await);
+        for (d, cfg) in [
+            (&b, passive(65002, 65001, LO, port1)),
+            (&c, passive(65003, 65002, LO, port2)),
+            (&a, peer(65001, 65002, LO, port1)),
+            (&b, peer(65002, 65003, LO, port2)),
+        ] {
+            let flow_spec = FlowSpecMode::On;
+            spawn(d, BgpPeerConfig { flow_spec, ..cfg }).await;
+        }
+        a.flows().update(rule("10.1.0.0/16"), route(0), true);
+        a.flows().update(rule("10.2.0.0/16"), route(5), true);
+        let (first, second) = (
+            "destination 10.1.0.0/16; protocol tcp: discard",
+            "destination 10.2.0.0/16; protocol tcp: rate 5",
+        );
+        let with = |text: &str, ok: bool| format!("{text} {ok}");
+        // Nothing says that traffic for these networks goes to `a`.
+        expect("b", || shown(&b), &[&with(first, false), &with(second, false)]).await;
+        let net = inject(&ta, "s1", "10.0.0.0/14", static_attrs(200)).await;
+        wait_paths(&tb, net, 1).await;
+        expect("b", || shown(&b), &[&with(first, true), &with(second, true)]).await;
+        // `c` has a route to them through the same neighbors.
+        expect("c", || shown(&c), &[&with(first, true), &with(second, true)]).await;
+
+        // Somebody else announces a part of the first one.
+        let mut other = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
+        let external = [
+            (ExtAttrKey::BgpIsEbgp, ExtAttrValue::Bool(true)),
+            (ExtAttrKey::BgpPeerAs, ExtAttrValue::U32(65009)),
+        ];
+        other.ext_attrs.extend(external);
+        inject(&tb, "bgp_other", "10.1.2.0/24", other).await;
+        expect("b", || shown(&b), &[&with(first, false), &with(second, true)]).await;
+        expect("c", || shown(&c), &[&with(second, true)]).await;
+
+        a.flows().update(rule("10.2.0.0/16"), route(7), true);
+        a.flows().withdraw(&rule("10.1.0.0/16"), "flow");
+        expect("c", || shown(&c), &[&with(&second.replace('5', "7"), true)]).await;
+        a.stop_protocol("bgp_as65002").await.unwrap();
+        expect("c", || shown(&c), &[]).await;
+    }
+
+    /// `a` and `c` are clients of the reflector `b`, which keeps from them what they do not want.
+    #[tokio::test]
+    async fn rfc4684_only_wanted_vpn_routes_are_sent() {
+        let target = |n: u64| 2 << 48 | 65001 << 32 | n;
+        let route = |targets: &[u64], label: u32| {
+            let mut attrs = static_attrs(200);
+            let targets = targets.iter().map(|n| iris_types::ExtCommunity::Plain(target(*n)));
+            attrs.set_ext_communities(targets);
+            let any = "0.0.0.0/0".parse().unwrap();
+            iris_core::OverlayRoute {
+                route: RouteEntry::new(any, RouteSourceId::new("vpn", 0), Arc::new(attrs)),
+                info: iris_types::OverlayInfo {
+                    labels: vec![label],
+                    ..Default::default()
+                },
+                attributes: vec![(22, vec![1, 2, 3])],
+            }
+        };
+        let key = |net: &str| iris_types::OverlayKey::Vpn {
+            rd: "65001:1".parse().unwrap(),
+            net: net.parse().unwrap(),
+        };
+        let shown = |d: &IrisDaemon| {
+            let list = d.overlay().list().into_iter();
+            let list = list.filter(|e| e.family != iris_types::OverlayFamily::RouteTargets);
+            let text = list.map(|e| format!("{} {:?} {:?}", e.route, e.next_hop, e.labels));
+            text.collect::<Vec<_>>()
+        };
+        let expect = async |d: &IrisDaemon, want: &[&str]| {
+            for _ in 0..120 {
+                if shown(d) == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("{:?} instead of {want:?}", shown(d));
+        };
+        let (port1, port2) = (free_port(LO), free_port(LO));
+        let ((a, _), (b, _), (c, _)) = (daemon(1).await, daemon(2).await, daemon(3).await);
+        c.overlay().set_wanted("red", [target(1)].into());
+        b.overlay().update(key("10.9.0.0/16"), route(&[9], 9));
+        for (d, mut cfg, name) in [
+            (&b, passive(65001, 65001, LO, port1), "a"),
+            (&b, passive(65001, 65001, LO, port2), "c"),
+            (&a, peer(65001, 65001, LO, port1), "b"),
+            (&c, peer(65001, 65001, LO, port2), "b"),
+        ] {
+            cfg.name = name.into();
+            cfg.rr_client = name != "b";
+            cfg.overlays = iris_types::OverlayFamily::ALL.into();
+            spawn(d, cfg).await;
+        }
+        let one = "65001:1 10.1.0.0/16 Some(127.0.0.1) [100]";
+        a.overlay().update(key("10.1.0.0/16"), route(&[1, 2], 100));
+        a.overlay().update(key("10.2.0.0/16"), route(&[2], 200));
+        expect(&c, &[one]).await;
+        // Nobody else in the network wants the other one.
+        let nine = "65001:1 10.9.0.0/16 None [9]";
+        expect(&b, &[one, nine]).await;
+        let kept = c.overlay().get(&key("10.1.0.0/16"));
+        assert_eq!(kept[0].attribute(22), Some(&[1, 2, 3][..]));
+        c.overlay().set_wanted("red", [target(2), target(9)].into());
+        let two = "65001:1 10.2.0.0/16 Some(127.0.0.1) [200]";
+        let own = "65001:1 10.9.0.0/16 Some(127.0.0.1) [9]";
+        expect(&c, &[one, two, own]).await;
+        a.overlay().update(key("10.1.0.0/16"), route(&[2], 101));
+        a.overlay().withdraw(&key("10.2.0.0/16"), "vpn");
+        expect(&c, &[&one.replace("100", "101"), own]).await;
+        c.overlay().set_wanted("red", [target(9)].into());
+        expect(&c, &[own]).await;
+        a.stop_protocol("b").await.unwrap();
+        expect(&b, &[nine]).await;
+    }
+
+    #[tokio::test]
+    async fn rfc2385_only_peers_with_the_password_connect() {
+        let port = free_port(LO);
+        let (d1, t1) = daemon(76).await;
+        let (d2, t2) = daemon(77).await;
+        let pfx = inject(&t1, "s1", "203.0.113.0/24", static_attrs(200)).await;
+        let tcp_auth = TcpAuth::Md5("s3cret".to_string());
+        spawn(
+            &d1,
+            BgpPeerConfig {
+                tcp_auth: tcp_auth.clone(),
+                ..passive(65001, 65002, LO, port)
+            },
+        )
+        .await;
+        spawn(
+            &d2,
+            BgpPeerConfig {
+                tcp_auth,
+                ..peer(65002, 65001, LO, port)
+            },
+        )
+        .await;
+        wait_paths(&t2, pfx, 1).await;
+        let unsigned = timeout(Duration::from_millis(300), TcpStream::connect((LO, port))).await;
+        assert!(unsigned.is_err(), "{unsigned:?}");
+        d1.shutdown().await;
+        d2.shutdown().await;
     }
 }

@@ -1,5 +1,6 @@
 //! RFC 5880 BFD Control Packet binary codec (24-byte fixed header).
 
+use iris_auth::{BfdAuth, BfdAuthType};
 use thiserror::Error;
 
 pub const BFD_CONTROL_LEN: usize = 24;
@@ -20,8 +21,6 @@ pub enum BfdCodecError {
     UnsupportedMultipoint,
     #[error("my_discriminator must be non-zero")]
     ZeroMyDiscriminator,
-    #[error("BFD authentication (A flag) is not supported (BFD-6)")]
-    UnsupportedAuth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,12 +63,43 @@ pub struct BfdControlPacket {
     pub poll: bool,
     pub final_flag: bool,
     pub control_plane_independent: bool,
+    /// The sender wants no periodic packets (RFC 5880, 6.6).
+    pub demand: bool,
     pub detect_mult: u8,
     pub my_discriminator: u32,
     pub your_discriminator: u32,
     pub desired_min_tx_us: u32,
     pub required_min_rx_us: u32,
     pub required_min_echo_rx_us: u32,
+}
+
+const FLAG_AUTH: u8 = 0x04;
+
+/// The authentication section for a packet, whose length field is changed to include it.
+fn auth_section(packet: &mut [u8], auth: &BfdAuth, seq: u32) -> Vec<u8> {
+    let key = &auth.key.as_bytes()[..auth.key.len().min(auth.kind.max_key_len())];
+    let mut section = vec![auth.kind as u8, 0, auth.key_id];
+    if auth.kind == BfdAuthType::Simple {
+        section.extend(key);
+    } else {
+        section.push(0);
+        section.extend(seq.to_be_bytes());
+        section.extend(key);
+        section.resize(8 + auth.kind.max_key_len(), 0);
+    }
+    section[1] = section.len() as u8;
+    packet[3] = (BFD_CONTROL_LEN + section.len()) as u8;
+    let with_key = [&*packet, &section].concat();
+    match auth.kind {
+        BfdAuthType::Simple => {}
+        BfdAuthType::Md5 | BfdAuthType::MeticulousMd5 => {
+            section[8..].copy_from_slice(&iris_auth::md5(&with_key));
+        }
+        BfdAuthType::Sha1 | BfdAuthType::MeticulousSha1 => {
+            section[8..].copy_from_slice(&iris_auth::sha1(&with_key));
+        }
+    }
+    section
 }
 
 impl BfdControlPacket {
@@ -86,6 +116,9 @@ impl BfdControlPacket {
         if self.control_plane_independent {
             flags |= 0x08;
         }
+        if self.demand {
+            flags |= 0x02;
+        }
         buf[1] = flags;
         buf[2] = self.detect_mult;
         buf[3] = BFD_CONTROL_LEN as u8;
@@ -97,6 +130,35 @@ impl BfdControlPacket {
         buf
     }
 
+    /// The packet with its authentication section (RFC 5880, 4.2 to 4.4).
+    pub fn encode_with_auth(&self, auth: Option<&BfdAuth>, seq: u32) -> Vec<u8> {
+        let mut buf = self.encode().to_vec();
+        if let Some(auth) = auth {
+            buf[1] |= FLAG_AUTH;
+            let section = auth_section(&mut buf, auth, seq);
+            buf.extend(section);
+        }
+        buf
+    }
+
+    /// Whether a received packet is authentic, and its sequence number if it has one.
+    /// The caller has already decoded it.
+    pub fn authenticate(buf: &[u8], auth: Option<&BfdAuth>) -> Option<Option<u32>> {
+        let buf = &buf[..buf[3].into()];
+        let Some(auth) = auth else {
+            return (buf[1] & FLAG_AUTH == 0).then_some(None);
+        };
+        let received = buf.get(BFD_CONTROL_LEN..)?;
+        let seq = match auth.kind {
+            BfdAuthType::Simple => None,
+            _ => Some(u32::from_be_bytes(received.get(4..8)?.try_into().ok()?)),
+        };
+        let mut packet = buf[..BFD_CONTROL_LEN].to_vec();
+        let expected = auth_section(&mut packet, auth, seq.unwrap_or(0));
+        (buf[1] & FLAG_AUTH != 0 && iris_auth::equal(&expected, received)).then_some(seq)
+    }
+
+    /// The caller has to check the authentication, if there is any.
     pub fn decode(buf: &[u8]) -> Result<Self, BfdCodecError> {
         if buf.len() < BFD_CONTROL_LEN {
             return Err(BfdCodecError::TooShort(buf.len()));
@@ -127,10 +189,6 @@ impl BfdControlPacket {
         {
             return Err(BfdCodecError::InvalidLength(length));
         }
-        if auth_present {
-            // BFD-6 / RFC 5880 §6.8.6: Reject authenticated packets when auth is not configured/supported
-            return Err(BfdCodecError::UnsupportedAuth);
-        }
         let my_discriminator = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
         if my_discriminator == 0 {
             return Err(BfdCodecError::ZeroMyDiscriminator);
@@ -142,6 +200,7 @@ impl BfdControlPacket {
             poll,
             final_flag,
             control_plane_independent,
+            demand: buf[1] & 0x02 != 0,
             detect_mult,
             my_discriminator,
             your_discriminator: u32::from_be_bytes([buf[8], buf[9], buf[10], buf[11]]),
@@ -165,6 +224,7 @@ mod tests {
             poll: false,
             final_flag: true,
             control_plane_independent: true,
+            demand: true,
             detect_mult: 3,
             my_discriminator: 0x11223344,
             your_discriminator: 0x55667788,
@@ -186,6 +246,7 @@ mod tests {
             poll: false,
             final_flag: false,
             control_plane_independent: false,
+            demand: false,
             detect_mult: 3,
             my_discriminator: 1,
             your_discriminator: 0,
@@ -235,5 +296,49 @@ mod tests {
             BfdControlPacket::decode(&bad_disc),
             Err(BfdCodecError::ZeroMyDiscriminator)
         ));
+    }
+
+    #[test]
+    fn authentication_covers_the_packet_and_the_key() {
+        let pkt = BfdControlPacket {
+            version: BFD_VERSION,
+            diag: 0,
+            state: BfdState::Up,
+            poll: false,
+            final_flag: false,
+            control_plane_independent: false,
+            demand: false,
+            detect_mult: 3,
+            my_discriminator: 1,
+            your_discriminator: 2,
+            desired_min_tx_us: 100_000,
+            required_min_rx_us: 100_000,
+            required_min_echo_rx_us: 0,
+        };
+        let plain = pkt.encode();
+        assert_eq!(BfdControlPacket::authenticate(&plain, None), Some(None));
+        for (kind, len) in BfdAuthType::ALL.into_iter().zip([33, 48, 48, 52, 52]) {
+            let auth = |key: &str, key_id| {
+                Some(BfdAuth {
+                    kind,
+                    key_id,
+                    key: key.into(),
+                })
+            };
+            let check = |buf: &[u8], auth: Option<BfdAuth>| {
+                BfdControlPacket::authenticate(buf, auth.as_ref())
+            };
+            let mut buf = pkt.encode_with_auth(auth("secret", 7).as_ref(), 99);
+            assert_eq!((buf.len(), usize::from(buf[3])), (len, len));
+            assert_eq!(BfdControlPacket::decode(&buf).unwrap(), pkt);
+            let seq = (kind != BfdAuthType::Simple).then_some(99);
+            assert_eq!(check(&buf, auth("secret", 7)), Some(seq));
+            assert_eq!(check(&buf, auth("secreT", 7)), None);
+            assert_eq!(check(&buf, auth("secret", 8)), None);
+            assert_eq!(check(&buf, None), None);
+            assert_eq!(check(&plain, auth("secret", 7)), None);
+            buf[8] ^= 1;
+            assert_eq!(check(&buf, auth("secret", 7)).is_some(), seq.is_none());
+        }
     }
 }

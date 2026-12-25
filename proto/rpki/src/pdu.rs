@@ -86,6 +86,23 @@ pub enum RtrPdu {
     },
 }
 
+impl RtrPdu {
+    pub fn version(&self) -> u8 {
+        match self {
+            Self::SerialNotify { version, .. }
+            | Self::SerialQuery { version, .. }
+            | Self::ResetQuery { version }
+            | Self::CacheResponse { version, .. }
+            | Self::Ipv4Prefix { version, .. }
+            | Self::Ipv6Prefix { version, .. }
+            | Self::EndOfData { version, .. }
+            | Self::CacheReset { version }
+            | Self::RouterKey { version, .. }
+            | Self::ErrorReport { version, .. } => *version,
+        }
+    }
+}
+
 pub fn encode_pdu(pdu: &RtrPdu) -> Vec<u8> {
     let mut out = Vec::new();
     match pdu {
@@ -226,7 +243,10 @@ pub fn encode_pdu(pdu: &RtrPdu) -> Vec<u8> {
     out
 }
 
-pub async fn write_pdu<W: AsyncWrite + Unpin>(writer: &mut W, pdu: &RtrPdu) -> Result<(), RtrError> {
+pub async fn write_pdu<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    pdu: &RtrPdu,
+) -> Result<(), RtrError> {
     let bytes = encode_pdu(pdu);
     writer.write_all(&bytes).await?;
     writer.flush().await?;
@@ -368,7 +388,9 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, Rt
                 .checked_add(encap_len)
                 .ok_or_else(|| RtrError::Malformed("ErrorReport encap_len overflow".into()))?;
             if text_len_off + 4 > body.len() {
-                return Err(RtrError::Malformed("ErrorReport encapsulated PDU truncated".into()));
+                return Err(RtrError::Malformed(
+                    "ErrorReport encapsulated PDU truncated".into(),
+                ));
             }
             let text_len = u32::from_be_bytes([
                 body[text_len_off],

@@ -1,0 +1,30 @@
+module iris-config {
+  yang-version 1.1;
+  namespace "https://github.com/BitrateLLC/Iris/yang/iris-config";
+  prefix iris-config;
+
+  organization
+    "The Iris project";
+  contact
+    "https://github.com/BitrateLLC/Iris";
+  description
+    "The configuration of Iris for NETCONF and RESTCONF. It is a text in the format that
+     docs/config.md describes, not a tree of YANG nodes.";
+
+  revision 2026-12-25 {
+    description
+      "The first version.";
+  }
+
+  container config {
+    presence "Iris always has a configuration while it runs.";
+    description
+      "The configuration.";
+    leaf text {
+      type string;
+      mandatory true;
+      description
+        "All of it, as in a configuration file.";
+    }
+  }
+}

@@ -108,7 +108,7 @@ impl StaticProtocol {
         // bypass gateway reachability checks and install unreachable static routes!).
         let mut ifaces_opt = None;
         for attempt in 0..4u32 {
-            match ctx.kernel.list_interfaces().await {
+            match ctx.list_interfaces().await {
                 Ok(list) => {
                     ifaces_opt = Some(list);
                     break;
@@ -285,7 +285,7 @@ mod tests {
             mtu: 1500,
             carrier: true,
             addrs: vec![NetAddr::from_str("10.0.1.1/24").unwrap()],
-            peer_addrs: Vec::new(),
+            ..Default::default()
         }]);
 
         let daemon = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), kernel.clone());
@@ -353,7 +353,7 @@ mod tests {
             mtu: 1500,
             carrier: true,
             addrs: vec![NetAddr::from_str("10.0.1.1/24").unwrap()],
-            peer_addrs: Vec::new(),
+            ..Default::default()
         }]);
         daemon.reload_protocol("static4").await.unwrap();
         assert!(

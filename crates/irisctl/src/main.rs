@@ -1,5 +1,6 @@
 //! `irisctl` - Command-line & interactive REPL control client for `irisd` (analogous to `birdc`).
 
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -8,9 +9,11 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use iris_rpc::{RpcRequest, RpcResponse};
+use iris_core::{PolicyOrigin, Segments};
+use iris_rpc::{PrefixRoutes, RpcRequest, RpcResponse};
 use iris_types::{
-    AsPathSegment, ExtAttrKey, ExtAttrValue, NetAddr, RouteEntry, format_ext_community,
+    AsPathSegment, ExtAttrKey, ExtAttrValue, NetAddr, OverlayFamily, RouteDest, RouteEntry,
+    format_ext_community,
 };
 
 #[derive(Debug, Parser)]
@@ -67,9 +70,34 @@ enum Command {
         /// Optional alternative config file path
         #[arg(short = 'c', long = "config")]
         config: Option<String>,
+        /// Only show what would change
+        #[arg(long, conflicts_with = "confirm_within")]
+        check: bool,
+        /// Go back to the last configuration unless `irisctl confirm` follows within this time,
+        /// such as 5m or 90s
+        #[arg(long, value_name = "TIME", value_parser = parse_time)]
+        confirm_within: Option<u32>,
     },
+    /// Keep the configuration applied with `configure --confirm-within`
+    Confirm,
+    /// Go back to the configuration before the last `configure`
+    Rollback,
+    /// Restart `irisd`, for example after an update, while the kernel keeps forwarding packets
+    GracefulRestart,
     /// Request graceful shutdown of `irisd`
     Shutdown,
+    /// Speak NETCONF over standard input and output, as a subsystem of the SSH server
+    #[cfg(unix)]
+    Netconf,
+    /// Serve RESTCONF on a Unix socket, for a web server in front of it
+    #[cfg(unix)]
+    Restconf {
+        #[arg(short = 'l', long = "listen", default_value = "/run/iris/restconf.sock")]
+        listen: PathBuf,
+        /// A group that may use it as well, such as that of the web server
+        #[arg(long)]
+        group: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -87,6 +115,34 @@ enum ShowTarget {
     Bfd,
     /// List BGP routes that flapped recently and the ones suppressed for it
     Damping,
+    /// Display MPLS labels and what happens to packets that come in with them
+    Mpls,
+    /// Display the SRv6 segments of this router
+    Srv6,
+    /// Display the topology of the network, from OSPF with `link-state` and from BGP-LS
+    LinkState,
+    /// Show the flow specifications: rules for packets, from here and from BGP neighbors
+    Flowspec,
+    /// List BGP routes into virtual networks, and what else is not a plain route
+    Bgp {
+        /// `vpn4`, `vpn6`, `evpn`, `route-targets`, `sr-policy4` or `sr-policy6`
+        #[arg(value_parser = parse_family)]
+        family: Option<OverlayFamily>,
+    },
+    /// List the paths of SR policies, and which ones are in use
+    SrPolicy,
+    /// Show what a protocol knows, such as its neighbors
+    Details {
+        protocol: String,
+    },
+    /// Print interfaces, protocols and routes as JSON for standard YANG modules (RFC 7951)
+    Yang {
+        /// Only the routes of this table
+        #[arg(short = 't', long = "table")]
+        table: Option<String>,
+    },
+    /// Print the configuration that is in use
+    Config,
     /// Display daemon RIB/ROA/HostCache memory & object counts
     Memory,
     /// Display routes in RIB tables
@@ -142,8 +198,24 @@ async fn main() -> Result<()> {
         return run_repl(&cli.socket).await;
     };
 
+    #[cfg(unix)]
+    match &command {
+        Command::Netconf => {
+            let (input, output) = (tokio::io::stdin(), tokio::io::stdout());
+            iris_mgmt::netconf::serve(iris_mgmt::Store::new(&cli.socket), input, output).await?;
+            // Reading from standard input cannot be interrupted.
+            std::process::exit(0);
+        }
+        Command::Restconf { listen, group } => {
+            let listener = iris_mgmt::restconf::listen(listen, group.as_deref()).await?;
+            return iris_mgmt::restconf::serve(iris_mgmt::Store::new(&cli.socket), listener).await;
+        }
+        _ => {}
+    }
+
     let (req, show_all) = command_to_request(command)?;
-    let resp = iris_rpc::send_unix(&cli.socket, &req)
+    let _lock = lock_config(&cli.socket, &req)?;
+    let resp = ask(&cli.socket, &req, show_all)
         .await
         .with_context(|| format!("failed communicating with {}", cli.socket.display()))?;
 
@@ -152,6 +224,30 @@ async fn main() -> Result<()> {
     }
     print_response(resp, show_all);
     Ok(())
+}
+
+fn parse_family(name: &str) -> Result<OverlayFamily, String> {
+    let mut all = OverlayFamily::ALL.into_iter();
+    all.find(|f| f.name() == name).ok_or_else(|| {
+        let names = OverlayFamily::ALL.map(OverlayFamily::name);
+        format!("expected one of {}", names.join(", "))
+    })
+}
+
+/// NETCONF sessions can keep others from changing the configuration.
+fn lock_config(socket: &Path, request: &RpcRequest) -> Result<Option<iris_mgmt::Lock>> {
+    match request {
+        RpcRequest::Configure { check: false, .. } | RpcRequest::Rollback => {}
+        _ => return Ok(None),
+    }
+    match iris_mgmt::Store::new(socket).lock("running") {
+        Ok(lock) => Ok(Some(lock)),
+        Err(iris_mgmt::LockError::HeldBy(session)) => {
+            bail!("the configuration is locked by NETCONF session {session}")
+        }
+        // Such as a read-only file system
+        Err(iris_mgmt::LockError::Other(_)) => Ok(None),
+    }
 }
 
 fn command_to_request(command: Command) -> Result<(RpcRequest, bool)> {
@@ -172,6 +268,39 @@ fn command_to_request(command: Command) -> Result<(RpcRequest, bool)> {
         Command::Show {
             target: ShowTarget::Damping,
         } => (RpcRequest::ShowDamping, false),
+        Command::Show {
+            target: ShowTarget::Mpls,
+        } => (RpcRequest::ShowMpls, false),
+        Command::Show {
+            target: ShowTarget::Srv6,
+        } => (RpcRequest::ShowSrv6, false),
+        Command::Show {
+            target: ShowTarget::Yang { table },
+        } => (
+            RpcRequest::ShowYang {
+                table,
+                without_routes: false,
+            },
+            false,
+        ),
+        Command::Show {
+            target: ShowTarget::LinkState,
+        } => (RpcRequest::ShowLinkState, false),
+        Command::Show {
+            target: ShowTarget::Flowspec,
+        } => (RpcRequest::ShowFlowspec, false),
+        Command::Show {
+            target: ShowTarget::SrPolicy,
+        } => (RpcRequest::ShowPolicies, false),
+        Command::Show {
+            target: ShowTarget::Details { protocol },
+        } => (RpcRequest::ShowDetails { protocol }, false),
+        Command::Show {
+            target: ShowTarget::Bgp { family },
+        } => (RpcRequest::ShowOverlay { family }, false),
+        Command::Show {
+            target: ShowTarget::Config,
+        } => (RpcRequest::ShowConfig, false),
         Command::Show {
             target: ShowTarget::Memory,
         } => (RpcRequest::ShowMemory, false),
@@ -236,8 +365,41 @@ fn command_to_request(command: Command) -> Result<(RpcRequest, bool)> {
         Command::Enable { name } => (RpcRequest::EnableProtocol { name }, false),
         Command::Disable { name } => (RpcRequest::DisableProtocol { name }, false),
         Command::Restart { name } => (RpcRequest::RestartProtocol { name }, false),
-        Command::Configure { config } => (RpcRequest::Configure { path: config }, false),
+        Command::Configure {
+            config,
+            check,
+            confirm_within,
+        } => (configure(config, check, confirm_within)?, false),
+        Command::Confirm => (RpcRequest::Confirm, false),
+        Command::Rollback => (RpcRequest::Rollback, false),
+        Command::GracefulRestart => (RpcRequest::GracefulRestart, false),
         Command::Shutdown => (RpcRequest::Shutdown, false),
+        #[cfg(unix)]
+        Command::Netconf | Command::Restconf { .. } => bail!("not a request"),
+    })
+}
+
+fn parse_time(text: &str) -> Result<u32, String> {
+    let (digits, scale) = match text.char_indices().next_back() {
+        Some((at, 's')) => (&text[..at], 1),
+        Some((at, 'm')) => (&text[..at], 60),
+        Some((at, 'h')) => (&text[..at], 3600),
+        _ => (text, 1),
+    };
+    let secs = digits.parse::<u32>().ok().and_then(|n| n.checked_mul(scale));
+    secs.filter(|n| *n > 0)
+        .ok_or_else(|| "expected a time such as 5m or 90s".to_string())
+}
+
+/// irisd has a working directory of its own.
+fn configure(path: Option<String>, check: bool, confirm_within: Option<u32>) -> Result<RpcRequest> {
+    let path = path.map(std::path::absolute).transpose()?;
+    Ok(RpcRequest::Configure {
+        path: path.map(|p| p.to_string_lossy().into_owned()),
+        text: None,
+        check,
+        confirm_within,
+        token: None,
     })
 }
 
@@ -271,6 +433,8 @@ async fn run_repl(socket: &Path) -> Result<()> {
                 println!("  show tables                         List routing tables");
                 println!("  show interfaces                     List OS interfaces & addresses");
                 println!("  show bfd [sessions]                 List active BFD sessions");
+                println!("  show config                         Print the configuration in use");
+                println!("  show bgp [vpn4|vpn6|evpn|...]       List BGP routes into virtual networks");
                 println!("  show memory                         Show RIB/ROA/HostCache statistics");
                 println!("  show roa [check <prefix> <asn>]     List VRPs or run RFC 6811 roa_check");
                 println!("  show route [table|prefix] [all]     Show routes (add 'all' for full attrs)");
@@ -281,7 +445,11 @@ async fn run_repl(socket: &Path) -> Result<()> {
                 println!("  enable <proto>                      Enable protocol instance");
                 println!("  disable <proto>                     Disable protocol instance");
                 println!("  restart <proto>                     Restart protocol instance");
-                println!("  configure [path]                    Hot-reconfigure daemon");
+                println!("  configure [path]                    Apply a changed configuration");
+                println!("  configure check [path]              Show what it would change");
+                println!("  configure confirm-within <t> [path] Apply it, but take it back without `confirm`");
+                println!("  confirm                             Keep the new configuration");
+                println!("  rollback                            Go back to the last configuration");
                 println!("  shutdown                            Shut down irisd");
                 println!("  quit / exit                         Exit console");
                 continue;
@@ -290,7 +458,7 @@ async fn run_repl(socket: &Path) -> Result<()> {
         }
 
         match parse_repl_request(&parts) {
-            Ok((req, show_all)) => match iris_rpc::send_unix(socket, &req).await {
+            Ok((req, show_all)) => match ask(socket, &req, show_all).await {
                 Ok(resp) => print_response(resp, show_all),
                 Err(err) => eprintln!("RPC error: {err}"),
             },
@@ -298,6 +466,68 @@ async fn run_repl(socket: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Asks irisd and prints the answer.
+async fn ask(socket: &Path, request: &RpcRequest, show_all: bool) -> Result<RpcResponse, iris_rpc::RpcError> {
+    let mut printer = RoutePrinter {
+        show_all,
+        ..RoutePrinter::default()
+    };
+    iris_rpc::send_unix_in_parts(socket, request, |part| printer.print(part)).await
+}
+
+/// Prints the parts of a long list of routes below each other.
+#[derive(Default)]
+struct RoutePrinter {
+    show_all: bool,
+    table: String,
+    /// The widths of the first two columns, which grow with later parts if they have to
+    widths: (usize, usize),
+}
+
+impl RoutePrinter {
+    fn print(&mut self, part: BTreeMap<String, Vec<PrefixRoutes>>) {
+        let tag = |r: &RouteEntry| {
+            let flag = match (r.flags.filtered, r.flags.stale) {
+                (true, _) => " [filtered]",
+                (false, true) => " [stale]",
+                (false, false) => "",
+            };
+            format!("[{} pref={}{flag}]", r.source, r.attrs.preference)
+        };
+        for (table, entries) in part {
+            if self.table != table {
+                println!("Table {table}:");
+                self.table = table;
+                self.widths = (0, 0);
+            }
+            if entries.is_empty() {
+                println!("  (empty)");
+                continue;
+            }
+            let (mut first, mut second) = self.widths;
+            for pr in &entries {
+                first = first.max(pr.prefix.to_string().len());
+                let tags = pr.routes.iter().map(|r| tag(r).len());
+                second = tags.fold(second, usize::max);
+            }
+            self.widths = (first, second);
+            for pr in entries {
+                for (idx, r) in pr.routes.iter().enumerate() {
+                    let best = if idx == 0 && r.is_valid() { "*" } else { " " };
+                    let prefix = match idx {
+                        0 => pr.prefix.to_string(),
+                        _ => String::new(),
+                    };
+                    println!("  {prefix:<first$} {best} {:<second$} {}", tag(r), r.attrs.dest);
+                    if self.show_all {
+                        print_route_details(r);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn parse_repl_request(parts: &[&str]) -> Result<(RpcRequest, bool), String> {
@@ -312,10 +542,21 @@ fn parse_repl_request(parts: &[&str]) -> Result<(RpcRequest, bool), String> {
     let req = match filtered.as_slice() {
         ["status"] => RpcRequest::Status,
         ["shutdown"] => RpcRequest::Shutdown,
-        ["configure"] => RpcRequest::Configure { path: None },
-        ["configure", path] => RpcRequest::Configure {
-            path: Some((*path).to_string()),
-        },
+        ["configure", rest @ ..] => {
+            let (path, check, time) = match rest {
+                [] => (None, false, None),
+                ["check"] => (None, true, None),
+                ["check", path] => (Some(*path), true, None),
+                ["confirm-within", time] => (None, false, Some(parse_time(time)?)),
+                ["confirm-within", time, path] => (Some(*path), false, Some(parse_time(time)?)),
+                [path] => (Some(*path), false, None),
+                _ => return Err("configure [check | confirm-within <time>] [path]".to_string()),
+            };
+            configure(path.map(str::to_string), check, time).map_err(|e| e.to_string())?
+        }
+        ["confirm"] => RpcRequest::Confirm,
+        ["rollback"] => RpcRequest::Rollback,
+        ["graceful-restart"] => RpcRequest::GracefulRestart,
         ["reload", name] => RpcRequest::ReloadProtocol {
             name: (*name).to_string(),
         },
@@ -344,7 +585,24 @@ fn parse_repl_request(parts: &[&str]) -> Result<(RpcRequest, bool), String> {
         ["show", "interfaces"] => RpcRequest::ShowInterfaces,
         ["show", "bfd"] | ["show", "bfd", "sessions"] => RpcRequest::ShowBfdSessions,
         ["show", "damping"] => RpcRequest::ShowDamping,
+        ["show", "mpls"] => RpcRequest::ShowMpls,
+        ["show", "srv6"] => RpcRequest::ShowSrv6,
+        ["show", "yang"] => RpcRequest::ShowYang {
+            table: None,
+            without_routes: false,
+        },
+        ["show", "link-state"] => RpcRequest::ShowLinkState,
+        ["show", "flowspec"] => RpcRequest::ShowFlowspec,
+        ["show", "sr-policy"] => RpcRequest::ShowPolicies,
+        ["show", "details", protocol] => RpcRequest::ShowDetails {
+            protocol: (*protocol).into(),
+        },
+        ["show", "bgp"] => RpcRequest::ShowOverlay { family: None },
+        ["show", "bgp", family] => RpcRequest::ShowOverlay {
+            family: Some(parse_family(family)?),
+        },
         ["show", "memory"] => RpcRequest::ShowMemory,
+        ["show", "config"] => RpcRequest::ShowConfig,
         ["show", "roa"] => RpcRequest::ShowRoa,
         ["show", "roa", "check", pfx, asn] => RpcRequest::CheckRoa {
             prefix: NetAddr::from_str(pfx).map_err(|_| format!("invalid prefix '{pfx}'"))?,
@@ -446,19 +704,15 @@ fn print_route_details(r: &RouteEntry) {
             (ExtAttrKey::BgpAsPath, ExtAttrValue::AsPath(segs)) => {
                 let parts: Vec<String> = segs
                     .iter()
-                    .map(|s| match s {
-                        AsPathSegment::AsSequence(v) => v
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        AsPathSegment::AsSet(v) => format!(
-                            "{{{}}}",
-                            v.iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        ),
+                    .map(|s| {
+                        let asns: Vec<_> = s.asns().iter().map(ToString::to_string).collect();
+                        let asns = asns.join(" ");
+                        match s {
+                            AsPathSegment::AsSequence(_) => asns,
+                            AsPathSegment::AsSet(_) => format!("{{{asns}}}"),
+                            AsPathSegment::ConfedSequence(_) => format!("({asns})"),
+                            AsPathSegment::ConfedSet(_) => format!("[{asns}]"),
+                        }
                     })
                     .collect();
                 println!("    BGP.as_path: {}", parts.join(" "));
@@ -486,6 +740,10 @@ fn print_route_details(r: &RouteEntry) {
                 let parts: Vec<String> = comms.iter().map(|c| format_ext_community(*c)).collect();
                 println!("    BGP.ext_community: {}", parts.join(" "));
             }
+            (ExtAttrKey::BgpIpv6ExtCommunity, ExtAttrValue::Ipv6ExtCommunities(all)) => {
+                let parts: Vec<String> = all.iter().map(ToString::to_string).collect();
+                println!("    BGP.ext_community: {}", parts.join(" "));
+            }
             (ExtAttrKey::BgpLargeCommunity, ExtAttrValue::LargeCommunities(comms)) => {
                 let parts: Vec<String> = comms
                     .iter()
@@ -499,6 +757,15 @@ fn print_route_details(r: &RouteEntry) {
             (ExtAttrKey::BgpClusterList, ExtAttrValue::Ipv4List(cl)) => {
                 let parts: Vec<String> = cl.iter().map(ToString::to_string).collect();
                 println!("    BGP.cluster_list: {}", parts.join(" "));
+            }
+            (ExtAttrKey::BgpAigp, ExtAttrValue::U64(metric)) => {
+                println!("    BGP.aigp: {metric}");
+            }
+            (ExtAttrKey::BgpLabel, ExtAttrValue::U32(label)) => {
+                println!("    BGP.label: {label}");
+            }
+            (ExtAttrKey::BgpsecValid, ExtAttrValue::Bool(valid)) => {
+                println!("    BGP.signatures: {}", if *valid { "valid" } else { "invalid" });
             }
             (ExtAttrKey::BgpOtc, ExtAttrValue::U32(asn)) => {
                 println!("    BGP.otc: {asn}");
@@ -522,24 +789,29 @@ fn print_route_details(r: &RouteEntry) {
             (ExtAttrKey::OspfTag, ExtAttrValue::U32(t)) => {
                 println!("    OSPF.tag: 0x{t:08x}");
             }
+            (ExtAttrKey::RipMetric, ExtAttrValue::U32(m)) => println!("    RIP.metric: {m}"),
+            (ExtAttrKey::RipTag, ExtAttrValue::U32(t)) => println!("    RIP.tag: {t}"),
+            (ExtAttrKey::IsisMetric, ExtAttrValue::U32(m)) => println!("    ISIS.metric: {m}"),
+            (ExtAttrKey::IsisLevel, ExtAttrValue::U32(l)) => println!("    ISIS.level: {l}"),
+            (ExtAttrKey::IsisTag, ExtAttrValue::U32(t)) => println!("    ISIS.tag: {t}"),
             _ => {}
         }
     }
 }
 
 /// Lays rows out in columns as wide as their longest cell.
-fn format_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> String {
-    let header = header.map(str::to_string);
-    let mut widths = [0; N];
-    for row in std::iter::once(&header).chain(rows) {
+fn format_rows(header: &[String], rows: &[Vec<String>]) -> String {
+    let mut widths = vec![0; header.len()];
+    let all = || std::iter::once(header).chain(rows.iter().map(Vec::as_slice));
+    for row in all() {
         for (width, cell) in widths.iter_mut().zip(row) {
             *width = (*width).max(cell.chars().count());
         }
     }
     let mut out = String::new();
-    for row in std::iter::once(&header).chain(rows) {
+    for row in all() {
         let mut line = String::new();
-        for (cell, width) in row.iter().zip(widths) {
+        for (cell, width) in row.iter().zip(&widths) {
             line.push_str(&format!("{cell:<width$}  "));
         }
         out.push_str(line.trim_end());
@@ -548,8 +820,12 @@ fn format_table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> Stri
     out
 }
 
+fn print_rows(header: &[String], rows: &[Vec<String>]) {
+    print!("{}", format_rows(header, rows));
+}
+
 fn print_table<const N: usize>(header: [&str; N], rows: impl Iterator<Item = [String; N]>) {
-    print!("{}", format_table(header, &rows.collect::<Vec<_>>()));
+    print_rows(&header.map(str::to_string), &rows.map(Vec::from).collect::<Vec<_>>());
 }
 
 fn print_response(resp: RpcResponse, show_all: bool) {
@@ -558,6 +834,9 @@ fn print_response(resp: RpcResponse, show_all: bool) {
             println!("Iris {}", s.version);
             println!("Router ID: {}", s.router_id);
             println!("Uptime:    {}", format_elapsed(s.started_at));
+            if let Some(secs) = s.confirm_within {
+                println!("The configuration will be taken back in {secs} s without `irisctl confirm`");
+            }
         }
         RpcResponse::Protocols(protos) => print_table(
             ["Name", "Proto", "Table", "State", "Since", "Info"],
@@ -595,13 +874,14 @@ fn print_response(resp: RpcResponse, show_all: bool) {
             }),
         ),
         RpcResponse::Interfaces(ifaces) => print_table(
-            ["Interface", "State", "MTU", "Addresses"],
+            ["Interface", "State", "MTU", "VRF", "Addresses"],
             ifaces.into_iter().map(|iface| {
                 let addrs: Vec<String> = iface.addrs.iter().map(ToString::to_string).collect();
                 [
                     iface.name,
                     if iface.up { "UP" } else { "DOWN" }.to_string(),
                     iface.mtu.to_string(),
+                    iface.vrf.unwrap_or_default(),
                     if addrs.is_empty() {
                         "(none)".to_string()
                     } else {
@@ -613,6 +893,7 @@ fn print_response(resp: RpcResponse, show_all: bool) {
         RpcResponse::BfdSessions(sessions) => print_table(
             [
                 "Peer",
+                "VRF",
                 "State",
                 "LocalDisc",
                 "RemoteDisc",
@@ -623,6 +904,7 @@ fn print_response(resp: RpcResponse, show_all: bool) {
             sessions.into_iter().map(|s| {
                 [
                     s.peer.to_string(),
+                    s.vrf.unwrap_or_default(),
                     s.state.to_string(),
                     s.local_disc.to_string(),
                     s.remote_disc.to_string(),
@@ -649,6 +931,99 @@ fn print_response(resp: RpcResponse, show_all: bool) {
                 ]
             }),
         ),
+        RpcResponse::Mpls(labels) => print_table(
+            ["Label", "Protocol", "For", "Action"],
+            labels.into_iter().map(|l| {
+                let action = match l.hops.as_deref() {
+                    None => "none yet".to_string(),
+                    Some([]) => "local".to_string(),
+                    Some(hops) => RouteDest::Unicast(hops.to_vec()).to_string(),
+                };
+                [l.label.to_string(), l.protocol, l.purpose, action]
+            }),
+        ),
+        RpcResponse::LinkState(entries) => print_table(
+            ["Protocol", "Object", "Attributes"],
+            entries.into_iter().map(|e| [e.protocol, e.object, e.attributes]),
+        ),
+        RpcResponse::Overlay(entries) => print_table(
+            ["Family", "Route", "Next hop", "Label", "Targets", "Protocol", "State"],
+            entries.into_iter().map(|e| {
+                [
+                    e.family.name().into(),
+                    e.route,
+                    e.next_hop.map_or("this router".into(), |ip| ip.to_string()),
+                    iris_types::label_stack(&e.labels),
+                    e.targets.join(" "),
+                    e.protocol,
+                    if e.is_best { "best" } else { "" }.into(),
+                ]
+            }),
+        ),
+        RpcResponse::Details(sections) => {
+            for (i, section) in sections.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                println!("{}:", section.title);
+                print_rows(&section.header, &section.rows);
+            }
+        }
+        RpcResponse::Policies(entries) => print_table(
+            ["Policy", "Path", "Preference", "Segments", "Binding", "State"],
+            entries.into_iter().map(|e| {
+                let from = match e.id.origin {
+                    PolicyOrigin::Config => "config".to_string(),
+                    PolicyOrigin::Pcep => format!("PCEP {}", e.id.originator.1),
+                    PolicyOrigin::Bgp => format!("BGP {}", e.id.originator.1),
+                };
+                let name = e.candidate.name.unwrap_or(e.id.discriminator.to_string());
+                let lists = e.candidate.lists.iter().map(|list| {
+                    let segments = match &list.segments {
+                        Segments::Labels(all) => iris_types::label_stack(all),
+                        Segments::Sids(all) => {
+                            let all = all.iter().map(|s| s.address.to_string());
+                            all.collect::<Vec<_>>().join(",")
+                        }
+                    };
+                    match e.candidate.lists.len() {
+                        1 => segments,
+                        _ => format!("{segments} weight {}", list.weight),
+                    }
+                });
+                let state = match (e.is_active, e.is_valid) {
+                    (true, true) => "active",
+                    (true, false) => "drops",
+                    (false, true) => "",
+                    (false, false) => "invalid",
+                };
+                [
+                    e.key.to_string(),
+                    format!("{name} ({from})"),
+                    e.candidate.preference.to_string(),
+                    lists.collect::<Vec<_>>().join(" | "),
+                    e.binding.map_or(String::new(), |label| label.to_string()),
+                    state.into(),
+                ]
+            }),
+        ),
+        RpcResponse::Flowspec(entries) => print_table(
+            ["Protocol", "Packets", "Actions", "State"],
+            entries.into_iter().map(|e| {
+                let state = match (e.is_feasible, e.is_best) {
+                    (false, _) => "invalid",
+                    (true, true) => "best",
+                    (true, false) => "",
+                };
+                [e.protocol, e.rule, e.actions, state.to_string()]
+            }),
+        ),
+        RpcResponse::Yang(state) => println!("{state:#}"),
+        RpcResponse::Config(config) => println!("{}", config.text.trim_end()),
+        RpcResponse::Srv6(sids) => print_table(
+            ["Segment", "Action"],
+            sids.into_iter().map(|s| [s.address.to_string(), s.action.to_string()]),
+        ),
         RpcResponse::Memory(m) => {
             println!("Iris daemon summary:");
             println!("  Routing tables:    {}", m.tables);
@@ -660,45 +1035,8 @@ fn print_response(resp: RpcResponse, show_all: bool) {
             println!("  ROA VRP records:   {}", m.roa_records);
             println!("  BFD sessions:      {}", m.bfd_sessions);
         }
-        RpcResponse::Routes(by_table) => {
-            for (table_name, entries) in by_table {
-                println!("Table {table_name}:");
-                if entries.is_empty() {
-                    println!("  (empty)");
-                    continue;
-                }
-                let tag = |r: &RouteEntry| {
-                    let flag = match (r.flags.filtered, r.flags.stale) {
-                        (true, _) => " [filtered]",
-                        (false, true) => " [stale]",
-                        (false, false) => "",
-                    };
-                    format!("[{} pref={}{flag}]", r.source, r.attrs.preference)
-                };
-                let pfx_width = entries.iter().map(|pr| pr.prefix.to_string().len()).max();
-                let pfx_width = pfx_width.unwrap_or(0);
-                let tag_width = entries.iter().flat_map(|pr| &pr.routes);
-                let tag_width = tag_width.map(|r| tag(r).len()).max().unwrap_or(0);
-                for pr in entries {
-                    for (idx, r) in pr.routes.iter().enumerate() {
-                        let best_mark = if idx == 0 && r.is_valid() { "*" } else { " " };
-                        let pfx_col = if idx == 0 {
-                            pr.prefix.to_string()
-                        } else {
-                            String::new()
-                        };
-                        println!(
-                            "  {pfx_col:<pfx_width$} {best_mark} {:<tag_width$} {}",
-                            tag(r),
-                            r.attrs.dest
-                        );
-                        if show_all {
-                            print_route_details(r);
-                        }
-                    }
-                }
-            }
-        }
+        // Printed by `RoutePrinter` as they come in
+        RpcResponse::Routes(_) | RpcResponse::RoutesEnd => {}
         RpcResponse::LpmHit { table, route } => match route {
             Some(r) => {
                 println!(
@@ -765,9 +1103,9 @@ mod tests {
             ["a-rather-long-protocol-name", "bgp", "up"],
             ["k4", "kernel", ""],
         ]
-        .map(|row| row.map(str::to_string));
+        .map(|row| row.map(str::to_string).to_vec());
         assert_eq!(
-            format_table(["Name", "Proto", "Info"], &rows),
+            format_rows(&["Name", "Proto", "Info"].map(str::to_string), &rows),
             "Name                         Proto   Info\n\
              a-rather-long-protocol-name  bgp     up\n\
              k4                           kernel\n"

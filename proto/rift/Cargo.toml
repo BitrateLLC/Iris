@@ -1,0 +1,17 @@
+[package]
+name = "iris-rift"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+iris-auth.workspace = true
+iris-types.workspace = true
+iris-rib.workspace = true
+iris-core.workspace = true
+iris-sys.workspace = true
+ipnet.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

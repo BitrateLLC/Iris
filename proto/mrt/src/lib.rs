@@ -5,26 +5,34 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_bgp::packet::{
-    ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, BgpOrigin, PathAttribute, UpdateMessage,
-    encode_message,
+    ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, BgpCodecOpts, PathAttribute, UpdateMessage,
+    encode_message_opts,
 };
-use iris_rib::{ChannelConfig, PrefixRoutes};
+use iris_bgp::record::{attributes_of, next_hop_of};
+use iris_rib::{ChannelConfig, PrefixRoutes, RoutingTableHandle};
 use iris_types::{
-    ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteDest, RouteSource, as_path_first_as,
+    ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteSource, as_path_first_as,
 };
-use tokio::sync::mpsc;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 pub const MRT_TYPE_TABLE_DUMP_V2: u16 = 13;
 pub const MRT_SUBTYPE_PEER_INDEX_TABLE: u16 = 1;
 pub const MRT_SUBTYPE_RIB_IPV4_UNICAST: u16 = 2;
 pub const MRT_SUBTYPE_RIB_IPV6_UNICAST: u16 = 4;
+/// RFC 8050: the same records with a path identifier in each entry.
+pub const MRT_SUBTYPE_RIB_IPV4_UNICAST_ADDPATH: u16 = 8;
+pub const MRT_SUBTYPE_RIB_IPV6_UNICAST_ADDPATH: u16 = 10;
 
 /// Wraps a payload with a 12-byte RFC 6396 MRT Common Header.
 pub fn encode_mrt_record(timestamp: u32, mrt_type: u16, subtype: u16, payload: &[u8]) -> Vec<u8> {
@@ -37,193 +45,203 @@ pub fn encode_mrt_record(timestamp: u32, mrt_type: u16, subtype: u16, payload: &
     out
 }
 
-/// Encodes a routing table snapshot as a complete RFC 6396 `TABLE_DUMP_V2` binary stream.
-pub fn encode_table_dump_v2(
+/// The key of the peer that all routes from elsewhere are listed under (MRT-4)
+const NON_BGP_PEER_KEY: &str = "__iris_non_bgp__";
+
+/// Encodes a table as RFC 6396 `TABLE_DUMP_V2` a few routes at a time. The list of peers belongs
+/// at the beginning of the file, but is only known at the end.
+pub struct TableDump {
     collector_id: Ipv4Addr,
-    view_name: &str,
-    routes: &[PrefixRoutes],
-) -> Vec<u8> {
-    encode_table_dump_v2_with_as(collector_id, view_name, 0, routes)
+    /// For iBGP peers without `BgpPeerAs` in their routes (REV-19 / MRT-1)
+    local_as: u32,
+    timestamp: u32,
+    peer_index: HashMap<String, u16>,
+    peers: Vec<(IpAddr, Ipv4Addr, u32)>,
+    sequence: u32,
 }
 
-/// Encodes an RFC 6396 `TABLE_DUMP_V2` stream, using `local_as` for iBGP peers when `BgpPeerAs`
-/// is not present on the route attributes (REV-19 / MRT-1).
-pub fn encode_table_dump_v2_with_as(
-    collector_id: Ipv4Addr,
-    view_name: &str,
-    local_as: u32,
-    routes: &[PrefixRoutes],
-) -> Vec<u8> {
-    let now_ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as u32;
+impl TableDump {
+    pub fn new(collector_id: Ipv4Addr, local_as: u32) -> Self {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        Self {
+            collector_id,
+            local_as,
+            timestamp: now.unwrap_or_default().as_secs() as u32,
+            peer_index: HashMap::new(),
+            peers: Vec::new(),
+            sequence: 0,
+        }
+    }
 
-    // 1. Collect unique peers: BIRD-style single empty peer (0.0.0.0 / AS0) for all non-BGP routes
-    // (MRT-4), and per-BGP-peer entries keyed by proto_name (MRT-1).
-    let mut peer_index: HashMap<String, u16> = HashMap::new();
-    let mut peers: Vec<(IpAddr, Ipv4Addr, u32)> = Vec::new();
-    const NON_BGP_PEER_KEY: &str = "__iris_non_bgp__";
-    for pr in routes {
-        for r in &pr.routes {
-            if r.attrs.source != RouteSource::Bgp {
-                if !peer_index.contains_key(NON_BGP_PEER_KEY) {
-                    let idx = peers.len() as u16;
-                    peer_index.insert(NON_BGP_PEER_KEY.to_string(), idx);
-                    peers.push((IpAddr::V4(Ipv4Addr::UNSPECIFIED), Ipv4Addr::UNSPECIFIED, 0));
+    /// The record with all peers that the routes so far have come from
+    pub fn peer_table(&self, view_name: &str) -> Vec<u8> {
+        // Encode PEER_INDEX_TABLE (Type 13, Subtype 1)
+        let mut pit = Vec::new();
+        pit.extend_from_slice(&self.collector_id.octets());
+        let view_bytes = view_name.as_bytes();
+        pit.extend_from_slice(&(view_bytes.len() as u16).to_be_bytes());
+        pit.extend_from_slice(view_bytes);
+        pit.extend_from_slice(&(self.peers.len() as u16).to_be_bytes());
+        for (peer_ip, peer_bgp_id, peer_as) in &self.peers {
+            match peer_ip {
+                IpAddr::V4(v4) => {
+                    pit.push(0x02); // Peer Type: IPv4 (bit 0 = 0) + 4-byte ASN (bit 1 = 1)
+                    pit.extend_from_slice(&peer_bgp_id.octets());
+                    pit.extend_from_slice(&v4.octets());
                 }
-                continue;
+                IpAddr::V6(v6) => {
+                    pit.push(0x03); // Peer Type: IPv6 (bit 0 = 1) + 4-byte ASN (bit 1 = 1)
+                    pit.extend_from_slice(&peer_bgp_id.octets());
+                    pit.extend_from_slice(&v6.octets());
+                }
             }
-            if !peer_index.contains_key(&r.source.proto_name) {
-                let idx = peers.len() as u16;
-                peer_index.insert(r.source.proto_name.clone(), idx);
-                let peer_ip = r.attrs.from.unwrap_or(IpAddr::V4(collector_id));
-                let peer_bgp_id = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpPeerRouterId) {
-                    Some(ExtAttrValue::Ipv4(rid)) => *rid,
-                    _ => match peer_ip {
-                        IpAddr::V4(v4) => v4,
-                        IpAddr::V6(_) => collector_id,
-                    },
-                };
-                // MRT-1 / REV-19: Prefer exact negotiated `BgpPeerAs`; otherwise on iBGP use
-                // `local_as` (not 0!), and on eBGP infer from leftmost AS_PATH.
-                let is_ebgp = !matches!(
-                    r.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
-                    Some(ExtAttrValue::Bool(false))
-                );
-                let peer_as = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpPeerAs) {
-                    Some(ExtAttrValue::U32(asn)) => *asn,
-                    _ if is_ebgp => match r.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-                        Some(ExtAttrValue::AsPath(path)) => as_path_first_as(path).unwrap_or(0),
-                        _ => 0,
-                    },
-                    _ => local_as,
-                };
-                peers.push((peer_ip, peer_bgp_id, peer_as));
-            }
-        }
-    }
-
-    // 2. Encode PEER_INDEX_TABLE (Type 13, Subtype 1)
-    let mut pit = Vec::new();
-    pit.extend_from_slice(&collector_id.octets());
-    let view_bytes = view_name.as_bytes();
-    pit.extend_from_slice(&(view_bytes.len() as u16).to_be_bytes());
-    pit.extend_from_slice(view_bytes);
-    pit.extend_from_slice(&(peers.len() as u16).to_be_bytes());
-    for (peer_ip, peer_bgp_id, peer_as) in &peers {
-        match peer_ip {
-            IpAddr::V4(v4) => {
-                pit.push(0x02); // Peer Type: IPv4 (bit 0 = 0) + 4-byte ASN (bit 1 = 1)
-                pit.extend_from_slice(&peer_bgp_id.octets());
-                pit.extend_from_slice(&v4.octets());
-            }
-            IpAddr::V6(v6) => {
-                pit.push(0x03); // Peer Type: IPv6 (bit 0 = 1) + 4-byte ASN (bit 1 = 1)
-                pit.extend_from_slice(&peer_bgp_id.octets());
-                pit.extend_from_slice(&v6.octets());
-            }
-        }
-        pit.extend_from_slice(&peer_as.to_be_bytes());
-    }
-
-    let mut dump = encode_mrt_record(
-        now_ts,
-        MRT_TYPE_TABLE_DUMP_V2,
-        MRT_SUBTYPE_PEER_INDEX_TABLE,
-        &pit,
-    );
-
-    // 3. Encode each prefix as RIB_IPV4_UNICAST or RIB_IPV6_UNICAST
-    for (seq, pr) in routes.iter().enumerate() {
-        let subtype = match pr.prefix {
-            NetAddr::V4(_) => MRT_SUBTYPE_RIB_IPV4_UNICAST,
-            NetAddr::V6(_) => MRT_SUBTYPE_RIB_IPV6_UNICAST,
-        };
-        let mut body = Vec::new();
-        body.extend_from_slice(&(seq as u32).to_be_bytes());
-        match pr.prefix {
-            NetAddr::V4(v4) => {
-                let plen = v4.prefix_len();
-                let nbytes = usize::from(plen).div_ceil(8);
-                body.push(plen);
-                body.extend_from_slice(&v4.network().octets()[..nbytes]);
-            }
-            NetAddr::V6(v6) => {
-                let plen = v6.prefix_len();
-                let nbytes = usize::from(plen).div_ceil(8);
-                body.push(plen);
-                body.extend_from_slice(&v6.network().octets()[..nbytes]);
-            }
-        }
-        // MRT-3: Pre-encode entries so any route with oversized attributes (> 4096B) is skipped
-        // cleanly instead of emitting a corrupt empty-attribute RIB entry.
-        let mut encoded_entries: Vec<(u16, u32, Vec<u8>)> = Vec::with_capacity(pr.routes.len());
-        for r in &pr.routes {
-            let Some(raw_attrs) = serialize_route_bgp_attrs(r) else {
-                warn!(prefix = %pr.prefix, proto = %r.source.proto_name, "MRT-3: skipping route with oversized BGP attributes");
-                continue;
-            };
-            let peer_key = if r.attrs.source == RouteSource::Bgp {
-                r.source.proto_name.as_str()
-            } else {
-                NON_BGP_PEER_KEY
-            };
-            let pidx = *peer_index.get(peer_key).unwrap_or(&0);
-            let orig_ts = r
-                .last_modified
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as u32;
-            encoded_entries.push((pidx, orig_ts, raw_attrs));
-        }
-        if encoded_entries.is_empty() {
-            continue;
-        }
-        body.extend_from_slice(&(encoded_entries.len() as u16).to_be_bytes());
-        for (pidx, orig_ts, raw_attrs) in encoded_entries {
-            body.extend_from_slice(&pidx.to_be_bytes());
-            body.extend_from_slice(&orig_ts.to_be_bytes());
-            body.extend_from_slice(&(raw_attrs.len() as u16).to_be_bytes());
-            body.extend_from_slice(&raw_attrs);
+            pit.extend_from_slice(&peer_as.to_be_bytes());
         }
 
-        dump.extend_from_slice(&encode_mrt_record(
-            now_ts,
+        encode_mrt_record(
+            self.timestamp,
             MRT_TYPE_TABLE_DUMP_V2,
-            subtype,
-            &body,
-        ));
+            MRT_SUBTYPE_PEER_INDEX_TABLE,
+            &pit,
+        )
     }
 
-    dump
+    fn add_peers(&mut self, routes: &[PrefixRoutes]) {
+        for pr in routes {
+            for r in &pr.routes {
+                if r.attrs.source != RouteSource::Bgp {
+                    if !self.peer_index.contains_key(NON_BGP_PEER_KEY) {
+                        let idx = self.peers.len() as u16;
+                        self.peer_index.insert(NON_BGP_PEER_KEY.to_string(), idx);
+                        self.peers.push((IpAddr::V4(Ipv4Addr::UNSPECIFIED), Ipv4Addr::UNSPECIFIED, 0));
+                    }
+                    continue;
+                }
+                if !self.peer_index.contains_key(&r.source.proto_name) {
+                    let idx = self.peers.len() as u16;
+                    self.peer_index.insert(r.source.proto_name.clone(), idx);
+                    let peer_ip = r.attrs.from.unwrap_or(IpAddr::V4(self.collector_id));
+                    let peer_bgp_id = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpPeerRouterId) {
+                        Some(ExtAttrValue::Ipv4(rid)) => *rid,
+                        _ => match peer_ip {
+                            IpAddr::V4(v4) => v4,
+                            IpAddr::V6(_) => self.collector_id,
+                        },
+                    };
+                    // MRT-1 / REV-19: Prefer exact negotiated `BgpPeerAs`; otherwise on iBGP use
+                    // `local_as` (not 0!), and on eBGP infer from leftmost AS_PATH.
+                    let is_ebgp = !matches!(
+                        r.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
+                        Some(ExtAttrValue::Bool(false))
+                    );
+                    let peer_as = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpPeerAs) {
+                        Some(ExtAttrValue::U32(asn)) => *asn,
+                        _ if is_ebgp => match r.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+                            Some(ExtAttrValue::AsPath(path)) => as_path_first_as(path).unwrap_or(0),
+                            _ => 0,
+                        },
+                        _ => self.local_as,
+                    };
+                    self.peers.push((peer_ip, peer_bgp_id, peer_as));
+                }
+            }
+        }
+    }
+
+    /// The records of the next routes
+    pub fn add_routes(&mut self, routes: &[PrefixRoutes]) -> Vec<u8> {
+        self.add_peers(routes);
+        let mut out = Vec::new();
+        // Each prefix becomes RIB_IPV4_UNICAST or RIB_IPV6_UNICAST.
+        for pr in routes {
+            let (subtype, addpath_subtype) = match pr.prefix {
+                NetAddr::V4(_) => (
+                    MRT_SUBTYPE_RIB_IPV4_UNICAST,
+                    MRT_SUBTYPE_RIB_IPV4_UNICAST_ADDPATH,
+                ),
+                NetAddr::V6(_) | NetAddr::V6From(..) => (
+                    MRT_SUBTYPE_RIB_IPV6_UNICAST,
+                    MRT_SUBTYPE_RIB_IPV6_UNICAST_ADDPATH,
+                ),
+            };
+            let mut body = Vec::new();
+            body.extend_from_slice(&self.sequence.to_be_bytes());
+            match pr.prefix {
+                NetAddr::V4(v4) => {
+                    let plen = v4.prefix_len();
+                    let nbytes = usize::from(plen).div_ceil(8);
+                    body.push(plen);
+                    body.extend_from_slice(&v4.network().octets()[..nbytes]);
+                }
+                NetAddr::V6(v6) | NetAddr::V6From(v6, _) => {
+                    let plen = v6.prefix_len();
+                    let nbytes = usize::from(plen).div_ceil(8);
+                    body.push(plen);
+                    body.extend_from_slice(&v6.network().octets()[..nbytes]);
+                }
+            }
+            // MRT-3: Pre-encode entries so any route with oversized attributes (> 4096B) is skipped
+            // cleanly instead of emitting a corrupt empty-attribute RIB entry.
+            let mut plain: Vec<(u16, u32, u32, Vec<u8>)> = Vec::with_capacity(pr.routes.len());
+            let mut addpath = Vec::new();
+            for r in &pr.routes {
+                let Some(raw_attrs) = serialize_route_bgp_attrs(r) else {
+                    warn!(prefix = %pr.prefix, proto = %r.source.proto_name, "MRT-3: skipping route with oversized BGP attributes");
+                    continue;
+                };
+                let peer_key = if r.attrs.source == RouteSource::Bgp {
+                    r.source.proto_name.as_str()
+                } else {
+                    NON_BGP_PEER_KEY
+                };
+                let pidx = *self.peer_index.get(peer_key).unwrap_or(&0);
+                let orig_ts = r
+                    .last_modified
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as u32;
+                let path_id = if r.attrs.source == RouteSource::Bgp {
+                    r.source.path_id as u32
+                } else {
+                    0
+                };
+                let entries = if path_id == 0 { &mut plain } else { &mut addpath };
+                entries.push((pidx, orig_ts, path_id, raw_attrs));
+            }
+
+            for (subtype, entries) in [(subtype, plain), (addpath_subtype, addpath)] {
+                if entries.is_empty() {
+                    continue;
+                }
+                let mut record = body.clone();
+                record.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+                for (pidx, orig_ts, path_id, raw_attrs) in entries {
+                    record.extend_from_slice(&pidx.to_be_bytes());
+                    record.extend_from_slice(&orig_ts.to_be_bytes());
+                    if subtype == addpath_subtype {
+                        record.extend_from_slice(&path_id.to_be_bytes());
+                    }
+                    record.extend_from_slice(&(raw_attrs.len() as u16).to_be_bytes());
+                    record.extend_from_slice(&raw_attrs);
+                }
+                out.extend_from_slice(&encode_mrt_record(
+                    self.timestamp,
+                    MRT_TYPE_TABLE_DUMP_V2,
+                    subtype,
+                    &record,
+                ));
+            }
+            self.sequence = self.sequence.wrapping_add(1);
+        }
+        out
+    }
 }
 
 /// Extracts raw RFC 4271 + RFC 6396 §4.3.4 Path Attributes bytes for MRT RIB entry embedding.
-/// Returns `None` if attribute encoding exceeds BGP 4096-byte limit (MRT-3).
+/// Returns `None` if attribute encoding exceeds the limit of a BGP message (MRT-3).
 fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Option<Vec<u8>> {
-    let origin = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpOrigin) {
-        Some(ExtAttrValue::U32(1)) => BgpOrigin::Egp,
-        Some(ExtAttrValue::U32(2)) => BgpOrigin::Incomplete,
-        _ => BgpOrigin::Igp,
-    };
-    let mut attrs = vec![PathAttribute::Origin(origin)];
-    let as_path = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-        Some(ExtAttrValue::AsPath(segs)) => segs.clone(),
-        _ => Vec::new(),
-    };
-    attrs.push(PathAttribute::AsPath(as_path));
-
-    // Prefer original BGP NEXT_HOP ext attr over recursively resolved IGP gateway
-    let bgp_nh: Option<IpAddr> = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHop) {
-        Some(ExtAttrValue::Ip(ip)) => Some(*ip),
-        Some(ExtAttrValue::Ipv4(v4)) => Some(IpAddr::V4(*v4)),
-        _ => match &route.attrs.dest {
-            RouteDest::Unicast(nhs) => nhs.first().and_then(|n| n.gateway),
-            _ => None,
-        },
-    };
-    match (route.prefix, bgp_nh) {
+    let mut attrs = attributes_of(route);
+    match (route.prefix, next_hop_of(route)) {
         (NetAddr::V4(_), Some(IpAddr::V4(gw))) => {
             attrs.push(PathAttribute::NextHop(gw));
         }
@@ -241,55 +259,6 @@ fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Option<Vec<u8>> 
         }
         _ => {}
     }
-    if let Some(ExtAttrValue::U32(lp)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpLocalPref) {
-        attrs.push(PathAttribute::LocalPref(*lp));
-    }
-    if let Some(ExtAttrValue::U32(med)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpMed) {
-        attrs.push(PathAttribute::Med(*med));
-    }
-    if let Some(ExtAttrValue::Bool(true)) =
-        route.attrs.ext_attrs.get(&ExtAttrKey::BgpAtomicAggregate)
-    {
-        attrs.push(PathAttribute::AtomicAggregate);
-    }
-    if let Some(ExtAttrValue::Aggregator(asn, id)) =
-        route.attrs.ext_attrs.get(&ExtAttrKey::BgpAggregator)
-    {
-        attrs.push(PathAttribute::Aggregator { asn: *asn, ip: *id });
-    }
-    if let Some(ExtAttrValue::Communities(comms)) =
-        route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity)
-        && !comms.is_empty() {
-            attrs.push(PathAttribute::Communities(comms.clone()));
-        }
-    if let Some(ExtAttrValue::ExtCommunities(ecomms)) =
-        route.attrs.ext_attrs.get(&ExtAttrKey::BgpExtCommunity)
-        && !ecomms.is_empty() {
-            attrs.push(PathAttribute::ExtCommunities(ecomms.clone()));
-        }
-    if let Some(ExtAttrValue::LargeCommunities(lcomms)) =
-        route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity)
-        && !lcomms.is_empty() {
-            attrs.push(PathAttribute::LargeCommunities(lcomms.clone()));
-        }
-    if let Some(ExtAttrValue::Ipv4(oid)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpOriginatorId) {
-        attrs.push(PathAttribute::OriginatorId(*oid));
-    }
-    if let Some(ExtAttrValue::Ipv4List(cl)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpClusterList)
-        && !cl.is_empty() {
-            attrs.push(PathAttribute::ClusterList(cl.clone()));
-        }
-    if let Some(ExtAttrValue::RawAttrs(raw)) =
-        route.attrs.ext_attrs.get(&ExtAttrKey::BgpUnknownTransitive)
-    {
-        for (flags, type_code, data) in raw {
-            attrs.push(PathAttribute::Unknown {
-                flags: *flags,
-                type_code: *type_code,
-                data: data.clone(),
-            });
-        }
-    }
     // Reuse BGP UPDATE encoder to get exact RFC 4271 attribute wire bytes
     let dummy_upd = iris_bgp::BgpMessage::Update(UpdateMessage {
         withdrawn_routes: Vec::new(),
@@ -298,7 +267,8 @@ fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Option<Vec<u8>> 
         nlri: Vec::new(),
         nlri_path_ids: Vec::new(),
     });
-    if let Ok(frame) = encode_message(&dummy_upd, true) {
+    let opts = BgpCodecOpts::new(true, false).with_extended_messages(true);
+    if let Ok(frame) = encode_message_opts(&dummy_upd, opts) {
         // BGP header (19) + withdrawn_len (2) + attr_len (2) = 23
         if frame.len() >= 23 {
             return Some(frame[23..].to_vec());
@@ -381,44 +351,70 @@ impl MrtProtocol {
     pub fn new(cfg: MrtConfig) -> Self {
         Self { cfg }
     }
+}
 
-    async fn perform_dump(&self, ctx: &ProtocolContext) -> anyhow::Result<usize> {
-        let Some(table) = ctx.tables.get(&self.cfg.table).await else {
-            anyhow::bail!("table '{}' not found", self.cfg.table);
-        };
-        let routes = table.query_routes(None).await?;
-        let bytes = encode_table_dump_v2_with_as(
-            ctx.router_id,
-            &self.cfg.table,
-            self.cfg.local_as.unwrap_or(0),
-            &routes,
-        );
-        let dest_path = format_mrt_filename(&self.cfg.filename, &self.cfg.table, SystemTime::now());
-        if let Some(parent) = dest_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            let _ = tokio::fs::create_dir_all(parent).await;
-        }
-        // Atomic write: write to temporary sibling file, then rename into place
-        let tmp_name = format!(
-            "{}.tmp",
-            dest_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("iris.mrt")
-        );
-        let tmp_path = dest_path.with_file_name(tmp_name);
-        tokio::fs::write(&tmp_path, &bytes).await?;
-        tokio::fs::rename(&tmp_path, &dest_path).await?;
-        info!(
-            protocol = %self.cfg.name,
-            file = %dest_path.display(),
-            prefixes = routes.len(),
-            bytes = bytes.len(),
-            "wrote MRT TABLE_DUMP_V2 snapshot"
-        );
-        Ok(routes.len())
+/// A file that must not stay
+struct Temporary(PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
+}
+
+/// Writes one file with the whole table.
+async fn dump(cfg: MrtConfig, table: RoutingTableHandle, router_id: Ipv4Addr) -> anyhow::Result<()> {
+    let dest = format_mrt_filename(&cfg.filename, &cfg.table, SystemTime::now());
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let sibling = |suffix: &str| {
+        let mut name = dest.file_name().unwrap_or("iris.mrt".as_ref()).to_os_string();
+        name.push(suffix);
+        Temporary(dest.with_file_name(name))
+    };
+    // Whoever reads the file never sees half of it.
+    let (routes, whole) = (sibling(".routes.tmp"), sibling(".tmp"));
+    let (prefixes, bytes) = write_dump(&cfg, table, router_id, &routes.0, &whole.0).await?;
+    tokio::fs::rename(&whole.0, &dest).await?;
+    info!(
+        protocol = %cfg.name,
+        file = %dest.display(),
+        prefixes,
+        bytes,
+        "wrote MRT TABLE_DUMP_V2 snapshot"
+    );
+    Ok(())
+}
+
+/// Returns the number of prefixes and bytes.
+async fn write_dump(
+    cfg: &MrtConfig,
+    table: RoutingTableHandle,
+    router_id: Ipv4Addr,
+    routes_path: &Path,
+    whole_path: &Path,
+) -> anyhow::Result<(usize, u64)> {
+    let mut dump = TableDump::new(router_id, cfg.local_as.unwrap_or(0));
+    let mut prefixes = 0;
+    let mut routes_file = File::create(routes_path).await?;
+    let mut walk = table.walk(None);
+    while let Some(mut routes) = walk.next().await? {
+        // The format has no place for a source prefix.
+        routes.retain(|r| r.prefix.source().is_none());
+        prefixes += routes.len();
+        routes_file.write_all(&dump.add_routes(&routes)).await?;
+    }
+    routes_file.flush().await?;
+    let mut routes_file = File::open(routes_path).await?;
+    let mut whole = File::create(whole_path).await?;
+    let peers = dump.peer_table(&cfg.table);
+    whole.write_all(&peers).await?;
+    let bytes = tokio::io::copy(&mut routes_file, &mut whole).await?;
+    whole.flush().await?;
+    Ok((prefixes, peers.len() as u64 + bytes))
 }
 
 #[async_trait]
@@ -451,20 +447,44 @@ impl Protocol for MrtProtocol {
         let since = SystemTime::now();
         let mut dump_count = 0u64;
         let mut ticker = tokio::time::interval(Duration::from_secs(self.cfg.period_secs.max(5)));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         ticker.tick().await;
+        let start = || async {
+            let Some(table) = ctx.tables.get(&self.cfg.table).await else {
+                anyhow::bail!("table '{}' not found", self.cfg.table);
+            };
+            dump(self.cfg.clone(), table, ctx.router_id).await
+        };
+        // The dump that is being written, and those who want to know when it is done
+        let mut running: Option<Pin<Box<_>>> = None;
+        let mut waiting: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
 
         loop {
+            let is_idle = running.is_none();
+            let done = async {
+                match &mut running {
+                    Some(dump) => dump.await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = ctx.cancel.cancelled() => {
                     debug!(protocol = %self.cfg.name, "MRT dumper cancelled");
                     break;
                 }
-                _ = ticker.tick() => {
-                    match self.perform_dump(&ctx).await {
-                        Ok(_) => dump_count += 1,
+                result = done => {
+                    let result: anyhow::Result<()> = result;
+                    running = None;
+                    match &result {
+                        Ok(()) => dump_count += 1,
                         Err(err) => warn!(protocol = %self.cfg.name, error = %err, "MRT dump failed"),
                     }
+                    let result = result.map_err(|e| e.to_string());
+                    for reply in waiting.drain(..) {
+                        let _ = reply.send(result.clone());
+                    }
                 }
+                _ = ticker.tick(), if is_idle => running = Some(Box::pin(start())),
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(ProtoCmd::GetStatus(reply)) => {
@@ -478,16 +498,17 @@ impl Protocol for MrtProtocol {
                             });
                         }
                         Some(ProtoCmd::Reload(reply)) => {
-                            let res = self.perform_dump(&ctx).await.map(|_| {
-                                dump_count += 1;
-                            }).map_err(|e| e.to_string());
-                            let _ = reply.send(res);
+                            waiting.push(reply);
+                            if running.is_none() {
+                                running = Some(Box::pin(start()));
+                            }
                         }
                         Some(ProtoCmd::Shutdown) | None => break,
                     }
                 }
             }
         }
+        drop(running);
 
         let _ = ctx.channel.detach().await;
         Ok(())
@@ -497,9 +518,17 @@ impl Protocol for MrtProtocol {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_types::{Nexthop, RouteAttrs, RouteEntry, RouteSource, RouteSourceId};
+    use iris_types::{Nexthop, RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId};
     use std::str::FromStr;
     use std::sync::Arc;
+
+    fn encode(local_as: u32, routes: &[PrefixRoutes]) -> Vec<u8> {
+        let mut dump = TableDump::new(Ipv4Addr::new(10, 0, 0, 1), local_as);
+        // The parts of a dump make up the same file as all at once.
+        let parts = routes.chunks(1).map(|part| dump.add_routes(part));
+        let records = parts.collect::<Vec<_>>().concat();
+        [dump.peer_table("master4"), records].concat()
+    }
 
     #[test]
     fn encodes_valid_mrt_table_dump_v2_headers() {
@@ -522,7 +551,7 @@ mod tests {
             )],
         }];
 
-        let bytes = encode_table_dump_v2(Ipv4Addr::new(10, 0, 0, 1), "master4", &routes);
+        let bytes = encode(0, &routes);
         // First record is Type 13 (TABLE_DUMP_V2), Subtype 1 (PEER_INDEX_TABLE)
         assert!(bytes.len() > 24);
         assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), MRT_TYPE_TABLE_DUMP_V2);
@@ -540,6 +569,36 @@ mod tests {
             u16::from_be_bytes([bytes[second_off + 6], bytes[second_off + 7]]),
             MRT_SUBTYPE_RIB_IPV4_UNICAST
         );
+    }
+
+    #[test]
+    fn rfc8050_paths_of_one_peer_keep_their_identifiers() {
+        let prefix = NetAddr::from_str("192.0.2.0/24").unwrap();
+        let route = |path_id| {
+            let attrs = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
+            RouteEntry::new(prefix, RouteSourceId::new("bgp1", path_id), Arc::new(attrs))
+        };
+        let routes = [PrefixRoutes {
+            prefix,
+            routes: vec![route(0), route(7), route(9)],
+        }];
+        let dump = encode(0, &routes);
+        let mut records = Vec::new();
+        let mut rest = &dump[..];
+        while !rest.is_empty() {
+            let len = u32::from_be_bytes(rest[8..12].try_into().unwrap()) as usize;
+            records.push((u16::from_be_bytes([rest[6], rest[7]]), &rest[12..12 + len]));
+            rest = &rest[12 + len..];
+        }
+        let subtypes: Vec<u16> = records.iter().map(|r| r.0).collect();
+        assert_eq!(subtypes, [1, 2, 8]);
+        // Sequence (4), prefix (4), then the number of entries.
+        let paths = records[2].1;
+        assert_eq!(paths[8..10], [0, 2]);
+        // Peer (2), time (4), path identifier (4), attribute length (2).
+        assert_eq!(paths[16..20], [0, 0, 0, 7]);
+        let next = 22 + usize::from(u16::from_be_bytes([paths[20], paths[21]]));
+        assert_eq!(paths[next + 6..next + 10], [0, 0, 0, 9]);
     }
 
     #[test]
@@ -598,12 +657,7 @@ mod tests {
                 Arc::new(attrs),
             )],
         }];
-        let bytes = encode_table_dump_v2_with_as(
-            Ipv4Addr::new(10, 0, 0, 1),
-            "master4",
-            65001,
-            &routes,
-        );
+        let bytes = encode(65001, &routes);
         let pit_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
         let pit = &bytes[12..12 + pit_len];
         // Last 4 bytes of single-peer PEER_INDEX_TABLE are the 4-byte Peer AS

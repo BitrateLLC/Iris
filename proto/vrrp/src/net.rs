@@ -1,36 +1,19 @@
 //! Sockets of one virtual router: raw IP for receiving, Ethernet for sending.
 
 use std::io::{self, Read};
-use std::mem::MaybeUninit;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 
-use socket2::{
-    Domain, InterfaceIndexOrAddress, MaybeUninitSlice, MsgHdrMut, Protocol, SockAddr,
-    SockAddrStorage, Socket, Type,
-};
+use iris_sys::link::PacketSocket;
+use socket2::{Domain, InterfaceIndexOrAddress, Protocol, Socket, Type};
 use tokio::io::unix::AsyncFd;
 
 use crate::packet::{GROUP_V4, GROUP_V6, IP_PROTO_VRRP};
 
-const IPPROTO_IPV6: i32 = 41;
-const IPV6_HOPLIMIT: i32 = 52;
 const MAX_PACKET: usize = 2048;
-
-/// Linux `struct sockaddr_ll`
-#[repr(C)]
-struct SockaddrLl {
-    family: u16,
-    protocol: u16,
-    ifindex: i32,
-    hatype: u16,
-    pkttype: u8,
-    halen: u8,
-    addr: [u8; 8],
-}
 
 pub struct Sockets {
     rx: AsyncFd<Socket>,
-    tx: Socket,
+    tx: PacketSocket,
     ipv6: bool,
 }
 
@@ -52,25 +35,7 @@ impl Sockets {
             rx.join_multicast_v4_n(&GROUP_V4, &InterfaceIndexOrAddress::Index(ifindex))?;
         }
 
-        // Protocol 0: this socket never receives anything.
-        let tx = Socket::new(Domain::PACKET, Type::RAW, None)?;
-        tx.set_nonblocking(true)?;
-        let mut storage = SockAddrStorage::zeroed();
-        // SAFETY: `sockaddr_ll` consists of integers only and fits into `sockaddr_storage`.
-        unsafe {
-            *storage.view_as::<SockaddrLl>() = SockaddrLl {
-                family: i32::from(Domain::PACKET) as u16,
-                protocol: 0,
-                ifindex: ifindex as i32,
-                hatype: 0,
-                pkttype: 0,
-                halen: 0,
-                addr: [0; 8],
-            };
-        }
-        // SAFETY: the storage holds an address of the family and length given.
-        let addr = unsafe { SockAddr::new(storage, size_of::<SockaddrLl>() as u32) };
-        tx.bind(&addr)?;
+        let tx = PacketSocket::open(ifindex, PacketSocket::FRAMES, 0, &[])?;
         #[allow(deprecated)] // Its replacement needs a recent version of tokio.
         let rx = AsyncFd::new(rx)?;
         Ok(Self { rx, tx, ipv6 })
@@ -78,7 +43,7 @@ impl Sockets {
 
     /// Sends a complete Ethernet frame.
     pub fn send(&self, frame: &[u8]) -> io::Result<()> {
-        self.tx.send(frame).map(drop)
+        self.tx.send(frame)
     }
 
     /// The next VRRP packet that did not pass a router, with its source.
@@ -123,35 +88,7 @@ fn recv_v4(mut sock: &Socket) -> io::Result<Option<(IpAddr, Vec<u8>)>> {
 
 /// The checksum covers the destination address, so only the hop limit is checked here.
 fn recv_v6(sock: &Socket) -> io::Result<Option<(IpAddr, Vec<u8>)>> {
-    let mut buf = [MaybeUninit::new(0u8); MAX_PACKET];
-    let mut control = [MaybeUninit::new(0u8); 64];
-    let mut source = SockAddr::from(SocketAddr::from(([0u16; 8], 0)));
-    let mut bufs = [MaybeUninitSlice::new(&mut buf)];
-    let mut msg = MsgHdrMut::new()
-        .with_addr(&mut source)
-        .with_buffers(&mut bufs)
-        .with_control(&mut control);
-    let len = sock.recvmsg(&mut msg, 0)?;
-    let control_len = msg.control_len();
-    // SAFETY: both arrays were filled with zeros above.
-    let init = |bytes: &[MaybeUninit<u8>]| -> Vec<u8> {
-        bytes.iter().map(|b| unsafe { b.assume_init() }).collect()
-    };
-    let source = source.as_socket().map(|s| s.ip());
-    Ok(match (source, hop_limit(&init(&control[..control_len]))) {
-        (Some(source), Some(255)) => Some((source, init(&buf[..len]))),
-        _ => None,
-    })
-}
-
-/// Reads the only control message that was asked for: a `cmsghdr`, then an integer.
-fn hop_limit(control: &[u8]) -> Option<i32> {
-    let mut words = control
-        .get(size_of::<usize>()..)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|w| i32::from_ne_bytes(*w));
-    let (level, kind, value) = (words.next()?, words.next()?, words.next()?);
-    (level == IPPROTO_IPV6 && kind == IPV6_HOPLIMIT).then_some(value)
+    let packet = iris_sys::receive_v6(sock)?;
+    let is_near = packet.hop_limit == Some(255);
+    Ok(is_near.then_some((packet.source.ip(), packet.data)))
 }

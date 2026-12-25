@@ -37,6 +37,11 @@ fn aggregate_as_paths(paths: &[Vec<AsPathSegment>]) -> Vec<AsPathSegment> {
     if paths.is_empty() {
         return Vec::new();
     }
+    // RFC 5065 §5.2 forbids confederation members in an AS_SET.
+    let paths: Vec<Vec<&AsPathSegment>> = paths
+        .iter()
+        .map(|segs| segs.iter().filter(|s| !s.is_confed()).collect())
+        .collect();
     // Extract leading AS_SEQUENCE from each contributor
     let leading_seqs: Vec<&[u32]> = paths
         .iter()
@@ -64,21 +69,13 @@ fn aggregate_as_paths(paths: &[Vec<AsPathSegment>]) -> Vec<AsPathSegment> {
     }
 
     let mut remainder = BTreeSet::new();
-    for segs in paths {
+    for segs in &paths {
         for (idx, seg) in segs.iter().enumerate() {
-            match seg {
-                AsPathSegment::AsSequence(v) => {
-                    let start = if idx == 0 { common_len } else { 0 };
-                    for &asn in &v[start..] {
-                        remainder.insert(asn);
-                    }
-                }
-                AsPathSegment::AsSet(v) => {
-                    for &asn in v {
-                        remainder.insert(asn);
-                    }
-                }
-            }
+            let start = match seg {
+                AsPathSegment::AsSequence(_) if idx == 0 => common_len,
+                _ => 0,
+            };
+            remainder.extend(&seg.asns()[start..]);
         }
     }
     if !remainder.is_empty() {
@@ -308,6 +305,7 @@ impl Protocol for AggregatorProtocol {
                 ev = ctx.channel.recv_event() => {
                     let Some(ev) = ev else { break; };
                     match ev {
+                        RouteEvent::ImportLimit => {}
                         RouteEvent::FeedBegin => {
                             feeding = true;
                         }

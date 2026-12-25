@@ -89,7 +89,7 @@ fn matches(e: &OrfEntry, len: u8) -> bool {
 fn shortened(net: NetAddr, len: u8) -> Option<NetAddr> {
     Some(match net {
         NetAddr::V4(n) => NetAddr::V4(Ipv4Net::new(n.addr(), len).ok()?.trunc()),
-        NetAddr::V6(n) => NetAddr::V6(Ipv6Net::new(n.addr(), len).ok()?.trunc()),
+        NetAddr::V6(n) | NetAddr::V6From(n, _) => NetAddr::V6(Ipv6Net::new(n.addr(), len).ok()?.trunc()),
     })
 }
 

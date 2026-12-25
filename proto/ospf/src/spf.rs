@@ -1,1194 +1,812 @@
-//! OSPFv2 Link-State Database (LSDB), DR/BDR Election, and Dijkstra SPF Engine.
-//!
-//! Analogous to BIRD's `proto/ospf/lsalib.c`, `proto/ospf/iface.c`, and `proto/ospf/rt.c`.
+//! From the link state database to routes (RFC 2328 16, RFC 5340 4.8 and RFC 3101 2.5), and the
+//! election of designated routers.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 
-use ipnet::Ipv4Net;
-use iris_types::{NetAddr, Nexthop};
+use ipnet::IpNet;
+use iris_types::te::{LinkTe, Metric};
 
-use crate::packet::{
-    LINK_TYPE_P2P, LINK_TYPE_STUB, LINK_TYPE_TRANSIT, LSA_LS_INFINITY, LSA_MAX_AGE,
-    LSA_REFRESH_TIME, LSA_TYPE_SUMMARY_ASBR, LSA_TYPE_SUMMARY_NET, Lsa, LsaBody, LsaHeader,
-    LsrKey, lsa_seq_cmp,
+use crate::db::{Db, Scope};
+use crate::extended::LinkKey;
+use crate::flex::{Algorithm, Plan, all_attributes};
+use crate::lsa::{
+    ExternalBody, INFINITY, InterPrefixBody, InterRouterBody, IntraPrefixBody, Kind, Link,
+    LinkBody, LinkTo, NetworkBody, NetworkId, PREFIX_NO_UNICAST, ROUTER_BORDER, ROUTER_EXTERNAL,
+    RouterBody,
 };
+use crate::packet::{OPTION_R, OPTION_V6, Version};
+use crate::repair::Segment;
+use crate::{AreaKind, extended, srv6};
 
-/// Returns `true` if `mask` is a valid contiguous IPv4 prefix mask (e.g. `255.255.255.0`).
-fn is_contiguous_mask(mask: Ipv4Addr) -> bool {
-    let bits = u32::from(mask);
-    let inv = !bits;
-    (inv & inv.wrapping_add(1)) == 0
+pub const BACKBONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Hop {
+    pub index: u32,
+    pub interface: Arc<str>,
+    /// `None` if the destination itself is on the link.
+    pub gateway: Option<IpAddr>,
+    /// Of a backup path: where packets have to go before they can go their usual way
+    pub segments: Vec<Segment>,
 }
 
-/// In-memory Link-State Database storing Router (Type 1), Network (Type 2),
-/// Summary-Network (Type 3), Summary-ASBR (Type 4), and AS-External (Type 5) LSAs.
-#[derive(Debug, Default, Clone)]
-pub struct Lsdb {
-    pub router_lsas: HashMap<Ipv4Addr, Lsa>,
-    pub network_lsas: HashMap<Ipv4Addr, Lsa>,
-    /// Keyed by `(link_state_id, advertising_router)` for Type-3 Network-Summary LSAs.
-    pub summary_net_lsas: HashMap<(Ipv4Addr, Ipv4Addr), Lsa>,
-    /// Keyed by `(asbr_router_id, abr_router_id)` for Type-4 ASBR-Summary LSAs.
-    pub summary_asbr_lsas: HashMap<(Ipv4Addr, Ipv4Addr), Lsa>,
-    /// Keyed by `(link_state_id, advertising_router)` so multiple ASBRs can advertise the same prefix.
-    pub external_lsas: HashMap<(Ipv4Addr, Ipv4Addr), Lsa>,
-}
+/// An area and the router or network where the way through it ends.
+pub(crate) type Place = (Ipv4Addr, Vertex);
 
-impl Lsdb {
-    pub fn new() -> Self {
-        Self::default()
-    }
+pub type Hops = BTreeSet<Hop>;
 
-    pub fn get(&self, key: &LsrKey) -> Option<&Lsa> {
-        match key.lsa_type {
-            1 => self.router_lsas.get(&key.advertising_router),
-            2 => self.network_lsas.get(&key.link_state_id),
-            LSA_TYPE_SUMMARY_NET => self
-                .summary_net_lsas
-                .get(&(key.link_state_id, key.advertising_router)),
-            LSA_TYPE_SUMMARY_ASBR => self
-                .summary_asbr_lsas
-                .get(&(key.link_state_id, key.advertising_router)),
-            5 => self
-                .external_lsas
-                .get(&(key.link_state_id, key.advertising_router)),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` if `incoming` is strictly more recent than `existing` (RFC 2328 §13.1).
-    pub fn is_newer(incoming: &LsaHeader, existing: &LsaHeader) -> bool {
-        match lsa_seq_cmp(incoming.seq_num, existing.seq_num) {
-            Ordering::Greater => true,
-            Ordering::Less => false,
-            Ordering::Equal => {
-                if incoming.checksum != existing.checksum {
-                    incoming.checksum > existing.checksum
-                } else { incoming.age >= LSA_MAX_AGE && existing.age < LSA_MAX_AGE }
-            }
-        }
-    }
-
-    /// Installs an LSA if it is strictly newer (per RFC 2328 §13.1 signed sequence space)
-    /// or not yet present; handles `MaxAge` (3600s) flushes for all LSA types.
-    /// Returns `true` if the LSDB changed.
-    pub fn install(&mut self, lsa: Lsa) -> bool {
-        let is_max_age = lsa.header.age >= LSA_MAX_AGE;
-        match &lsa.body {
-            LsaBody::Router { .. } => {
-                let key = lsa.header.advertising_router;
-                if is_max_age {
-                    if let Some(existing) = self.router_lsas.get(&key)
-                        && lsa_seq_cmp(lsa.header.seq_num, existing.header.seq_num)
-                            != Ordering::Less
-                        {
-                            self.router_lsas.remove(&key);
-                            return true;
-                        }
-                    return false;
-                }
-                if let Some(existing) = self.router_lsas.get(&key)
-                    && !Self::is_newer(&lsa.header, &existing.header) {
-                        return false;
-                    }
-                self.router_lsas.insert(key, lsa);
-                true
-            }
-            LsaBody::Network { .. } => {
-                let key = lsa.header.link_state_id;
-                if is_max_age {
-                    if let Some(existing) = self.network_lsas.get(&key)
-                        && lsa_seq_cmp(lsa.header.seq_num, existing.header.seq_num)
-                            != Ordering::Less
-                        {
-                            self.network_lsas.remove(&key);
-                            return true;
-                        }
-                    return false;
-                }
-                if let Some(existing) = self.network_lsas.get(&key)
-                    && !Self::is_newer(&lsa.header, &existing.header) {
-                        return false;
-                    }
-                self.network_lsas.insert(key, lsa);
-                true
-            }
-            LsaBody::Summary { .. } => {
-                let key = (lsa.header.link_state_id, lsa.header.advertising_router);
-                let map = if lsa.header.lsa_type == LSA_TYPE_SUMMARY_ASBR {
-                    &mut self.summary_asbr_lsas
-                } else {
-                    &mut self.summary_net_lsas
-                };
-                if is_max_age {
-                    if let Some(existing) = map.get(&key)
-                        && lsa_seq_cmp(lsa.header.seq_num, existing.header.seq_num)
-                            != Ordering::Less
-                        {
-                            map.remove(&key);
-                            return true;
-                        }
-                    return false;
-                }
-                if let Some(existing) = map.get(&key)
-                    && !Self::is_newer(&lsa.header, &existing.header) {
-                        return false;
-                    }
-                map.insert(key, lsa);
-                true
-            }
-            LsaBody::AsExternal { .. } => {
-                let key = (lsa.header.link_state_id, lsa.header.advertising_router);
-                if is_max_age {
-                    if let Some(existing) = self.external_lsas.get(&key)
-                        && lsa_seq_cmp(lsa.header.seq_num, existing.header.seq_num)
-                            != Ordering::Less
-                        {
-                            self.external_lsas.remove(&key);
-                            return true;
-                        }
-                    return false;
-                }
-                if let Some(existing) = self.external_lsas.get(&key)
-                    && !Self::is_newer(&lsa.header, &existing.header) {
-                        return false;
-                    }
-                self.external_lsas.insert(key, lsa);
-                true
-            }
-            LsaBody::OpaqueRaw(_) => false,
-        }
-    }
-
-    /// Ages all LSAs in the LSDB by `elapsed_secs`.
-    ///
-    /// Remote LSAs reaching `MaxAge` (3600s) are purged (`changed = true`).
-    /// Self-originated LSAs reaching `LSRefreshTime` (1800s) are returned for caller refresh.
-    pub fn age_lsas(&mut self, elapsed_secs: u16, local_router_id: Ipv4Addr) -> (bool, Vec<Lsa>) {
-        let mut changed = false;
-        let mut to_refresh = Vec::new();
-
-        let mut age_map = |lsa: &mut Lsa| -> bool {
-            lsa.header.age = lsa.header.age.saturating_add(elapsed_secs).min(LSA_MAX_AGE);
-            if lsa.header.advertising_router == local_router_id {
-                if lsa.header.age >= LSA_REFRESH_TIME {
-                    to_refresh.push(lsa.clone());
-                }
-                true
-            } else if lsa.header.age >= LSA_MAX_AGE {
-                changed = true;
-                false
-            } else {
-                true
-            }
-        };
-
-        self.router_lsas.retain(|_, lsa| age_map(lsa));
-        self.network_lsas.retain(|_, lsa| age_map(lsa));
-        self.summary_net_lsas.retain(|_, lsa| age_map(lsa));
-        self.summary_asbr_lsas.retain(|_, lsa| age_map(lsa));
-        self.external_lsas.retain(|_, lsa| age_map(lsa));
-        (changed, to_refresh)
-    }
-
-    pub fn remove_external(&mut self, network_ip: Ipv4Addr, adv_router: Ipv4Addr) -> bool {
-        self.external_lsas.remove(&(network_ip, adv_router)).is_some()
-    }
-
-    pub fn all_headers(&self) -> Vec<LsaHeader> {
-        self.all_lsas().into_iter().map(|l| l.header).collect()
-    }
-
-    pub fn all_lsas(&self) -> Vec<Lsa> {
-        let mut out = Vec::with_capacity(self.len());
-        out.extend(self.router_lsas.values().cloned());
-        out.extend(self.network_lsas.values().cloned());
-        out.extend(self.summary_net_lsas.values().cloned());
-        out.extend(self.summary_asbr_lsas.values().cloned());
-        out.extend(self.external_lsas.values().cloned());
-        out
-    }
-
-    pub fn len(&self) -> usize {
-        self.router_lsas.len()
-            + self.network_lsas.len()
-            + self.summary_net_lsas.len()
-            + self.summary_asbr_lsas.len()
-            + self.external_lsas.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// Candidate descriptor for RFC 2328 §9.4 Broadcast DR/BDR election.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DrCandidate {
-    pub router_id: Ipv4Addr,
-    pub interface_ip: Ipv4Addr,
-    pub priority: u8,
-    /// DR interface IP currently declared by this router (`0.0.0.0` if none).
-    pub declared_dr: Ipv4Addr,
-    /// BDR interface IP currently declared by this router (`0.0.0.0` if none).
-    pub declared_bdr: Ipv4Addr,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DrElectionResult {
-    pub dr: Option<DrCandidate>,
-    pub bdr: Option<DrCandidate>,
-}
-
-fn best_candidate(iter: impl Iterator<Item = DrCandidate>) -> Option<DrCandidate> {
-    iter.max_by(|a, b| {
-        a.priority
-            .cmp(&b.priority)
-            .then_with(|| a.router_id.cmp(&b.router_id))
-    })
-}
-
-/// Executes non-preemptive RFC 2328 §9.4 DR / BDR election among eligible (`priority > 0`) routers.
-///
-/// Only routers in state `>= TwoWay` (plus self) should be passed in `candidates`.
-pub fn elect_dr_bdr(candidates: &[DrCandidate]) -> DrElectionResult {
-    let eligible: Vec<DrCandidate> = candidates
-        .iter()
-        .copied()
-        .filter(|c| c.priority > 0)
-        .collect();
-    if eligible.is_empty() {
-        return DrElectionResult {
-            dr: None,
-            bdr: None,
-        };
-    }
-
-    // Step 1: Elect BDR from eligible routers NOT declaring themselves DR.
-    let pick_bdr = |exclude_router: Option<Ipv4Addr>| -> Option<DrCandidate> {
-        let non_dr = eligible.iter().copied().filter(|c| {
-            c.declared_dr != c.interface_ip && Some(c.router_id) != exclude_router
-        });
-        let declared_bdrs = non_dr
-            .clone()
-            .filter(|c| c.declared_bdr == c.interface_ip);
-        best_candidate(declared_bdrs).or_else(|| best_candidate(non_dr))
-    };
-
-    let mut bdr = pick_bdr(None);
-
-    // Step 2: Elect DR from eligible routers declaring themselves DR (non-preemptive!).
-    // If none declared themselves DR, promote the newly elected BDR and re-elect BDR.
-    let declared_drs = eligible
-        .iter()
-        .copied()
-        .filter(|c| c.declared_dr == c.interface_ip);
-    let dr = match best_candidate(declared_drs) {
-        Some(incumbent_dr) => Some(incumbent_dr),
-        None => {
-            let promoted = bdr;
-            bdr = pick_bdr(promoted.map(|c| c.router_id));
-            promoted
-        }
-    };
-
-    DrElectionResult { dr, bdr }
-}
-
-/// First-hop metadata known locally for a direct OSPF neighbor router ID.
-#[derive(Debug, Clone)]
-pub struct DirectNeighborHop {
-    pub gateway: Ipv4Addr,
-    pub interface: Option<String>,
-}
-
-/// RFC 2328 §16.4.1 strict path-type preference ordering.
+/// In the order of preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum OspfRouteType {
-    IntraArea = 0,
-    InterArea = 1,
-    ExternalType1 = 2,
-    ExternalType2 = 3,
+pub enum RouteKind {
+    Intra,
+    Inter,
+    External1,
+    External2,
 }
 
-/// Route computed by Dijkstra SPF ready to be installed into Iris RIB (supports ECMP).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ComputedOspfRoute {
-    pub prefix: NetAddr,
-    pub route_type: OspfRouteType,
-    pub metric1: u32,
-    pub metric2: Option<u32>,
-    pub external_tag: Option<u32>,
-    pub nexthop: Nexthop,
-    pub nexthops: Vec<Nexthop>,
-    pub advertising_router: Ipv4Addr,
+pub struct Route {
+    pub kind: RouteKind,
+    /// Of external routes, only those from type-7 LSAs have one.
+    pub area: Option<Ipv4Addr>,
+    pub cost: u32,
+    /// Only for `External2`
+    pub cost2: u32,
+    pub tag: u32,
+    pub hops: Hops,
+    /// Who announced it
+    pub router: Ipv4Addr,
+    /// 0, or the flexible algorithm that found the way to a locator
+    pub algorithm: u8,
+    pub(crate) via: Option<Place>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-enum Vertex {
+impl Route {
+    /// The networks that this router is attached to need no route.
+    pub fn is_attached(&self) -> bool {
+        self.hops.is_empty() || self.hops.iter().any(|h| h.gateway.is_none())
+    }
+}
+
+/// The way to a router.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Path {
+    pub cost: u32,
+    pub hops: Hops,
+    /// Version 2: one of its addresses, on the network where the way ends
+    pub address: Option<IpAddr>,
+    /// As in its router LSA
+    pub flags: u8,
+    pub options: u32,
+    pub(crate) via: Option<Place>,
+}
+
+#[derive(Debug, Default)]
+pub struct Tables {
+    /// All reachable routers in each area
+    pub routers: BTreeMap<Ipv4Addr, BTreeMap<Ipv4Addr, Path>>,
+    /// AS boundary routers that only other border routers know
+    pub remote: BTreeMap<Ipv4Addr, Path>,
+    pub routes: BTreeMap<IpNet, Route>,
+    /// With a flexible algorithm: the ways to SRv6 locators
+    pub locators: BTreeMap<IpNet, Route>,
+}
+
+pub struct Input<'a> {
+    pub db: &'a Db,
+    pub router: Ipv4Addr,
+    pub areas: &'a [(Ipv4Addr, AreaKind)],
+    pub border: bool,
+    /// Our own links in each area and where they lead.
+    pub links: &'a BTreeMap<Ipv4Addr, Vec<(Link, Hop)>>,
+    /// The networks on our interfaces
+    pub attached: &'a BTreeMap<IpNet, Hop>,
+    /// The indexes of our virtual links with the areas that they go through
+    pub virtual_links: &'a BTreeMap<u32, Ipv4Addr>,
+    /// All areas that virtual links go through, no matter whose
+    pub transit: &'a BTreeSet<Ipv4Addr>,
+    /// `areas` are only those that know it.
+    pub(crate) algorithm: Option<&'a Algorithm>,
+}
+
+/// Networks come first, as the way from them to a router usually costs nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Vertex {
+    Network(NetworkId),
     Router(Ipv4Addr),
-    Network(Ipv4Addr),
 }
 
-fn direct_hop_for(rid: Ipv4Addr, direct_hops: &HashMap<Ipv4Addr, DirectNeighborHop>) -> Nexthop {
-    if let Some(dh) = direct_hops.get(&rid) {
-        Nexthop {
-            gateway: Some(IpAddr::V4(dh.gateway)),
-            interface: dh.interface.clone(),
-            weight: 1,
-            onlink: false,
-        }
-    } else {
-        Nexthop::via(IpAddr::V4(rid))
-    }
+#[derive(Debug, Clone, Default)]
+struct Node {
+    cost: u32,
+    hops: Hops,
+    /// Version 2, of a router: its side of the link where the way ends
+    end: u32,
 }
 
-fn has_back_link(lsdb: &Lsdb, from: Vertex, to: Vertex) -> bool {
-    match (from, to) {
-        (Vertex::Router(src_rid), Vertex::Router(dst_rid)) => {
-            let Some(lsa) = lsdb.router_lsas.get(&dst_rid) else {
-                return false;
-            };
-            let LsaBody::Router { ref links, .. } = lsa.body else {
-                return false;
-            };
-            links
-                .iter()
-                .any(|l| l.link_type == LINK_TYPE_P2P && l.link_id == src_rid)
-        }
-        (Vertex::Router(src_rid), Vertex::Network(dr_ip)) => {
-            let Some(lsa) = lsdb.network_lsas.get(&dr_ip) else {
-                return false;
-            };
-            let LsaBody::Network {
-                ref attached_routers,
-                ..
-            } = lsa.body
-            else {
-                return false;
-            };
-            attached_routers.contains(&src_rid)
-        }
-        (Vertex::Network(dr_ip), Vertex::Router(dst_rid)) => {
-            let Some(lsa) = lsdb.router_lsas.get(&dst_rid) else {
-                return false;
-            };
-            let LsaBody::Router { ref links, .. } = lsa.body else {
-                return false;
-            };
-            links
-                .iter()
-                .any(|l| l.link_type == LINK_TYPE_TRANSIT && l.link_id == dr_ip)
-        }
-        (Vertex::Network(_), Vertex::Network(_)) => false,
-    }
-}
-
-fn merge_hops(dst: &mut Vec<Nexthop>, src: &[Nexthop]) {
-    for nh in src {
-        if !dst.contains(nh) {
-            dst.push(nh.clone());
-        }
-    }
-}
-
-/// Executes RFC 2328 Dijkstra SPF rooted at `root_router_id` over `lsdb`
-/// (Intra-Area Type 1/2 + Inter-Area Type 3/4 + AS-External Type 5, with ECMP).
-pub fn compute_spf(
-    root_router_id: Ipv4Addr,
-    lsdb: &Lsdb,
-    direct_hops: &HashMap<Ipv4Addr, DirectNeighborHop>,
-) -> Vec<ComputedOspfRoute> {
-    let mut dist: HashMap<Vertex, u32> = HashMap::new();
-    let mut first_hops: HashMap<Vertex, Vec<Nexthop>> = HashMap::new();
-    // Tracks directly attached transit broadcast networks of `root_router_id`.
-    let mut direct_transit: HashSet<Vertex> = HashSet::new();
-    let mut heap: BinaryHeap<Reverse<(u32, Vertex)>> = BinaryHeap::new();
-
-    let root = Vertex::Router(root_router_id);
-    dist.insert(root, 0);
-    first_hops.insert(root, Vec::new());
-    heap.push(Reverse((0, root)));
-
-    while let Some(Reverse((cost, v))) = heap.pop() {
-        if dist.get(&v).copied().unwrap_or(u32::MAX) < cost {
-            continue;
-        }
-
-        match v {
-            Vertex::Router(rid) => {
-                let Some(lsa) = lsdb.router_lsas.get(&rid) else {
-                    continue;
+pub fn compute(input: &Input<'_>) -> Tables {
+    let mut tables = Tables::default();
+    let mut trees = BTreeMap::new();
+    // Virtual links of the backbone lead through the others.
+    let mut areas: Vec<_> = input.areas.iter().map(|(area, _)| *area).collect();
+    areas.sort_by_key(|area| *area == BACKBONE);
+    for area in areas {
+        let plan = input.algorithm.and_then(|a| a.areas.get(&area));
+        let graph = Area::read(input.db, area, plan);
+        let bodies = &graph.bodies;
+        let tree = shortest_paths(input, &graph, &tables);
+        let routers = tree.iter().filter_map(|(vertex, node)| match vertex {
+            Vertex::Router(id) => {
+                let body = bodies.get(id);
+                let path = Path {
+                    cost: node.cost,
+                    hops: node.hops.clone(),
+                    address: address_of(node.end).filter(|_| input.db.version == Version::V2),
+                    flags: body.map_or(0, |b| b.flags),
+                    options: body.map_or(0, |b| b.options),
+                    via: Some((area, *vertex)),
                 };
-                let LsaBody::Router { ref links, .. } = lsa.body else {
-                    continue;
-                };
-                let parent_hops = first_hops.get(&v).cloned().unwrap_or_default();
-                for link in links {
-                    let (next_v, edge_cost) = match link.link_type {
-                        LINK_TYPE_P2P => (Vertex::Router(link.link_id), u32::from(link.metric)),
-                        LINK_TYPE_TRANSIT => (Vertex::Network(link.link_id), u32::from(link.metric)),
-                        _ => continue,
-                    };
-                    // RFC 2328 §16.1: verify bidirectional link before traversing edge
-                    if !has_back_link(lsdb, v, next_v) {
-                        continue;
-                    }
-                    let next_cost = cost.saturating_add(edge_cost);
-                    let cur_cost = dist.get(&next_v).copied().unwrap_or(u32::MAX);
-                    if next_cost > cur_cost {
-                        continue;
-                    }
-
-                    let new_hops: Vec<Nexthop> = if rid == root_router_id {
-                        match next_v {
-                            Vertex::Router(nbr_rid) => vec![direct_hop_for(nbr_rid, direct_hops)],
-                            Vertex::Network(_) => Vec::new(),
-                        }
-                    } else if !parent_hops.is_empty() {
-                        parent_hops.clone()
-                    } else {
-                        continue;
-                    };
-
-                    if next_cost < cur_cost {
-                        dist.insert(next_v, next_cost);
-                        if rid == root_router_id && matches!(next_v, Vertex::Network(_)) {
-                            direct_transit.insert(next_v);
-                            first_hops.insert(next_v, Vec::new());
-                        } else {
-                            direct_transit.remove(&next_v);
-                            first_hops.insert(next_v, new_hops);
-                        }
-                        heap.push(Reverse((next_cost, next_v)));
-                    } else {
-                        // Equal-cost ECMP path: merge first hops
-                        if rid == root_router_id && matches!(next_v, Vertex::Network(_)) {
-                            direct_transit.insert(next_v);
-                        } else {
-                            let entry = first_hops.entry(next_v).or_default();
-                            merge_hops(entry, &new_hops);
-                        }
-                    }
-                }
+                Some((*id, path))
             }
-            Vertex::Network(dr_id) => {
-                let Some(lsa) = lsdb.network_lsas.get(&dr_id) else {
-                    continue;
-                };
-                let LsaBody::Network {
-                    ref attached_routers,
-                    ..
-                } = lsa.body
-                else {
-                    continue;
-                };
-                let is_direct = direct_transit.contains(&v);
-                let parent_hops = first_hops.get(&v).cloned().unwrap_or_default();
-                for &nbr_rid in attached_routers {
-                    if nbr_rid == root_router_id {
-                        continue;
-                    }
-                    let next_v = Vertex::Router(nbr_rid);
-                    if !has_back_link(lsdb, v, next_v) {
-                        continue;
-                    }
-                    let cur_cost = dist.get(&next_v).copied().unwrap_or(u32::MAX);
-                    if cost > cur_cost {
-                        continue;
-                    }
-                    let new_hops = if is_direct {
-                        vec![direct_hop_for(nbr_rid, direct_hops)]
-                    } else if !parent_hops.is_empty() {
-                        parent_hops.clone()
-                    } else {
-                        continue;
-                    };
-                    if cost < cur_cost {
-                        dist.insert(next_v, cost);
-                        first_hops.insert(next_v, new_hops);
-                        heap.push(Reverse((cost, next_v)));
-                    } else {
-                        let entry = first_hops.entry(next_v).or_default();
-                        merge_hops(entry, &new_hops);
-                    }
-                }
+            Vertex::Network(_) => None,
+        });
+        tables.routers.insert(area, routers.collect());
+        trees.insert(area, tree);
+    }
+    for (area, tree) in &trees {
+        intra_area(input, *area, tree, &mut tables.routes);
+    }
+    for &(area, _) in input.areas {
+        // Border routers only learn about other areas from the backbone.
+        if !input.border || area == BACKBONE {
+            inter_area(input, area, &mut tables);
+        }
+    }
+    if input.border && input.algorithm.is_none() {
+        for area in input.transit {
+            shortcuts(input, *area, &mut tables);
+        }
+    }
+    external(input, &mut tables);
+    srv6::add_routes(input, &mut tables);
+    tables
+}
+
+/// Links without an address have the index of the interface instead.
+fn address_of(own: u32) -> Option<IpAddr> {
+    let address = Ipv4Addr::from(own);
+    (address.octets()[0] != 0).then(|| address.into())
+}
+
+/// What the routers of an area say. In version 3, one may have several LSAs.
+pub fn router_bodies(db: &Db, area: Ipv4Addr) -> BTreeMap<Ipv4Addr, RouterBody> {
+    let mut out: BTreeMap<_, RouterBody> = BTreeMap::new();
+    for lsa in db.of_kind(Scope::Area(area), Kind::Router) {
+        let Some(body) = RouterBody::read(db.version, lsa) else {
+            continue;
+        };
+        match out.get_mut(&lsa.header.key.router) {
+            Some(all) => {
+                all.flags |= body.flags;
+                all.options |= body.options;
+                all.links.extend(body.links);
             }
-        }
-    }
-
-    let mut best_routes: HashMap<NetAddr, ComputedOspfRoute> = HashMap::new();
-
-    // 1. Intra-area Stub networks (Type 1 Router-LSA stubs)
-    for (&vertex, &v_cost) in &dist {
-        let Vertex::Router(rid) = vertex else {
-            continue;
-        };
-        if rid == root_router_id {
-            continue;
-        }
-        let Some(hops) = first_hops.get(&vertex).filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        let Some(lsa) = lsdb.router_lsas.get(&rid) else {
-            continue;
-        };
-        let LsaBody::Router { ref links, .. } = lsa.body else {
-            continue;
-        };
-        for link in links {
-            if link.link_type != LINK_TYPE_STUB || !is_contiguous_mask(link.link_data) {
-                continue;
-            }
-            let plen = u32::from(link.link_data).leading_ones() as u8;
-            let Ok(v4net) = Ipv4Net::new(link.link_id, plen) else {
-                continue;
-            };
-            let prefix = NetAddr::V4(v4net.trunc());
-            let total_cost = v_cost.saturating_add(u32::from(link.metric));
-
-            let cand = ComputedOspfRoute {
-                prefix,
-                route_type: OspfRouteType::IntraArea,
-                metric1: total_cost,
-                metric2: None,
-                external_tag: None,
-                nexthop: hops[0].clone(),
-                nexthops: hops.clone(),
-                advertising_router: rid,
-            };
-            insert_if_better(&mut best_routes, cand);
-        }
-    }
-
-    // 2. Remote Intra-area Transit network prefixes (Type 2 Network-LSA)
-    for (&dr_ip, net_lsa) in &lsdb.network_lsas {
-        let net_v = Vertex::Network(dr_ip);
-        let Some(&net_cost) = dist.get(&net_v) else {
-            continue;
-        };
-        if direct_transit.contains(&net_v) {
-            continue;
-        }
-        let Some(hops) = first_hops.get(&net_v).filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        let LsaBody::Network { network_mask, .. } = net_lsa.body else {
-            continue;
-        };
-        if !is_contiguous_mask(network_mask) {
-            continue;
-        }
-        let plen = u32::from(network_mask).leading_ones() as u8;
-        if let Ok(v4net) = Ipv4Net::new(dr_ip, plen) {
-            let cand = ComputedOspfRoute {
-                prefix: NetAddr::V4(v4net.trunc()),
-                route_type: OspfRouteType::IntraArea,
-                metric1: net_cost,
-                metric2: None,
-                external_tag: None,
-                nexthop: hops[0].clone(),
-                nexthops: hops.clone(),
-                advertising_router: net_lsa.header.advertising_router,
-            };
-            insert_if_better(&mut best_routes, cand);
-        }
-    }
-
-    let router_has_flag = |rid: Ipv4Addr, bit: u8| -> bool {
-        matches!(
-            lsdb.router_lsas.get(&rid).map(|l| &l.body),
-            Some(LsaBody::Router { flags, .. }) if (*flags & bit) != 0
-        )
-    };
-
-    // 3. Inter-area Summary routes (Type 3 Network-Summary LSA, RFC 2328 §16.2)
-    for ((net_ip, abr_rid), sum_lsa) in &lsdb.summary_net_lsas {
-        if *abr_rid == root_router_id {
-            continue;
-        }
-        // P2-16 / RFC 2328 §16.2: Advertising router must have the ABR B-bit (0x01) set
-        if !router_has_flag(*abr_rid, 0x01) {
-            continue;
-        }
-        let LsaBody::Summary {
-            network_mask,
-            metric,
-        } = sum_lsa.body
-        else {
-            continue;
-        };
-        if metric >= LSA_LS_INFINITY || !is_contiguous_mask(network_mask) {
-            continue;
-        }
-        let abr_v = Vertex::Router(*abr_rid);
-        let Some(&abr_cost) = dist.get(&abr_v) else {
-            continue;
-        };
-        let Some(hops) = first_hops.get(&abr_v).filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        let plen = u32::from(network_mask).leading_ones() as u8;
-        let Ok(v4net) = Ipv4Net::new(*net_ip, plen) else {
-            continue;
-        };
-        let cand = ComputedOspfRoute {
-            prefix: NetAddr::V4(v4net.trunc()),
-            route_type: OspfRouteType::InterArea,
-            metric1: abr_cost.saturating_add(metric),
-            metric2: None,
-            external_tag: None,
-            nexthop: hops[0].clone(),
-            nexthops: hops.clone(),
-            advertising_router: *abr_rid,
-        };
-        insert_if_better(&mut best_routes, cand);
-    }
-
-    // Compute inter-area ASBR reachability table from Type-4 ASBR-Summary LSAs (RFC 2328 §16.2)
-    let mut inter_asbr: HashMap<Ipv4Addr, (u32, Vec<Nexthop>)> = HashMap::new();
-    for ((asbr_rid, abr_rid), sum_lsa) in &lsdb.summary_asbr_lsas {
-        if *abr_rid == root_router_id || *asbr_rid == root_router_id {
-            continue;
-        }
-        // P2-16 / RFC 2328 §16.2: Type-4 advertiser must set the ABR B-bit (0x01)
-        if !router_has_flag(*abr_rid, 0x01) {
-            continue;
-        }
-        let LsaBody::Summary { metric, .. } = sum_lsa.body else {
-            continue;
-        };
-        if metric >= LSA_LS_INFINITY {
-            continue;
-        }
-        let abr_v = Vertex::Router(*abr_rid);
-        let Some(&abr_cost) = dist.get(&abr_v) else {
-            continue;
-        };
-        let Some(hops) = first_hops.get(&abr_v).filter(|h| !h.is_empty()) else {
-            continue;
-        };
-        let total = abr_cost.saturating_add(metric);
-        match inter_asbr.get_mut(asbr_rid) {
             None => {
-                inter_asbr.insert(*asbr_rid, (total, hops.clone()));
-            }
-            Some((cur_cost, cur_hops)) => {
-                if total < *cur_cost {
-                    *cur_cost = total;
-                    *cur_hops = hops.clone();
-                } else if total == *cur_cost {
-                    merge_hops(cur_hops, hops);
-                }
+                out.insert(lsa.header.key.router, body);
             }
         }
     }
-
-    // 4. AS-External routes (Type 5 LSA) via intra-area ASBR, Type-4 Summary-ASBR, or forwarding address
-    let intra_inter_snapshot: Vec<ComputedOspfRoute> = best_routes
-        .values()
-        .filter(|r| matches!(r.route_type, OspfRouteType::IntraArea | OspfRouteType::InterArea))
-        .cloned()
-        .collect();
-
-    // Collect directly connected stub/transit subnets of root for OSPF-18 forwarding-address resolution
-    let mut root_connected_nets: Vec<Ipv4Net> = Vec::new();
-    if let Some(root_lsa) = lsdb.router_lsas.get(&root_router_id)
-        && let LsaBody::Router { links, .. } = &root_lsa.body
-    {
-        for l in links {
-            if l.link_type == LINK_TYPE_STUB && is_contiguous_mask(l.link_data) {
-                let plen = u32::from(l.link_data).leading_ones() as u8;
-                if let Ok(net) = Ipv4Net::new(l.link_id, plen) {
-                    root_connected_nets.push(net.trunc());
-                }
-            } else if l.link_type == LINK_TYPE_TRANSIT
-                && let Some(net_lsa) = lsdb.network_lsas.get(&l.link_id)
-                && let LsaBody::Network { network_mask, .. } = net_lsa.body
-                && is_contiguous_mask(network_mask)
-            {
-                let plen = u32::from(network_mask).leading_ones() as u8;
-                if let Ok(net) = Ipv4Net::new(l.link_id, plen) {
-                    root_connected_nets.push(net.trunc());
-                }
-            }
-        }
-    }
-
-    for ((net_ip, asbr_rid), ext_lsa) in &lsdb.external_lsas {
-        if *asbr_rid == root_router_id {
-            continue;
-        }
-        let LsaBody::AsExternal {
-            network_mask,
-            e_bit,
-            metric,
-            forwarding_address,
-            external_tag,
-        } = ext_lsa.body
-        else {
-            continue;
-        };
-        if metric >= LSA_LS_INFINITY || !is_contiguous_mask(network_mask) {
-            continue;
-        }
-
-        // P2-16 / RFC 2328 §16.4: An intra-area ASBR must have the E-bit (0x02) set on its Router-LSA
-        let intra_asbr_valid = router_has_flag(*asbr_rid, 0x02);
-        let (base_cost, hops) = if forwarding_address != Ipv4Addr::UNSPECIFIED {
-            let direct_fwd = direct_hops.values().find(|dh| dh.gateway == forwarding_address);
-            if let Some(dh) = direct_fwd {
-                (
-                    0u32,
-                    vec![Nexthop {
-                        gateway: Some(IpAddr::V4(forwarding_address)),
-                        interface: dh.interface.clone(),
-                        weight: 1,
-                        onlink: false,
-                    }],
-                )
-            } else if root_connected_nets.iter().any(|net| net.contains(&forwarding_address)) {
-                // OSPF-18 / RFC 2328 §16.4: Forwarding address lies on a directly connected
-                // non-OSPF subnet -> use forwarding_address directly as next-hop!
-                (
-                    0u32,
-                    vec![Nexthop {
-                        gateway: Some(IpAddr::V4(forwarding_address)),
-                        interface: None,
-                        weight: 1,
-                        onlink: false,
-                    }],
-                )
-            } else {
-                let best_fwd = intra_inter_snapshot
-                    .iter()
-                    .filter_map(|rt| {
-                        let NetAddr::V4(v4) = rt.prefix else {
-                            return None;
-                        };
-                        if v4.contains(&forwarding_address) {
-                            Some((v4.prefix_len(), rt))
-                        } else {
-                            None
-                        }
-                    })
-                    .max_by_key(|(plen, _)| *plen);
-                match best_fwd {
-                    Some((_, rt)) => (rt.metric1, rt.nexthops.clone()),
-                    None => continue,
-                }
-            }
-        } else if intra_asbr_valid
-            && let (Some(&asbr_cost), Some(asbr_hops)) = (
-                dist.get(&Vertex::Router(*asbr_rid)),
-                first_hops
-                    .get(&Vertex::Router(*asbr_rid))
-                    .filter(|h| !h.is_empty()),
-            )
-        {
-            (asbr_cost, asbr_hops.clone())
-        } else if let Some((asbr_cost, asbr_hops)) = inter_asbr.get(asbr_rid) {
-            (*asbr_cost, asbr_hops.clone())
-        } else {
-            continue;
-        };
-
-        let plen = u32::from(network_mask).leading_ones() as u8;
-        let Ok(v4net) = Ipv4Net::new(*net_ip, plen) else {
-            continue;
-        };
-        let prefix = NetAddr::V4(v4net.trunc());
-
-        let (route_type, m1, m2) = if e_bit {
-            (OspfRouteType::ExternalType2, base_cost, Some(metric))
-        } else {
-            (
-                OspfRouteType::ExternalType1,
-                base_cost.saturating_add(metric),
-                None,
-            )
-        };
-        let cand = ComputedOspfRoute {
-            prefix,
-            route_type,
-            metric1: m1,
-            metric2: m2,
-            external_tag: Some(external_tag),
-            nexthop: hops[0].clone(),
-            nexthops: hops,
-            advertising_router: *asbr_rid,
-        };
-        insert_if_better(&mut best_routes, cand);
-    }
-
-    best_routes.into_values().collect()
+    out
 }
 
-/// RFC 2328 §16.4.1 route preference: IntraArea < InterArea < ExternalType1 < ExternalType2,
-/// merging equal-cost ECMP nexthops when route type and metrics match.
-fn insert_if_better(map: &mut HashMap<NetAddr, ComputedOspfRoute>, cand: ComputedOspfRoute) {
-    match map.get_mut(&cand.prefix) {
-        None => {
-            map.insert(cand.prefix, cand);
+fn network_body(db: &Db, area: Ipv4Addr, id: NetworkId) -> Option<NetworkBody> {
+    let mut lsas = db.with_id(Scope::Area(area), Kind::Network, id.id);
+    let lsa = lsas.find(|l| db.version == Version::V2 || l.header.key.router == id.router)?;
+    NetworkBody::read(db.version, lsa)
+}
+
+/// The routers and networks of an area with the links between them
+pub(crate) struct Area<'a> {
+    db: &'a Db,
+    id: Ipv4Addr,
+    pub bodies: BTreeMap<Ipv4Addr, RouterBody>,
+    /// The metrics from networks to routers, unless they are zero
+    from_networks: BTreeMap<(Ipv4Addr, Ipv4Addr), u32>,
+    /// With a flexible algorithm: what it is like, and the attributes of the links
+    plan: Option<(&'a Plan, BTreeMap<LinkKey, LinkTe>)>,
+}
+
+impl<'a> Area<'a> {
+    pub fn read(db: &'a Db, id: Ipv4Addr, plan: Option<&'a Plan>) -> Self {
+        let mut area = Self {
+            db,
+            id,
+            bodies: router_bodies(db, id),
+            from_networks: BTreeMap::new(),
+            plan: plan.map(|plan| (plan, all_attributes(db, Scope::Area(id)))),
+        };
+        let scope = Scope::Area(id);
+        let routers = area.bodies.keys().copied();
+        area.from_networks = extended::metrics_from_networks(db, scope, routers);
+        area
+    }
+
+    /// Whether paths can lead through or to a vertex
+    fn takes_part(&self, vertex: Vertex) -> bool {
+        match (vertex, &self.plan) {
+            (Vertex::Router(id), Some((plan, _))) => plan.routers.contains(&id),
+            _ => true,
         }
-        Some(cur) => {
-            let ord = if cand.route_type != cur.route_type {
-                cand.route_type.cmp(&cur.route_type)
-            } else if cand.route_type == OspfRouteType::ExternalType2 {
-                let m2_c = cand.metric2.unwrap_or(u32::MAX);
-                let m2_cur = cur.metric2.unwrap_or(u32::MAX);
-                (m2_c, cand.metric1).cmp(&(m2_cur, cur.metric1))
-            } else {
-                cand.metric1.cmp(&cur.metric1)
-            };
-            match ord {
-                Ordering::Less => {
-                    *cur = cand;
-                }
-                Ordering::Equal => {
-                    merge_hops(&mut cur.nexthops, &cand.nexthops);
-                }
-                Ordering::Greater => {}
+    }
+
+    /// What it costs to use a link, if that is possible
+    fn cost(&self, router: Ipv4Addr, link: &Link) -> Option<u32> {
+        let Some((plan, links)) = &self.plan else {
+            return Some(link.metric.into());
+        };
+        let key = extended::link_key(self.db.version, router, link)?;
+        let none = LinkTe::default();
+        let attributes = links.get(&key).unwrap_or(&none);
+        plan.definition.cost(link.metric.into(), attributes)
+    }
+
+    fn links_of(&self, id: Ipv4Addr) -> &[Link] {
+        self.bodies.get(&id).map_or(&[], |b| &b.links)
+    }
+
+    /// RFC 5340 A.2: some routers do not forward IPv6, or only for themselves.
+    fn has(&self, id: Ipv4Addr, options: u32) -> bool {
+        // The latter does not matter for other families.
+        let options = match self.db.version {
+            Version::V2 => return true,
+            Version::V3 => options,
+            Version::V3Ipv4 => options & !OPTION_V6,
+        };
+        let body = self.bodies.get(&id);
+        body.is_some_and(|b| b.options & options == options)
+    }
+
+    /// The other end's side of a link, if it agrees that there is one
+    fn back(&self, link: &Link, from: Ipv4Addr) -> Option<(Ipv4Addr, u32)> {
+        let (to, wanted) = match link.to {
+            LinkTo::Router(to) => (to, LinkTo::Router(from)),
+            LinkTo::Virtual(to) => (to, LinkTo::Virtual(from)),
+            _ => return None,
+        };
+        let v2 = self.db.version == Version::V2;
+        let same = |l: &&Link| l.to == wanted && (v2 || (l.own, l.peer) == (link.peer, link.own));
+        self.links_of(to).iter().find(same).map(|l| (to, l.own))
+    }
+
+    /// Where a link leads to, and the side of the router there
+    fn end(&self, link: &Link, from: Ipv4Addr) -> Option<(Vertex, u32)> {
+        match link.to {
+            LinkTo::Router(_) | LinkTo::Virtual(_) => {
+                let (to, end) = self
+                    .back(link, from)
+                    .filter(|(to, _)| self.has(*to, OPTION_V6))?;
+                Some((Vertex::Router(to), end))
+            }
+            LinkTo::Network(net) => {
+                is_attached(self.db, self.id, net, from).then_some((Vertex::Network(net), 0))
+            }
+            LinkTo::Stub(_) => None,
+        }
+    }
+
+    /// Where to go from a vertex: the next one, the cost, and the side of the router there
+    pub fn edges(&self, vertex: Vertex) -> Vec<(Vertex, u32, u32)> {
+        match vertex {
+            Vertex::Router(id) => {
+                let links = self.links_of(id).iter();
+                let links = links.filter(|_| self.has(id, OPTION_R));
+                let ends = links.filter_map(|link| {
+                    let (to, end) = self.end(link, id)?;
+                    Some((to, self.cost(id, link)?, end))
+                });
+                ends.collect()
+            }
+            Vertex::Network(net) => {
+                let body = network_body(self.db, self.id, net);
+                let routers = body.map_or(Vec::new(), |b| b.routers).into_iter();
+                let routers = routers.filter(|id| self.has(*id, OPTION_V6));
+                let ends = routers.filter_map(|id| {
+                    let mut links = self.links_of(id).iter();
+                    let back = links.find(|l| l.to == LinkTo::Network(net))?;
+                    let metric = self.from_networks.get(&(id, net.id));
+                    let is_igp = |(plan, _): &(&Plan, _)| plan.definition.metric == Metric::Igp;
+                    let metric = metric.filter(|_| self.plan.as_ref().is_none_or(is_igp));
+                    Some((Vertex::Router(id), metric.copied().unwrap_or(0), back.own))
+                });
+                ends.collect()
             }
         }
+    }
+
+    /// The address of a router on a network that a hop leads to
+    pub fn address(&self, hop: &Hop, router: Ipv4Addr, end: u32) -> Option<IpAddr> {
+        address_on_link(self.db, hop.index, router, end)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::packet::{
-        LSA_TYPE_AS_EXTERNAL, LSA_TYPE_NETWORK, LSA_TYPE_ROUTER, LsaHeader, RouterLink,
-    };
-    use std::str::FromStr;
-
-    fn ip(s: &str) -> Ipv4Addr {
-        s.parse().unwrap()
-    }
-
-    fn link(link_type: u8, link_id: Ipv4Addr, link_data: Ipv4Addr, metric: u16) -> RouterLink {
-        RouterLink {
-            link_id,
-            link_data,
-            link_type,
-            metric,
+fn shortest_paths(input: &Input<'_>, graph: &Area<'_>, tables: &Tables) -> BTreeMap<Vertex, Node> {
+    let mut done: BTreeMap<Vertex, Node> = BTreeMap::new();
+    let mut seen = BTreeMap::from([(Vertex::Router(input.router), Node::default())]);
+    let mut open = BinaryHeap::from([Reverse((0u32, Vertex::Router(input.router)))]);
+    while let Some(Reverse((cost, vertex))) = open.pop() {
+        if done.contains_key(&vertex) {
+            continue;
         }
-    }
-
-    fn lsa(lsa_type: u8, id: Ipv4Addr, adv: Ipv4Addr, seq: u32, body: LsaBody) -> Lsa {
-        Lsa {
-            header: LsaHeader {
-                age: 1,
-                options: 0x02,
-                lsa_type,
-                link_state_id: id,
-                advertising_router: adv,
-                seq_num: seq,
-                checksum: 0,
-                length: 0,
-            },
-            body,
-        }
-        .with_checksum()
-    }
-
-    fn mk_router_lsa(rid: Ipv4Addr, seq: u32, links: Vec<RouterLink>) -> Lsa {
-        lsa(
-            LSA_TYPE_ROUTER,
-            rid,
-            rid,
-            seq,
-            LsaBody::Router { flags: 0, links },
-        )
-    }
-
-    fn hops(list: &[(Ipv4Addr, &str, &str)]) -> HashMap<Ipv4Addr, DirectNeighborHop> {
-        list.iter()
-            .map(|&(rid, gateway, dev)| {
-                let hop = DirectNeighborHop {
-                    gateway: ip(gateway),
-                    interface: Some(dev.into()),
+        let Some(node) = seen.remove(&vertex) else {
+            continue;
+        };
+        // Where to go from here: the vertex, the cost, the way out of this router, and the side of
+        // the vertex
+        let mut next: Vec<(Vertex, u32, Hops, u32)> = Vec::new();
+        if vertex == Vertex::Router(input.router) {
+            for (link, hop) in input.links.get(&graph.id).into_iter().flatten() {
+                let Some((to, end)) = graph.end(link, input.router) else {
+                    continue;
                 };
-                (rid, hop)
+                let mut hops = Hops::from([hop.clone()]);
+                if let Some(transit) = input.virtual_links.get(&hop.index)
+                    && let Vertex::Router(to) = to
+                {
+                    let routers = tables.routers.get(transit);
+                    let Some(path) = routers.and_then(|r| r.get(&to)) else {
+                        continue;
+                    };
+                    hops = path.hops.clone();
+                }
+                if let Some(cost) = graph.cost(input.router, link) {
+                    next.push((to, cost, hops, end));
+                }
+            }
+        } else {
+            for (to, metric, end) in graph.edges(vertex) {
+                let hops: Hops = match (vertex, to) {
+                    (Vertex::Network(_), Vertex::Router(router)) => {
+                        let hops = node.hops.iter().filter_map(|hop| {
+                            let gateway = match hop.gateway {
+                                Some(gateway) => gateway,
+                                None => graph.address(hop, router, end)?,
+                            };
+                            Some(Hop {
+                                gateway: Some(gateway),
+                                ..hop.clone()
+                            })
+                        });
+                        hops.collect()
+                    }
+                    _ => node.hops.clone(),
+                };
+                if !hops.is_empty() {
+                    next.push((to, metric, hops, end));
+                }
+            }
+        }
+        done.insert(vertex, node);
+        for (to, metric, hops, end) in next {
+            if done.contains_key(&to) || !graph.takes_part(to) {
+                continue;
+            }
+            let cost = cost.saturating_add(metric);
+            match seen.get_mut(&to) {
+                Some(node) if node.cost < cost => {}
+                Some(node) if node.cost == cost => node.hops.extend(hops),
+                _ => {
+                    seen.insert(to, Node { cost, hops, end });
+                    open.push(Reverse((cost, to)));
+                }
+            }
+        }
+    }
+    done
+}
+
+fn is_attached(db: &Db, area: Ipv4Addr, net: NetworkId, router: Ipv4Addr) -> bool {
+    network_body(db, area, net).is_some_and(|b| b.routers.contains(&router))
+}
+
+/// The address of another router on a link that we are attached to, too. `own` is from its link
+/// to that network.
+pub(crate) fn address_on_link(db: &Db, index: u32, router: Ipv4Addr, own: u32) -> Option<IpAddr> {
+    if db.version == Version::V2 {
+        return Some(Ipv4Addr::from(own).into());
+    }
+    let mut lsas = db.with_id(Scope::Link(index), Kind::Link, own.into());
+    let lsa = lsas.find(|l| l.header.key.router == router)?;
+    Some(LinkBody::read(db.version, lsa)?.address)
+}
+
+/// Keeps the better one of two routes, or both next hops if they are equally good.
+pub(crate) fn offer(routes: &mut BTreeMap<IpNet, Route>, prefix: IpNet, route: Route) {
+    let rank = |r: &Route| (r.kind, r.cost2, r.cost);
+    match routes.get_mut(&prefix) {
+        Some(old) => match rank(&route).cmp(&rank(old)) {
+            Ordering::Less => *old = route,
+            Ordering::Equal if !old.is_attached() && !route.is_attached() => {
+                old.hops.extend(route.hops);
+                old.via = None;
+            }
+            _ => {}
+        },
+        None => {
+            routes.insert(prefix, route);
+        }
+    }
+}
+
+fn intra_area(
+    input: &Input<'_>,
+    area: Ipv4Addr,
+    tree: &BTreeMap<Vertex, Node>,
+    routes: &mut BTreeMap<IpNet, Route>,
+) {
+    let db = input.db;
+    let mut add = |vertex: Vertex, node: &Node, prefix: IpNet, metric: u16, router| {
+        let mut hops = node.hops.clone();
+        if router == input.router && hops.is_empty() {
+            hops.extend(input.attached.get(&prefix).cloned());
+        }
+        let route = Route {
+            kind: RouteKind::Intra,
+            area: Some(area),
+            cost: node.cost.saturating_add(metric.into()),
+            cost2: 0,
+            tag: 0,
+            hops,
+            router,
+            algorithm: 0,
+            via: Some((area, vertex)),
+        };
+        offer(routes, prefix, route);
+    };
+    let scope = Scope::Area(area);
+    if db.version == Version::V2 {
+        for lsa in db.of_kind(scope, Kind::Router) {
+            let router = lsa.header.key.router;
+            let vertex = Vertex::Router(router);
+            let Some(node) = tree.get(&vertex) else {
+                continue;
+            };
+            let links = RouterBody::read(db.version, lsa).map_or(Vec::new(), |b| b.links);
+            for link in links {
+                if let LinkTo::Stub(net) = link.to {
+                    add(vertex, node, net.into(), link.metric, router);
+                }
+            }
+        }
+        for lsa in db.of_kind(scope, Kind::Network) {
+            let id = NetworkId::of(db.version, &lsa.header.key);
+            let prefix = NetworkBody::read(db.version, lsa).and_then(|b| b.prefix);
+            let vertex = Vertex::Network(id);
+            if let (Some(node), Some(prefix)) = (tree.get(&vertex), prefix) {
+                add(vertex, node, prefix.into(), 0, lsa.header.key.router);
+            }
+        }
+        return;
+    }
+    for lsa in db.of_kind(scope, Kind::IntraPrefix) {
+        let Some(body) = IntraPrefixBody::read(db.version, lsa) else {
+            continue;
+        };
+        let router = body.of.router;
+        let vertex = match Kind::of(db.version, &body.of) {
+            Kind::Router => Vertex::Router(router),
+            Kind::Network => Vertex::Network(NetworkId::of(db.version, &body.of)),
+            _ => continue,
+        };
+        if router != lsa.header.key.router {
+            continue;
+        }
+        if let Some(node) = tree.get(&vertex) {
+            for (net, options, metric) in body.prefixes {
+                if options & PREFIX_NO_UNICAST == 0 {
+                    add(vertex, node, net, metric, router);
+                }
+            }
+        }
+    }
+}
+
+fn inter_area(input: &Input<'_>, area: Ipv4Addr, tables: &mut Tables) {
+    let db = input.db;
+    let scope = Scope::Area(area);
+    let way = |routers: &BTreeMap<Ipv4Addr, Path>, router: Ipv4Addr| {
+        let path = routers.get(&router)?;
+        (router != input.router && path.flags & ROUTER_BORDER != 0).then(|| path.clone())
+    };
+    for lsa in db.of_kind(scope, Kind::InterPrefix) {
+        let router = lsa.header.key.router;
+        let (Some(path), Some(body)) = (
+            way(&tables.routers[&area], router),
+            InterPrefixBody::read(db.version, lsa),
+        ) else {
+            continue;
+        };
+        let usual = (false, body.metric);
+        let metric = match input.algorithm {
+            Some(a) => a.metric(area, scope, router, body.prefix, usual),
+            None => Some(usual),
+        };
+        if let Some((_, metric)) = metric
+            && body.metric < INFINITY
+        {
+            let route = Route {
+                kind: RouteKind::Inter,
+                area: Some(area),
+                cost: path.cost.saturating_add(metric),
+                cost2: 0,
+                tag: 0,
+                hops: path.hops,
+                router,
+                algorithm: 0,
+                via: path.via,
+            };
+            offer(&mut tables.routes, body.prefix, route);
+        }
+    }
+    let bodies: Vec<(Ipv4Addr, InterRouterBody)> = match input.algorithm {
+        Some(algorithm) if algorithm.uses_metrics(area) => {
+            let all = algorithm.borders.iter().filter(|((a, ..), _)| *a == area);
+            all.map(|((_, border, router), metric)| {
+                let (router, metric) = (*router, *metric);
+                (*border, InterRouterBody { router, metric })
             })
             .collect()
+        }
+        _ => {
+            let all = db.of_kind(scope, Kind::InterRouter);
+            all.filter_map(|lsa| {
+                let body = InterRouterBody::read(db.version, lsa)?;
+                Some((lsa.header.key.router, body))
+            })
+            .collect()
+        }
+    };
+    for (border, body) in bodies {
+        let Some(mut path) = way(&tables.routers[&area], border) else {
+            continue;
+        };
+        if body.metric >= INFINITY || body.router == input.router {
+            continue;
+        }
+        path.cost = path.cost.saturating_add(body.metric);
+        path.flags = ROUTER_EXTERNAL;
+        path.options = 0;
+        match tables.remote.get_mut(&body.router) {
+            Some(old) if old.cost < path.cost => {}
+            Some(old) if old.cost == path.cost => {
+                old.hops.extend(path.hops);
+                old.via = None;
+            }
+            _ => {
+                tables.remote.insert(body.router, path);
+            }
+        }
     }
+}
 
-    fn route<'a>(routes: &'a [ComputedOspfRoute], prefix: &str) -> &'a ComputedOspfRoute {
-        let prefix = NetAddr::from_str(prefix).unwrap();
-        routes.iter().find(|r| r.prefix == prefix).unwrap()
+/// Traffic for the backbone that goes through a transit area does not have to pass the end of the
+/// virtual link: the routers in the area may know a better way (RFC 2328 16.3).
+fn shortcuts(input: &Input<'_>, area: Ipv4Addr, tables: &mut Tables) {
+    let db = input.db;
+    let scope = Scope::Area(area);
+    let Some(borders) = tables.routers.get(&area).cloned() else {
+        return;
+    };
+    let way = |router: Ipv4Addr, metric: u32| {
+        let path = borders.get(&router).filter(|_| router != input.router)?;
+        let is_usable = path.flags & ROUTER_BORDER != 0 && metric < INFINITY;
+        is_usable.then(|| (path.cost + metric, path.hops.clone()))
+    };
+    let improve = |cost: &mut u32, hops: &mut Hops, via: &mut Option<Place>, new: (u32, Hops)| {
+        match new.0.cmp(cost) {
+            Ordering::Less => (*cost, *hops) = new,
+            Ordering::Equal => hops.extend(new.1),
+            Ordering::Greater => return,
+        }
+        *via = None;
+    };
+    for lsa in db.of_kind(scope, Kind::InterPrefix) {
+        if let Some(body) = InterPrefixBody::read(db.version, lsa)
+            && let Some(new) = way(lsa.header.key.router, body.metric)
+            && let Some(route) = tables.routes.get_mut(&body.prefix)
+            && route.area == Some(BACKBONE)
+            && !route.is_attached()
+        {
+            improve(&mut route.cost, &mut route.hops, &mut route.via, new);
+        }
     }
-
-    #[test]
-    fn dijkstra_resolves_diamond_intra_and_type5_external_routes() {
-        let r1 = Ipv4Addr::new(1, 1, 1, 1);
-        let r2 = Ipv4Addr::new(2, 2, 2, 2);
-        let r3 = Ipv4Addr::new(3, 3, 3, 3);
-
-        let mut lsdb = Lsdb::new();
-        lsdb.install(mk_router_lsa(
-            r1,
-            1,
-            vec![
-                link(LINK_TYPE_P2P, r2, ip("10.0.12.1"), 10),
-                link(LINK_TYPE_P2P, r3, ip("10.0.13.1"), 50),
-            ],
-        ));
-        lsdb.install(mk_router_lsa(
-            r2,
-            1,
-            vec![
-                link(LINK_TYPE_P2P, r1, ip("10.0.12.2"), 10),
-                link(LINK_TYPE_P2P, r3, ip("10.0.23.2"), 10),
-            ],
-        ));
-        // r3 is an ASBR (E-bit = 0x02)
-        lsdb.install(lsa(
-            LSA_TYPE_ROUTER,
-            r3,
-            r3,
-            1,
-            LsaBody::Router {
-                flags: 0x02,
-                links: vec![
-                    link(LINK_TYPE_P2P, r2, ip("10.0.23.3"), 10),
-                    link(LINK_TYPE_STUB, ip("192.168.30.0"), ip("255.255.255.0"), 5),
-                ],
-            },
-        ));
-        lsdb.install(lsa(
-            LSA_TYPE_AS_EXTERNAL,
-            ip("203.0.113.0"),
-            r3,
-            1,
-            LsaBody::AsExternal {
-                network_mask: Ipv4Addr::new(255, 255, 255, 0),
-                e_bit: true,
-                metric: 20,
-                forwarding_address: Ipv4Addr::UNSPECIFIED,
-                external_tag: 65001,
-            },
-        ));
-
-        let direct_hops = hops(&[(r2, "10.0.12.2", "eth0"), (r3, "10.0.13.3", "eth1")]);
-
-        let routes = compute_spf(r1, &lsdb, &direct_hops);
-        let stub = route(&routes, "192.168.30.0/24");
-        assert_eq!(stub.route_type, OspfRouteType::IntraArea);
-        assert_eq!(stub.metric1, 25);
-        assert_eq!(
-            stub.nexthop,
-            Nexthop::via_dev("10.0.12.2".parse().unwrap(), "eth0")
-        );
-
-        let ext = route(&routes, "203.0.113.0/24");
-        assert_eq!(ext.route_type, OspfRouteType::ExternalType2);
-        assert_eq!(ext.metric1, 20);
-        assert_eq!(ext.metric2, Some(20));
-        assert_eq!(ext.external_tag, Some(65001));
+    for lsa in db.of_kind(scope, Kind::InterRouter) {
+        if let Some(body) = InterRouterBody::read(db.version, lsa)
+            && let Some(new) = way(lsa.header.key.router, body.metric)
+        {
+            let near = tables.routers.get_mut(&BACKBONE);
+            let near = near.and_then(|routers| routers.get_mut(&body.router));
+            let far = tables.remote.get_mut(&body.router);
+            for path in near.into_iter().chain(far) {
+                improve(&mut path.cost, &mut path.hops, &mut path.via, new.clone());
+            }
+        }
     }
+}
 
-    #[test]
-    fn broadcast_dr_resolves_attached_neighbor_direct_gateway() {
-        let r1 = Ipv4Addr::new(1, 1, 1, 1); // DR
-        let r2 = Ipv4Addr::new(2, 2, 2, 2);
-        let dr_ip = Ipv4Addr::new(10, 0, 0, 1);
+/// An external route and what it has to be compared by.
+struct Candidate {
+    route: Route,
+    /// Paths through areas other than the backbone are better (RFC 2328 16.4.1).
+    by_backbone: bool,
+    /// RFC 3101 2.5 (6) (e): type 7 to be translated, type 5, other type 7
+    source: u8,
+}
 
-        let mut lsdb = Lsdb::new();
-        lsdb.install(mk_router_lsa(
-            r1,
-            1,
-            vec![link(LINK_TYPE_TRANSIT, dr_ip, dr_ip, 10)],
-        ));
-        lsdb.install(mk_router_lsa(
-            r2,
-            1,
-            vec![
-                link(LINK_TYPE_TRANSIT, dr_ip, ip("10.0.0.2"), 10),
-                link(LINK_TYPE_STUB, ip("172.16.2.0"), ip("255.255.255.0"), 1),
-            ],
-        ));
-        lsdb.install(lsa(
-            LSA_TYPE_NETWORK,
-            dr_ip,
-            r1,
-            1,
-            LsaBody::Network {
-                network_mask: Ipv4Addr::new(255, 255, 255, 0),
-                attached_routers: vec![r1, r2],
-            },
-        ));
-
-        let direct_hops = hops(&[(r2, "10.0.0.2", "eth0")]);
-
-        let routes = compute_spf(r1, &lsdb, &direct_hops);
-        let r2_stub = route(&routes, "172.16.2.0/24");
-        assert_eq!(
-            r2_stub.nexthop,
-            Nexthop::via_dev("10.0.0.2".parse().unwrap(), "eth0")
-        );
+impl Candidate {
+    fn rank(&self) -> impl Ord + use<> {
+        let r = &self.route;
+        (r.kind, r.cost2, self.by_backbone, r.cost, self.source)
     }
+}
 
-    #[test]
-    fn dr_bdr_election_is_non_preemptive_and_uses_interface_ip() {
-        let res = elect_dr_bdr(&[
-            DrCandidate {
-                router_id: Ipv4Addr::new(1, 1, 1, 1),
-                interface_ip: Ipv4Addr::new(10, 0, 0, 1),
-                priority: 1,
-                declared_dr: Ipv4Addr::new(10, 0, 0, 1), // incumbent DR
-                declared_bdr: Ipv4Addr::UNSPECIFIED,
-            },
-            DrCandidate {
-                router_id: Ipv4Addr::new(2, 2, 2, 2),
-                interface_ip: Ipv4Addr::new(10, 0, 0, 2),
-                priority: 100, // higher priority newcomer must NOT preempt incumbent DR
-                declared_dr: Ipv4Addr::UNSPECIFIED,
-                declared_bdr: Ipv4Addr::UNSPECIFIED,
-            },
-            DrCandidate {
-                router_id: Ipv4Addr::new(3, 3, 3, 3),
-                interface_ip: Ipv4Addr::new(10, 0, 0, 3),
-                priority: 1,
-                declared_dr: Ipv4Addr::UNSPECIFIED,
-                declared_bdr: Ipv4Addr::UNSPECIFIED,
-            },
-        ]);
-        assert_eq!(
-            res.dr.map(|c| c.interface_ip),
-            Some(Ipv4Addr::new(10, 0, 0, 1))
-        );
-        assert_eq!(
-            res.bdr.map(|c| c.interface_ip),
-            Some(Ipv4Addr::new(10, 0, 0, 2))
-        );
+fn external(input: &Input<'_>, tables: &mut Tables) {
+    let version = input.db.version;
+    let mut best: BTreeMap<IpNet, Candidate> = BTreeMap::new();
+    let nssas = input.areas.iter().filter(|(_, k)| *k == AreaKind::Nssa);
+    let sources = std::iter::once((Scope::As, Kind::External, None))
+        .chain(nssas.map(|(id, _)| (Scope::Area(*id), Kind::Nssa, Some(*id))));
+    for (scope, kind, nssa) in sources {
+        for lsa in input.db.of_kind(scope, kind) {
+            let router = lsa.header.key.router;
+            let Some(body) = ExternalBody::read(version, lsa) else {
+                continue;
+            };
+            // Border routers do not use each other's default routes for the NSSA.
+            let foreign_default =
+                nssa.is_some() && input.border && !body.propagate && body.prefix.prefix_len() == 0;
+            if router == input.router || body.metric >= INFINITY || foreign_default {
+                continue;
+            }
+            let Some((path, by_backbone)) = way_to_router(tables, router, nssa) else {
+                continue;
+            };
+            let (cost, hops, by_backbone, via) = match body.forward {
+                None => (path.cost, path.hops.clone(), by_backbone, path.via),
+                Some(address) => match way_to_address(tables, address, nssa) {
+                    Some(way) => way,
+                    None => continue,
+                },
+            };
+            let usual = (body.type2, body.metric);
+            let metric = match (input.algorithm, via) {
+                (Some(algorithm), Some((area, _))) => {
+                    algorithm.metric(area, scope, router, body.prefix, usual)
+                }
+                _ => Some(usual),
+            };
+            let Some((type2, metric)) = metric else {
+                continue;
+            };
+            let candidate = Candidate {
+                route: Route {
+                    kind: if type2 {
+                        RouteKind::External2
+                    } else {
+                        RouteKind::External1
+                    },
+                    area: nssa,
+                    cost: cost.saturating_add(if type2 { 0 } else { metric }),
+                    cost2: if type2 { metric } else { 0 },
+                    tag: body.tag,
+                    hops,
+                    router,
+                    algorithm: 0,
+                    via,
+                },
+                by_backbone,
+                source: match nssa {
+                    Some(_) if body.propagate && body.forward.is_some() => 0,
+                    None => 1,
+                    Some(_) => 2,
+                },
+            };
+            match best.get_mut(&body.prefix) {
+                Some(old) => match candidate.rank().cmp(&old.rank()) {
+                    Ordering::Less => *old = candidate,
+                    Ordering::Equal => {
+                        old.route.hops.extend(candidate.route.hops);
+                        old.route.via = None;
+                    }
+                    Ordering::Greater => {}
+                },
+                None => {
+                    best.insert(body.prefix, candidate);
+                }
+            }
+        }
     }
-
-    #[test]
-    fn lsdb_never_overwrites_newer_lsa_with_older_seq() {
-        let mut lsdb = Lsdb::new();
-        let r1 = Ipv4Addr::new(1, 1, 1, 1);
-        assert!(lsdb.install(mk_router_lsa(r1, 0x8000_0005, vec![])));
-        // Older seq with different body must be rejected
-        let older_diff = mk_router_lsa(
-            r1,
-            0x8000_0002,
-            vec![link(LINK_TYPE_STUB, ip("10.0.0.0"), ip("255.255.255.0"), 1)],
-        );
-        assert!(!lsdb.install(older_diff));
-        assert_eq!(lsdb.router_lsas[&r1].header.seq_num, 0x8000_0005);
+    for (prefix, candidate) in best {
+        tables.routes.entry(prefix).or_insert(candidate.route);
     }
+}
 
-    #[test]
-    fn ecmp_diamond_and_type3_type4_summary_lsas() {
-        let r1 = Ipv4Addr::new(1, 1, 1, 1);
-        let r2 = Ipv4Addr::new(2, 2, 2, 2);
-        let r3 = Ipv4Addr::new(3, 3, 3, 3);
-        let r4 = Ipv4Addr::new(4, 4, 4, 4); // ABR reachable via equal-cost R2 & R3
-        let remote_asbr = Ipv4Addr::new(9, 9, 9, 9); // ASBR in another area
+/// The best path to an AS boundary router, in `nssa` if that is given.
+pub(crate) fn way_to_router(
+    tables: &Tables,
+    router: Ipv4Addr,
+    nssa: Option<Ipv4Addr>,
+) -> Option<(&Path, bool)> {
+    let areas = tables.routers.iter();
+    let areas = areas.filter(|(area, _)| nssa.is_none_or(|n| n == **area));
+    areas
+        .filter_map(|(area, routers)| Some((routers.get(&router)?, *area == BACKBONE)))
+        .filter(|(path, _)| path.flags & ROUTER_EXTERNAL != 0)
+        .min_by_key(|(path, by_backbone)| (*by_backbone, path.cost))
+        .or_else(|| Some((tables.remote.get(&router).filter(|_| nssa.is_none())?, true)))
+}
 
-        let mut lsdb = Lsdb::new();
-        lsdb.install(mk_router_lsa(
-            r1,
-            1,
-            vec![
-                link(LINK_TYPE_P2P, r2, ip("10.0.12.1"), 10),
-                link(LINK_TYPE_P2P, r3, ip("10.0.13.1"), 10),
-            ],
-        ));
-        lsdb.install(mk_router_lsa(
-            r2,
-            1,
-            vec![
-                link(LINK_TYPE_P2P, r1, ip("10.0.12.2"), 10),
-                link(LINK_TYPE_P2P, r4, ip("10.0.24.2"), 10),
-            ],
-        ));
-        lsdb.install(mk_router_lsa(
-            r3,
-            1,
-            vec![
-                link(LINK_TYPE_P2P, r1, ip("10.0.13.3"), 10),
-                link(LINK_TYPE_P2P, r4, ip("10.0.34.3"), 10),
-            ],
-        ));
-        // r4 is an ABR (B-bit = 0x01)
-        lsdb.install(lsa(
-            LSA_TYPE_ROUTER,
-            r4,
-            r4,
-            1,
-            LsaBody::Router {
-                flags: 0x01,
-                links: vec![
-                    link(LINK_TYPE_P2P, r2, ip("10.0.24.4"), 10),
-                    link(LINK_TYPE_P2P, r3, ip("10.0.34.4"), 10),
-                    link(LINK_TYPE_STUB, ip("10.44.0.0"), ip("255.255.255.0"), 5),
-                ],
-            },
-        ));
-
-        // Type-3 Summary-Network LSA originated by ABR r4 for 172.16.10.0/24 (cost 15 -> total 35)
-        lsdb.install(lsa(
-            LSA_TYPE_SUMMARY_NET,
-            ip("172.16.10.0"),
-            r4,
-            1,
-            LsaBody::Summary {
-                network_mask: Ipv4Addr::new(255, 255, 255, 0),
-                metric: 15,
-            },
-        ));
-
-        // Type-4 ASBR-Summary LSA originated by ABR r4 for remote_asbr (cost 7 -> ASBR dist 27)
-        lsdb.install(lsa(
-            LSA_TYPE_SUMMARY_ASBR,
-            remote_asbr,
-            r4,
-            1,
-            LsaBody::Summary {
-                network_mask: Ipv4Addr::UNSPECIFIED,
-                metric: 7,
-            },
-        ));
-
-        // Type-5 External LSA originated by remote_asbr (E1 metric 10 -> total 27 + 10 = 37)
-        lsdb.install(lsa(
-            LSA_TYPE_AS_EXTERNAL,
-            ip("198.51.100.0"),
-            remote_asbr,
-            1,
-            LsaBody::AsExternal {
-                network_mask: Ipv4Addr::new(255, 255, 255, 0),
-                e_bit: false,
-                metric: 10,
-                forwarding_address: Ipv4Addr::UNSPECIFIED,
-                external_tag: 42,
-            },
-        ));
-
-        let direct_hops = hops(&[(r2, "10.0.12.2", "eth0"), (r3, "10.0.13.3", "eth1")]);
-
-        let routes = compute_spf(r1, &lsdb, &direct_hops);
-
-        // Intra-area stub on R4 MUST have 2 ECMP nexthops (via R2 and via R3)
-        let r4_stub = route(&routes, "10.44.0.0/24");
-        assert_eq!(r4_stub.route_type, OspfRouteType::IntraArea);
-        assert_eq!(r4_stub.metric1, 25);
-        assert_eq!(r4_stub.nexthops.len(), 2);
-
-        // Inter-area Type-3 summary route via R4 inherits both ECMP paths
-        let inter = route(&routes, "172.16.10.0/24");
-        assert_eq!(inter.route_type, OspfRouteType::InterArea);
-        assert_eq!(inter.metric1, 35);
-        assert_eq!(inter.nexthops.len(), 2);
-
-        // Remote-area Type-5 External resolved through Type-4 ASBR-Summary
-        let ext = route(&routes, "198.51.100.0/24");
-        assert_eq!(ext.route_type, OspfRouteType::ExternalType1);
-        assert_eq!(ext.metric1, 37);
-        assert_eq!(ext.nexthops.len(), 2);
+/// The way to the forwarding address of an external route.
+fn way_to_address(
+    tables: &Tables,
+    address: IpAddr,
+    nssa: Option<Ipv4Addr>,
+) -> Option<(u32, Hops, bool, Option<Place>)> {
+    let bits = if address.is_ipv4() { 32 } else { 128 };
+    let route = (0..=bits).rev().find_map(|len| {
+        let net = IpNet::new(address, len).ok()?.trunc();
+        tables.routes.get(&net)
+    })?;
+    let usable = match nssa {
+        Some(area) => route.kind == RouteKind::Intra && route.area == Some(area),
+        None => route.kind <= RouteKind::Inter,
+    };
+    if !usable || route.hops.is_empty() {
+        return None;
     }
+    let hops = route.hops.iter().map(|hop| Hop {
+        gateway: hop.gateway.or(Some(address)),
+        ..hop.clone()
+    });
+    let by_backbone = route.kind == RouteKind::Inter || route.area == Some(BACKBONE);
+    Some((route.cost, hops.collect(), by_backbone, route.via))
+}
+
+/// A router on a broadcast network that may become its designated router. `name` is what the
+/// fields of Hellos call it: its address in version 2, its router ID in version 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contender {
+    pub router: Ipv4Addr,
+    pub name: Ipv4Addr,
+    pub priority: u8,
+    /// What it says that the designated router and its backup are.
+    pub dr: Ipv4Addr,
+    pub bdr: Ipv4Addr,
+}
+
+/// Elects the designated router and its backup (RFC 2328 9.4). Those who have the role keep it.
+/// The first contender is this router itself.
+pub fn elect(mut contenders: Vec<Contender>) -> (Option<Contender>, Option<Contender>) {
+    let once = |contenders: &[Contender]| {
+        let eligible = || contenders.iter().copied().filter(|c| c.priority > 0);
+        let best = |among: &mut dyn Iterator<Item = Contender>| {
+            among.max_by_key(|c| (c.priority, c.router))
+        };
+        let others = || eligible().filter(|c| c.dr != c.name);
+        let bdr = best(&mut others().filter(|c| c.bdr == c.name)).or_else(|| best(&mut others()));
+        let dr = best(&mut eligible().filter(|c| c.dr == c.name)).or(bdr);
+        (dr, bdr)
+    };
+    let name = |c: Option<Contender>| c.map_or(Ipv4Addr::UNSPECIFIED, |c| c.name);
+    let (dr, bdr) = once(&contenders);
+    let own = &mut contenders[0];
+    let before = (own.dr == own.name, own.bdr == own.name);
+    (own.dr, own.bdr) = (name(dr), name(bdr));
+    if before == (own.dr == own.name, own.bdr == own.name) {
+        return (dr, bdr);
+    }
+    // Only for this router: what the others think of theirs is up to them.
+    once(&contenders)
 }
