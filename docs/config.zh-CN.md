@@ -82,6 +82,7 @@ bgp upstream {
     # flowspec;                          # 交换针对报文的规则，见“流规则”
     # vpn;                               # 交换 VPN 路由，见“VPN”
     # evpn;                              # 同上，用于以太网
+    # segment-routing { global-block 16000-23999; prefix-sid 10.0.0.1/32 index 1; }   # 见“MPLS”
     # sr-policy;                         # 交换 SR 策略，见“流量工程”
     # bgpsec;                            # 交换带签名的路径，见“RPKI、MRT 和 BMP”
     rs-client;
@@ -172,7 +173,7 @@ bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
 
 `tcp-ao` 是 `password` 的后继，算法有 `aes-128-cmac`、`hmac-sha1`、`hmac-sha256`、`hmac-sha384` 和 `hmac-sha512`。它需要 Linux 6.7 以上且开启 `CONFIG_TCP_AO` 的内核，很多发行版没有开启。如果邻居发送用的密钥编号和它期望收到的不同，在密码后面写 `receive-id N`。更换密钥时，先在双方都把新密钥加为第二行，再在双方把它移到第一行，最后删除旧密钥。Iris 主动连接时总是用第一个密钥签名。修改密钥会重启会话。
 
-`long-lived-graceful-restart` 可以是 `on`、`aware`（只协助邻居）或 `off`（默认），前提是开启了 `graceful-restart`。邻居在重启时间内没有回来时，它的路由会按它要求的时长继续保留，但只要有别的路由就不会选它，也只会通告给同样支持这个功能的邻居。带 `NO_LLGR` 团体字（`65535:7`）的路由会被删除。
+`long-lived-graceful-restart` 可以是 `on`、`aware`（只协助邻居）或 `off`（默认），前提是开启了 `graceful-restart`。写 `on` 时，Iris 还会请邻居按 `long-lived-stale-time` 保留自己的路由。它对会话中的所有路由类型都有效，包括 VPN 路由。邻居在重启时间内没有回来时，它的路由会按它要求的时长继续保留，但只要有别的路由就不会选它，也只会通告给同样支持这个功能的邻居。带 `NO_LLGR` 团体字（`65535:7`）的路由会被删除。
 
 使用联盟时，`local as` 写成员 AS 号，`confederation` 写整个联盟的 AS 号。联盟内所有路由器都要写 `confederation`；邻居属于其他成员 AS 时，再加上 `confederation-member`。从这类邻居收到的路由按内部路由处理，LOCAL_PREF 和 MED 也会传给它们。
 
@@ -277,7 +278,7 @@ interface wg0 { network-type ptmp; neighbor 10.0.0.2; neighbor 10.0.0.3; }
 - 有 LDP 时，可以把报文送到更远处、有安全路径的路由器（远端 LFA，RFC 7490）。所有路由器的 `ldp` 块里都要写 `targeted;`，才会接受为此建立的会话。
 - 两者都没有时，只有自身就有安全路径的邻居才能充当备份（LFA，RFC 5286）。
 
-`irisctl show protocols` 会显示有多少条路由具备备份路径。有多个下一跳的路由直接使用剩下的下一跳。不支持经由 SRv6 的备份路径；存在虚链路时，骨干区域没有备份路径。其他路由器重新计算路由期间仍可能出现短暂环路（未实现 RFC 8333）。
+`irisctl show protocols` 会显示有多少条路由具备备份路径。有多个下一跳的路由直接使用剩下的下一跳。version 3 配合 SRv6 段时，IPv6 报文走的备份路径与使用标签时相同；为此各路由器需要有 `end` 段（最好带 `psp`），并为各条链路配置 `end-x` 段。灵活算法有各自的备份路径。存在虚链路时，骨干区域没有备份路径。其他路由器重新计算路由期间仍可能出现短暂环路（未实现 RFC 8333）。
 
 一个实例的接口分属多个区域且其中包含区域 0 时，它就是边界路由器，会把其他区域的网络告诉每个区域。每个区域都必须与区域 0 相连，或者通过虚链路连到区域 0（见下文）。同一区域内所有路由器的区域类型必须一致：
 
@@ -373,7 +374,24 @@ isis core {
 | `spf-delay { … }` | 与 OSPF 相同 |
 | `level`、`priority`、`padding off`、`authentication` | 写在 `interface` 块里。此处的 `authentication` 只用于 hello 报文。 |
 
-同时属于两个 level 的路由器会告诉 level 1 可以经由它到达其他区域，并把 level 1 的网络告诉 level 2。过滤器可以读写 `isis_metric`、`isis_level` 和 `isis_tag`。Iris 能协助重启中的邻居（RFC 5306），但自身重启时路由会中断。BFD 要求链路上有 IPv4 地址。
+同时属于两个 level 的路由器会告诉 level 1 可以经由它到达其他区域，并把 level 1 的网络告诉 level 2。过滤器可以读写 `isis_metric`、`isis_level` 和 `isis_tag`。BFD 要求链路上有 IPv4 地址。
+
+分段路由（RFC 8667、RFC 9352）、灵活算法和快速重路由与 OSPF 相同，只是选项直接写在 `isis` 块里：
+
+```
+isis core {
+    area 49.0001;
+    fast-reroute;                        # 为每条路由准备好备份路径
+    segment-routing { prefix-sid 10.0.0.1/32 index 1; }   # 本机的一个地址；编号在全网不能重复
+    locator fc00:1::/48;                 # 用于 SRv6；段来自 `srv6` 块
+    interface eth* { network-type ptp; }
+    interface lo { passive; }
+    ipv4;
+    ipv6;
+}
+```
+
+`flex-algorithm` 的写法见[流量工程](#流量工程)。只使用 SRv6 时，只有 IPv6 具备经由其他路由器的备份路径。邻居重启时（RFC 5306、RFC 8706），Iris 会保留它的路由；执行 [`irisctl graceful-restart`](#重启-iris) 时，邻居也会这样做。
 
 ## RIFT
 
@@ -648,6 +666,8 @@ ospf core {
 
 **带标签的 BGP**（RFC 8277）：在 `ipv4` 或 `ipv6` 块里写 `labeled;`，就会交换带标签的路由，而不是普通路由。邻居也要有同样的设置。通往这类邻居的接口必须写在 `mpls { interfaces ...; }` 里。每条路由只有一个标签，IPv6 路由必须使用 IPv6 下一跳（不支持 6PE）。
 
+在 `bgp` 块里写 `segment-routing { global-block 16000-23999; prefix-sid 10.0.0.1/32 index 1; }` 后，带标签的路由还会携带标签的编号（RFC 8669），这样同一前缀在所有路由器上的标签都相同。OSPF、IS-IS 和 BGP 可以共用同一个标签块。
+
 如果内核拒绝带多个下一跳的标签路由（Linux 6.19 就是这样），Iris 只使用其中第一个。
 
 ## 流量工程
@@ -673,7 +693,7 @@ ospf core {
 }
 ```
 
-**灵活算法**（RFC 9350）是另外的几套最短路径，例如延迟最小的路径。它们需要 OSPF 开启 `segment-routing` 或 SRv6：
+**灵活算法**（RFC 9350）是另外的几套最短路径，例如延迟最小的路径。它们需要 OSPF 或 IS-IS 开启 `segment-routing` 或 SRv6：
 
 ```
 ospf core {
@@ -693,7 +713,7 @@ ospf core {
 }
 ```
 
-在 OSPF version 3 中，`locator fc00:1::/48 algorithm 128;` 对 SRv6 起同样的作用。这些算法没有备份路径，也不能穿过虚链路。
+在 OSPF version 3 中，`locator fc00:1::/48 algorithm 128;` 对 SRv6 起同样的作用。这些算法不能穿过虚链路。
 
 **SR 策略**（RFC 9256）让带有某种颜色的路由走你指定的路径：
 
@@ -707,7 +727,8 @@ sr-policy paths {
             segments 16003 16009 weight 1;   # 也可以是 SRv6 段：fc00:2::1 fc00:9::1
         }
         path spare { preference 50; segments 16009; }   # 上面那条（100）不可用时使用
-        # binding 900;                   # 带有这个标签的报文也走该策略
+        # binding 900;                   # 带有这个标签的报文也走该策略；路径由 SRv6 段组成时，
+        #                                # 也可以写一个段，例如 fc00:1::900
         # drop-if-invalid;               # 宁可丢弃报文，也不走其他路径
         # headend 10.0.0.2;              # 供另一台路由器使用，由 BGP 发给它
     }
@@ -735,24 +756,54 @@ rsvp tunnels {
         priority 6 3;                    # 抢占带宽和保住带宽的优先级：0 最高，7 最低
         path 10.0.0.2 loose 10.0.0.5;    # 经过这些路由器；不写则自动计算
         exclude 1;                       # 链路组；还有 include-any 和 include-all
+        fast-reroute node bandwidth;     # 还要绕过下一台路由器，并保证带宽
         route 10.20.0.0/16;              # 除发往隧道终点的报文外，还有哪些走隧道
     }
     ipv4;
 }
 ```
 
-下一跳是隧道终点的 BGP 路由也会走隧道。不支持快速重路由（RFC 4090），隧道要等得知故障后才会切换。隧道只能承载 IPv4。
+下一跳是隧道终点的 BGP 路由也会走隧道。隧道只能承载 IPv4。
+
+- 写了 `fast-reroute;`（RFC 4090）时，沿途每台路由器都会建立一条绕过下一条链路的旁路隧道；加上 `node` 则尽可能绕过下一台路由器。发生故障时，报文立即改走旁路，随后由隧道起点另找更好的路径。路由器根据 OSPF 或 IS-IS 的 `traffic-engineering` 信息计算旁路。`bandwidth` 表示优先使用能满足隧道带宽的旁路。一条旁路供多条隧道共用，不支持为每条隧道单独建立（一对一备份）。
+- 接口断开或 `hello` 没有响应时才会发现故障，所以 `hello` 应设得小一些。
+- 如果邻居支持，消息会带编号，重发到对方收到为止，此后几乎不再重复发送（RFC 2961、RFC 8370）。`refresh-reduction off;` 关闭这一功能。`node-hello 9;` 是检查非直连路由器的间隔。
+- `irisctl show details <名称>` 列出隧道、旁路和邻居。
 
 **PCEP**（RFC 5440）让另一台路由器或服务器来计算路径，用于写了 `pce;` 而没有写 `path` 的隧道：
 
 ```
-pcep paths {
+pcep servers {
     server 10.0.0.5 { password "secret"; }   # 向第一个可用的服务器查询
-    client 10.0.0.0/24 { password "secret"; }   # 写在服务器一侧：为哪些路由器计算路径
+    accept-initiated;                    # 服务器可以在这里创建隧道和策略
+}
+sr-policy paths {
+    policy west {
+        color 100;
+        endpoint 10.0.0.9;
+        path { pce labels; exclude 1; }   # 这条路径也由服务器计算
+    }
 }
 ```
 
-一个块可以只写其中一种，也可以都写。Iris 根据自己的 OSPF 或 IS-IS 所掌握的信息计算路径。目前只实现了 RFC 5440 本身：服务器不能主动修改路径（RFC 8231）。
+```
+pcep for-others {
+    client 10.0.0.0/24 { password "secret"; }   # 写在服务器上：为哪些路由器计算路径
+    initiate north {                     # 在某个客户端上建立这条路径
+        client 10.0.0.1;
+        to 10.0.0.9;
+        kind labels;                     # 也可以是 `rsvp`、`srv6`
+        color 7;
+        bandwidth 50;
+        via 10.0.0.3;
+    }
+}
+```
+
+- 一个块里可以写服务器、客户端，或两者都写。作为服务器时，Iris 根据自己的 OSPF 或 IS-IS 通过 `traffic-engineering` 掌握的信息计算路径；计算由标签或 SRv6 段组成的路径时，那里还需要 `segment-routing` 或 `locator`。
+- 写了 `pce;` 的隧道会委托给服务器（RFC 8231），网络变化时由服务器更改路径。服务器断开后，隧道保持原样。
+- 服务器可以用 `initiate` 在客户端上建立路径（RFC 8281）：RSVP-TE 隧道或 SR 策略（RFC 8664、RFC 9603）；后者要写 `color`，还可以写 `preference`。`exclude`、`include-any`、`include-all` 和 `priority` 与 RSVP-TE 中相同。客户端需要写 `accept-initiated;`，并有 `rsvp` 或 `sr-policy` 块。
+- `path { pce labels; }` 和 `path { pce srv6; }` 要求服务器支持 RFC 8231。FRR 10.3 的 `pathd` 可以作为 Iris 的客户端。
 
 ## SRv6
 
@@ -761,7 +812,7 @@ pcep paths {
 ```
 srv6 {
     interfaces eth0;                     # 在这些接口上接收带分段路由头的报文
-    sid fc00:1::1 end;                   # 继续前往下一个段
+    sid fc00:1::1 end;                   # 继续前往下一个段；`end psp` 会提前去掉分段路由头
     sid fc00:1::2 end-x via 2001:db8::2 interface eth0;   # 同上，但经由这个邻居
     sid fc00:1::3 end-dx4 via 10.0.0.2;  # 解出 IPv4 报文并发往该地址；IPv6 用 `end-dx6`
     sid fc00:1::4 end-dt4 table 10;      # 解出报文后在某个 VRF 的路由表里查找
@@ -770,7 +821,7 @@ srv6 {
 }
 ```
 
-- 其他路由器需要有到这些地址的路由。OSPF version 3 用 `locator` 通告（见下文）；使用其他协议时，导出一条 `static` 路由。
+- 其他路由器需要有到这些地址的路由。OSPF version 3 和 IS-IS 用 `locator` 通告（见下文）；使用其他协议时，导出一条 `static` 路由。
 - `end-dt4` 和 `end-dt46` 需要一个使用该表的 VRF 设备（`ip link add ... type vrf table 10`），Iris 不会创建它。
 - 这里的 `via` 后面不能写链路本地地址。
 - `sid fc00:0:1:: end next-csid block 32 node 16;` 表示其他路由器可以压缩这个段（RFC 9800），`end-x` 也可以这样写。Linux 要求这两个数都是整字节。
@@ -808,7 +859,7 @@ bgp other-end {
 
 - `locator` 是包含 `sid` 地址的前缀。OSPF 同时把它作为普通网络通告，所以不支持 SRv6 的路由器也能转发这些报文。发往其中未使用地址的报文会被丢弃。
 - `end-x`、`end-dx4` 和 `end-dx6` 段随通往对应邻居的链路一起通告。链路上有多个邻居时，只有 `via` 后的地址是某个邻居以 `/128` 通告的地址，Iris 才能认出是哪一个。
-- OSPF 本身不会使用别人的段：Iris 不计算经由段的路径。`ospf` 块里写了 `link-state;` 时，`irisctl show link-state` 会列出这些段。
+- OSPF 和 IS-IS 把其他路由器的段用于备份路径和灵活算法。`ospf` 块里写了 `link-state;` 时，`irisctl show link-state` 会列出这些段。
 - 写上 `srv6;` 后，BGP 路由的报文会外加一层 IPv6 头，发往路由所带的段。路由表里要有到这个段的路由（例如来自 OSPF），并且内核主表里也要有；否则这条 BGP 路由不可达。
 - `srv6-sid` 指定 `sid` 列表里能解出该地址族报文的一项：`end-dt4`、`end-dx4`、`end-dt6`、`end-dx6` 或 `end-dt46`。它随下一跳为本机的路由一起通告，不能与 `labeled` 同时使用。
 - 路由反射器会原样传递段。`srv6;` 只应该用于自己网络内的邻居：知道段地址的人可以把报文送进它背后的 VRF，所以要在网络边界过滤发往这些地址的报文。
@@ -841,7 +892,16 @@ bgp pe2 {
 - 其他路由器的路由进入路由表后，来源是 `bgp`。`irisctl show bgp` 列出全部这类路由，包括没有任何 VRF 需要的。会话经由 IPv6 时，FRR 10.3 才能使用 VPN 的 IPv6 路由。
 - 报文需要有一条带标签的路径到达对方路由器：由 LDP、分段路由、RSVP 或 SR 策略提供，或者双方直连。如果你确定沿途的路由器都会转发带标签的报文，可以在 `l3vpn` 块里写 `without-tunnels;` 跳过这项要求。
 - 写了 `srv6-sid fc00:1::46;` 时，报文发往这个段，而不使用标签（RFC 9252）。这个段必须写在 `srv6 { ... }` 里，例如 `end-dt46 table 10`，并且 `bgp` 块要写 `srv6;`。
-- 跨 AS 时，可以把双方的 VRF 背靠背相连，互相把对方当作客户。不支持在向另一个 AS 传递 VPN 路由时更换标签（option B）。
+- 跨 AS 有三种方式。可以把双方的 VRF 背靠背相连，互相把对方当作客户（option A）；也可以由边界路由器换成自己的标签后再传递 VPN 路由（option B）：按下例写 `vpn next-hop-self;`，并把接口写进 `mpls { interfaces ...; }`；还可以让边界只交换通往各路由器的带标签路由（`labeled;`），再由这些路由器通过 `multihop` 直接交换 VPN 路由（option C）。
+
+```
+bgp other-as {                           # 通往另一个 AS
+    local 192.0.2.1 as 65001;
+    neighbor 192.0.2.2 as 65002;
+    vpn next-hop-self;
+    ipv4 { import none; export none; }
+}
+```
 
 **EVPN**（RFC 7432、RFC 8365）通过 VXLAN 连接以太网。每台主机的位置由 BGP 通告，不需要靠泛洪来发现。相关设备需要自行创建：
 
@@ -865,7 +925,37 @@ bgp leaf2 {
 - Iris 使用所有设置了 `local` 地址并加入了网桥的 VXLAN 设备，可以用 `interface vx*;` 限定范围。`vni 10 { rd …; target …; vlan 10; }` 块为某个网络单独设置。网桥包含多个 VLAN 时必须写 `vlan`，并且每个 VLAN 使用一个 VXLAN 设备。
 - `advertise-gateway;` 还会通告本机在这些网络中的地址。所有路由器都使用相同地址时不要开启。
 - 要在网络之间路由，或通过 EVPN 传递 IP 前缀（RFC 9135、RFC 9136），请为 VRF 单独准备一个 VXLAN 设备，把它加入属于该 VRF 的网桥，并在 `l3vpn` 块里用 `vxlan vx1000;` 指定它，代替标签。此时 `bgp` 块里只需要 `evpn;`。
-- 不支持：主机同时连接两台路由器（multihoming）、基于 MPLS 的 EVPN，以及多个网络共用一个 VXLAN 设备。
+- `multicast-proxy;` 只把组播发给有主机通过 IGMP 或 MLD 请求过的路由器（RFC 9251）。使用 VXLAN 时需要 Linux 6.4 或更高版本，并且网桥要设置 `mcast_querier 1`。
+- 不支持多个网络共用一个 VXLAN 设备。
+
+**一台主机连接多台路由器**（multihoming）：在主机看来这是一组聚合链路，在每台路由器上则是一个网桥端口，各路由器用相同的编号标识它。
+
+```
+evpn lan {
+    as 65001;
+    multicast-proxy;                     # 只发往有主机需要的地方
+    segment bond0 {                      # 通往主机的链路
+        esi 03:44:38:39:ff:ff:01:00:00:01;   # 链路上的所有路由器必须相同
+        # single-active;                 # 同一时间只有一台路由器使用该链路
+        # election preference 100;       # 或 `modulo`（默认）、`highest-weight`
+    }
+}
+```
+
+由哪台路由器把广播等报文发给主机，由这些路由器协商决定（RFC 8584），`election` 指定协商方式。使用 `single-active` 时，主机一侧不能把这些链路聚合（LACP）。一台路由器恢复后，最多需要三秒才能完成协商。发往未知主机的报文可能在这种链路上重复到达。FRR 在 Linux 上未当选时也不会停止发送这类报文，所以不要让它和 Iris 共用一条链路。
+
+**基于 MPLS 的 EVPN** 不需要 VXLAN 设备，但每个网络需要一对虚拟接口，其中一个加入网桥。与 L3VPN 一样，需要有带标签的路径到达其他路由器；这里也可以写 `without-tunnels;`。
+
+```bash
+ip link add ev100 type veth peer name ev100-br
+ip link set ev100-br up
+ip link set ev100 master br100 up
+```
+
+```
+mpls { interfaces eth0; }
+evpn lan { as 65001; network 100 { mpls ev100; } }
+```
 
 ## 流规则
 
@@ -975,11 +1065,12 @@ rpki validator {
     refresh 10m;                         # 这三项写的都是默认值。服务器可以改动它们，
     retry 30;                            # 加上 `keep` 则不允许，例如 `refresh 10m keep;`
     expire 2h;                           # 这么久没有新消息就丢弃 ROA
-    # min-version 1;                     # 协议版本，0 或 1
-    # max-version 0;
+    # min-version 1;                     # 协议版本，0 到 2
+    # max-version 1;                     # 默认为 2
     # ignore-max-length;                 # 也接受比 ROA 允许的更具体的路由
     # roa-table dn42;                    # 供只想检查这些 ROA 的过滤器使用，见下文；可以写多条
     roa 203.0.113.0/24 max 24 as 65001;  # 静态条目
+    aspa 65001 providers 65010 65020;    # 某个 AS 的上游，没有上游时写 `0`；见下文
     # ssh {                              # 通过 SSH 连接，此时默认端口是 22
     #     user rpki;
     #     private-key "/etc/iris/rpki";
@@ -1005,6 +1096,14 @@ bmp monitor {
 ```
 
 在过滤器中，`roa_check()` 用所有 `rpki` 块的 ROA 检查路由，返回 `ROA_VALID`、`ROA_INVALID` 或 `ROA_UNKNOWN`。`roa_check(dn42)` 只看写了 `roa-table dn42;` 的配置块，`roa_check(dn42, net, 65001)` 则可以检查其他前缀或 AS。ROA 变化后，Iris 会重新执行用到它的过滤器；BGP 需要开启 `rpki-reload`，而且不会让邻居重发路由（RFC 9324）。
+
+**ASPA**（按草案实现，可能还会变化）用于发现路由泄漏：每个 AS 声明自己有哪些上游，与此不符的路径一定有问题。这些信息来自支持协议版本 2 的服务器，`irisctl show aspa` 会列出它们。在过滤器中，`aspa_check()` 返回 `ASPA_VALID`、`ASPA_INVALID` 或 `ASPA_UNKNOWN`：
+
+```
+filter from-neighbor { if aspa_check() = ASPA_INVALID then reject; accept; }
+```
+
+哪些路径合理取决于会话的 `role`。没有设置时，把邻居当作上游，这是最宽松的情况。`aspa_check_upstream()` 按来自客户或对等方的路径检查，`aspa_check_downstream()` 按来自上游的路径检查。与 ROA 一样，信息变化后由 `rpki-reload` 重新检查路由。
 
 使用 `ssh` 时，Iris 会运行 `ssh` 程序，因此系统里要装有它。私钥不能设密码。服务器的公钥必须在 `known-hosts` 指定的文件中；没有写这个选项时，则要在运行 Iris 的用户的 `~/.ssh/known_hosts` 中。否则 Iris 不会连接。
 
@@ -1051,11 +1150,11 @@ bgp upstream {
 
 `irisctl graceful-restart` 用已安装的 `irisd` 替换正在运行的进程，例如在升级之后，期间转发不中断。它会先检查配置文件，有错误时什么也不做。
 
-内核中的路由保持不动，同时请支持优雅重启的 BGP 邻居（RFC 4724）和 OSPF 邻居（RFC 3623、RFC 5187）也保留路由。新进程等邻居重新发来路由后（最多等 4 分钟），才会改动内核路由并通告自己的路由。
+内核中的路由保持不动，同时请支持优雅重启的 BGP 邻居（RFC 4724）、OSPF 邻居（RFC 3623、RFC 5187）和 IS-IS 邻居（RFC 5306）也保留路由。新进程等邻居重新发来路由后（最多等 4 分钟），才会改动内核路由并通告自己的路由。
 
 - BGP 需要 `graceful-restart on;`（默认值），并且邻居支持该功能。其他邻居会先删除路由，等会话恢复后再学回来。
 - 使用 BFD 时，邻居可能察觉到中断，仍然删除路由。
-- 带 MPLS 标签的路由会中断，因为标签会重新分配。
+- MPLS 标签保持不变。只有 RSVP-TE 隧道会中断，因为需要重新建立。
 - `systemctl restart iris` 是普通重启，会删除路由。
 
 ## 从 BIRD 转换

@@ -31,14 +31,6 @@ const SUB_BORDER_METRIC: u16 = 1;
 const TLV_INTER_ROUTER_V3: u16 = 4;
 const SUB_BORDER_METRIC_V3: u16 = 33;
 
-/// An algorithm that this router takes part in
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlgorithmConfig {
-    pub number: u8,
-    /// What this router tells the others about it
-    pub definition: Option<AlgorithmDefinition>,
-}
-
 /// What an area has agreed on about an algorithm
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -184,7 +176,7 @@ fn takes_part(body: &[u8], number: u8) -> bool {
 }
 
 impl Engine {
-    fn plan(&self, area: Ipv4Addr, config: &AlgorithmConfig) -> Option<Plan> {
+    fn plan(&self, area: Ipv4Addr, number: u8, own: Option<&AlgorithmDefinition>) -> Option<Plan> {
         let mut said: BTreeMap<Ipv4Addr, Definition> = BTreeMap::new();
         let mut routers = BTreeSet::from([self.router]);
         // What is only for the area counts more.
@@ -193,15 +185,15 @@ impl Engine {
                 if router == self.router {
                     continue;
                 }
-                if takes_part(body, config.number) {
+                if takes_part(body, number) {
                     routers.insert(router);
                 }
-                if let Some(definition) = read_definition(body, config.number) {
+                if let Some(definition) = read_definition(body, number) {
                     said.entry(router).or_insert(definition);
                 }
             }
         }
-        let own = config.definition.clone().map(Definition::Known);
+        let own = own.cloned().map(Definition::Known);
         said.extend(own.map(|definition| (self.router, definition)));
         Some(Plan {
             definition: Definition::choose(said.into_iter())?,
@@ -215,20 +207,21 @@ impl Engine {
             return Vec::new();
         }
         let announced = self.announced();
-        let of = |config: &AlgorithmConfig| {
+        let of = |(number, own): &(u8, Option<AlgorithmDefinition>)| {
+            let number = *number;
             let areas = self.cfg.areas.iter();
-            let plans = areas.filter_map(|a| Some((a.id, self.plan(a.id, config)?)));
+            let plans = areas.filter_map(|a| Some((a.id, self.plan(a.id, number, own.as_ref())?)));
             let metrics = announced.metrics.iter();
-            let metrics = metrics.filter(|((.., number), _)| *number == config.number);
+            let metrics = metrics.filter(|((.., n), _)| *n == number);
             Algorithm {
-                number: config.number,
+                number,
                 areas: plans.collect(),
                 metrics: metrics
                     .map(|((scope, router, prefix, _), metric)| {
                         ((*scope, *router, *prefix), *metric)
                     })
                     .collect(),
-                borders: self.border_metrics(config.number),
+                borders: self.border_metrics(number),
             }
         };
         self.cfg.algorithms.iter().map(of).collect()
@@ -240,14 +233,14 @@ impl Engine {
         let known = self.cfg.algorithms.iter();
         numbers.extend(
             known
-                .filter(|a| self.plan(area, a).is_some())
-                .map(|a| a.number),
+                .filter(|(number, own)| self.plan(area, *number, own.as_ref()).is_some())
+                .map(|(number, _)| *number),
         );
         tlv(out, TLV_ALGORITHM, &numbers);
-        for algorithm in &self.cfg.algorithms {
-            if let Some(definition) = &algorithm.definition {
+        for (number, definition) in &self.cfg.algorithms {
+            if let Some(definition) = definition {
                 let [metric, calculation, priority] = definition.head();
-                let mut value = vec![algorithm.number, metric, calculation, priority];
+                let mut value = vec![*number, metric, calculation, priority];
                 for (kind, part) in definition.parts() {
                     tlv(&mut value, kind, &part);
                 }

@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::TryStreamExt;
+use netlink_packet_route::AddressFamily;
 use netlink_packet_route::neighbour::{NeighbourAddress, NeighbourAttribute, NeighbourState};
-use rtnetlink::{Handle, IpVersion};
+use rtnetlink::Handle;
 use tracing::{debug, warn};
 
 use crate::SysError;
@@ -36,7 +37,7 @@ async fn mac_of(handle: &Handle, index: u32, ip: Ipv4Addr) -> Result<Option<[u8;
     let mut stream = handle
         .neighbours()
         .get()
-        .set_family(IpVersion::V4)
+        .set_address_family(AddressFamily::Inet)
         .execute();
     let failed = |e: rtnetlink::Error| SysError::Netlink(e.to_string());
     let wanted = NeighbourAttribute::Destination(NeighbourAddress::Inet(ip));
@@ -48,7 +49,7 @@ async fn mac_of(handle: &Handle, index: u32, ip: Ipv4Addr) -> Result<Option<[u8;
             && msg.attributes.contains(&wanted)
         {
             found = msg.attributes.iter().find_map(|a| match a {
-                NeighbourAttribute::LinkLocalAddress(mac) => mac.as_slice().try_into().ok(),
+                NeighbourAttribute::LinkLayerAddress(mac) => mac.as_slice().try_into().ok(),
                 _ => None,
             });
         }
@@ -69,7 +70,7 @@ fn ask(ip: Ipv4Addr) {
 async fn install(handle: &Handle, index: u32, ip: Ipv4Addr, mac: [u8; 6]) -> Result<(), SysError> {
     let add = handle.neighbours().add(index, stand_in(ip).into());
     let add = add
-        .link_local_address(&mac)
+        .link_layer_address(&mac)
         .state(NeighbourState::Permanent);
     let done = add.replace().execute().await;
     done.map_err(|e| SysError::Netlink(format!("cannot add a neighbor for {ip}: {e}")))

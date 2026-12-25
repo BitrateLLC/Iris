@@ -7,10 +7,10 @@ use ipnet::IpNet;
 use crate::engine::{Circuit, Engine, MetricStyle};
 use crate::packet::{
     BASE, FLAG_ATTACHED, FLAG_OVERLOAD, IPV4, IPV6, Link, LspId, MAX_PATH, Node, Reachable, SubTlv,
-    TLV_ADDRESSES, TLV_ADDRESSES_V6, TLV_AREAS, TLV_HOSTNAME, TLV_IP, TLV_IP_NARROW,
-    TLV_IP_NARROW_EXTERNAL, TLV_IPV6, TLV_IPV6_MT, TLV_PROTOCOLS, TLV_REACH, TLV_REACH_MT,
-    TLV_REACH_NARROW, TLV_ROUTER_ID, TLV_TOPOLOGIES, TOPOLOGY_ATTACHED, TOPOLOGY_OVERLOAD,
-    TOPOLOGY_V6, write_area, write_sub,
+    TLV_ADDRESSES, TLV_ADDRESSES_V6, TLV_AREAS, TLV_CAPABILITY, TLV_HOSTNAME, TLV_IP,
+    TLV_IP_NARROW, TLV_IP_NARROW_EXTERNAL, TLV_IPV6, TLV_IPV6_MT, TLV_LOCATOR, TLV_PROTOCOLS,
+    TLV_REACH, TLV_REACH_MT, TLV_REACH_NARROW, TLV_RISKS, TLV_ROUTER_ID, TLV_TOPOLOGIES,
+    TOPOLOGY_ATTACHED, TOPOLOGY_OVERLOAD, TOPOLOGY_V6, write_area, write_sub,
 };
 
 /// A 32-bit tag of a network (RFC 5130)
@@ -86,7 +86,11 @@ impl Engine {
         if let Some(name) = &self.cfg.hostname {
             push(TLV_HOSTNAME, name.as_bytes().to_vec());
         }
-        if let Some(address) = self.cfg.traffic_engineering {
+        let capabilities = self.capabilities(level);
+        let has_capabilities = !capabilities.is_empty();
+        let address = self.cfg.traffic_engineering;
+        let router = has_capabilities.then_some(self.cfg.router_id);
+        if let Some(address) = address.or(router) {
             push(TLV_ROUTER_ID, address.octets().to_vec());
         }
         let at = |c: &&Circuit| c.cfg.levels.has(level);
@@ -102,6 +106,21 @@ impl Engine {
         for address in v6.take(15) {
             push(TLV_ADDRESSES_V6, address.octets().to_vec());
         }
+        // Each of these has a TLV of its own.
+        let whole = capabilities.into_iter().map(|head| (TLV_CAPABILITY, head));
+        let risks = self.risk_groups(level).into_iter();
+        let whole = whole.chain(risks.map(|head| (TLV_RISKS, head)));
+        items.extend(whole.map(|(kind, head)| Item {
+            kind,
+            head,
+            value: Vec::new(),
+        }));
+        let head = self.topology_v6().to_be_bytes().to_vec();
+        items.extend(self.locators(level).iter().map(|locator| Item {
+            kind: TLV_LOCATOR,
+            head: head.clone(),
+            value: locator.write(),
+        }));
         for (topology, link) in self.links(level) {
             items.extend(self.link_items(topology, &link));
         }
@@ -212,20 +231,50 @@ impl Engine {
             let Some(to) = to else {
                 continue;
             };
-            let link = Link {
-                to,
-                metric: circuit.metric,
-                subs: self.link_attributes(circuit, level),
-            };
+            let mut subs = self.link_attributes(circuit, level);
+            subs.extend(self.application_attributes(circuit));
+            subs.extend(self.link_segments(circuit, level));
+            // What does not fit into the first TLV about the link goes into others.
+            let mut parts = vec![Vec::new()];
+            let mut used = 0;
+            for sub in subs {
+                let len = 2 + sub.1.len();
+                if used + len > Link::SPACE {
+                    parts.push(Vec::new());
+                    used = 0;
+                }
+                used += len;
+                parts.last_mut().expect("begins with one").push(sub);
+            }
             let mut topologies = vec![BASE];
             let all = std::iter::once(first).chain(up.map(|(_, a)| a));
             let has_v6 = all.into_iter().any(|a| a.topologies.contains(&TOPOLOGY_V6));
             if self.cfg.multi_topology && has_v6 {
                 topologies.push(TOPOLOGY_V6);
             }
-            out.extend(topologies.into_iter().map(|t| (t, link.clone())));
+            for topology in topologies {
+                let links = parts.iter().map(|subs| Link {
+                    to,
+                    metric: circuit.metric,
+                    subs: subs.clone(),
+                });
+                out.extend(links.map(|link| (topology, link)));
+            }
         }
         out
+    }
+
+    /// The contents of the TLVs with the risk groups of our links
+    fn risk_groups(&self, level: usize) -> Vec<Vec<u8>> {
+        let all = self.circuits.values().filter_map(|circuit| {
+            let (_, first) = circuit.up(level).find(|(_, a)| !a.is_suppressed)?;
+            let to = match circuit.is_lan {
+                true => circuit.network(level)?,
+                false => Node::router(first.system),
+            };
+            self.risks(circuit, to)
+        });
+        all.collect()
     }
 
     /// The networks that we lead to
@@ -262,14 +311,25 @@ impl Engine {
                 });
             }
         }
-        // What the other level has (RFC 1195 3.2, RFC 5302)
+        // Routers without SRv6 have to find the way to our segments, too (RFC 9352 5).
+        let locators = self.cfg.locators.iter().filter(|(_, number)| *number == 0);
+        for (prefix, _) in locators {
+            let prefix = IpNet::V6(*prefix);
+            out.entry(prefix).or_insert_with(|| Reachable {
+                prefix,
+                metric: 0,
+                is_down: false,
+                is_external: false,
+                subs: Vec::new(),
+            });
+        }
+        // What the other level has
+        let mut others = BTreeMap::new();
         for (prefix, route) in &self.routes {
-            let is_wanted = match (route.level, level) {
-                (0, 1) => !route.is_down && !route.is_default,
-                (1, 0) => self.cfg.leak.iter().any(|net| net.contains(prefix)),
-                _ => false,
-            };
-            if is_wanted {
+            if self.leaks(prefix, route, level) && route.algorithm == 0 {
+                if !out.contains_key(prefix) {
+                    others.insert(*prefix, route);
+                }
                 out.entry(*prefix).or_insert_with(|| Reachable {
                     prefix: *prefix,
                     metric: route.metric.min(MAX_PATH),
@@ -278,6 +338,11 @@ impl Engine {
                     subs: route.tag.into_iter().map(tag).collect(),
                 });
             }
+        }
+        for (prefix, reachable) in &mut out {
+            let route = others.get(prefix).copied();
+            let is_external = reachable.is_external;
+            self.describe_prefix(*prefix, is_external, route, level, &mut reachable.subs);
         }
         out
     }

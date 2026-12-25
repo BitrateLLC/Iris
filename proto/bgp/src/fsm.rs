@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use iris_core::{
-    LabelTable, OverlayRoute, BfdSessionRequest, BgpSessionInfo, FamilyCounts, SessionCounts, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext,
+    LabelSwitch, LabelTable, OverlayRoute, BfdSessionRequest, BgpSessionInfo, FamilyCounts, SessionCounts, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext,
 };
 use iris_filter::RouteFilter;
 use iris_rib::best_path::{is_llgr_stale, total_aigp};
@@ -21,6 +21,7 @@ use iris_rib::{
     TableChangeEvent,
 };
 use iris_auth::TcpAuth;
+use iris_types::te::{LastHop, SegmentRouting};
 use iris_types::{
     BfdTimers, AddrFamily, AigpMode, AsPathSegment, BgpRole, DampingConfig, ExtAttrKey, ExtAttrValue, FlowRule, FlowSpecMode, GracefulRestart,
     InterfaceInfo, NetAddr, NextHopScope, Nexthop, OrfConfig, OverlayFamily, OverlayInfo, OverlayKey, ProtoClass, RoaStatus, RoaTable, RouterKeys, RouteAttrs, RouteDest, RouteEntry,
@@ -44,8 +45,9 @@ use crate::secure::{ATTR_BGPSEC_PATH, Bgpsec, SecureFamilies, SecurePath};
 use crate::range;
 use crate::srv6::{self, ATTR_PREFIX_SID, Service, received_sid};
 use iris_sys::tcp_auth;
-use crate::flow::{FlowEvent, FlowSession};
-use crate::overlay::{Announcement, OverlaySession, Received};
+use crate::flow::{FlowEvent, FlowSession, KeptRules};
+use crate::kept::Stay;
+use crate::overlay::{Announcement, KeptRoutes, OverlaySession, Received};
 use crate::link_state::LinkStateSession;
 use crate::packet::{
     ADD_PATH_RX, ADD_PATH_TX, AFI_IPV4, AFI_IPV6, AFI_LINK_STATE, ATTR_LINK_STATE, SAFI_FLOW_SPEC, SAFI_LINK_STATE, AS_TRANS, ATTR_AGGREGATOR, ATTR_AIGP, ATTR_AS_PATH,
@@ -192,6 +194,11 @@ pub struct BgpPeerConfig {
     /// RFC 8277: exchange routes with MPLS labels instead of plain ones.
     pub labeled: bool,
     pub secondary_labeled: bool,
+    /// RFC 8669: the neighbor is in the same segment routing domain, where labeled routes say
+    /// which label of the global block everybody should use for them.
+    pub segment_routing: Option<SegmentRouting>,
+    /// RFC 4364 10 b: become the next hop of the routes into VPNs that are passed on.
+    pub vpn_next_hop_self: bool,
     /// RFC 9252: use the SRv6 segments of routes, and pass them on.
     pub srv6: bool,
     /// The segment of this router for the packets of the routes that it announces as its own.
@@ -811,6 +818,7 @@ struct SessionParams {
     /// Whether the neighbor knows the LLGR_STALE community.
     long_lived_gr: bool,
     labels: Arc<OutLabels>,
+    switch: LabelSwitch,
     secure: SecureFamilies,
 }
 
@@ -852,14 +860,22 @@ impl OutLabels {
         }
     }
 
-    /// Returns the label for a route with this router as the next hop.
-    fn announce(&self, path_id: u32, route: &RouteEntry) -> u32 {
-        let hops = match &route.attrs.dest {
-            RouteDest::Unicast(hops) if hops.iter().any(|h| h.gateway.is_some()) => hops,
+    /// Returns the label for a route with this router as the next hop. `segment` is the one that
+    /// it should have.
+    fn announce(&self, path_id: u32, route: &RouteEntry, segment: Option<(u32, LastHop)>) -> u32 {
+        let hops = match (&route.attrs.dest, segment) {
+            (RouteDest::Unicast(hops), _) if hops.iter().any(|h| h.gateway.is_some()) => {
+                hops.clone()
+            }
+            (_, Some((_, LastHop::Keep))) => Vec::new(),
             // It ends here, so what counts is the packet inside.
             _ => {
                 self.withdraw(route.prefix, path_id);
-                return IMPLICIT_NULL;
+                return match (segment, route.prefix) {
+                    (Some((_, LastHop::ExplicitNull)), NetAddr::V4(_)) => 0,
+                    (Some((_, LastHop::ExplicitNull)), _) => 2,
+                    _ => IMPLICIT_NULL,
+                };
             }
         };
         let purpose = if path_id == 0 {
@@ -867,13 +883,26 @@ impl OutLabels {
         } else {
             format!("{} from {}", route.prefix, route.source)
         };
+        let segment = segment.map(|(label, _)| label).filter(|_| path_id == 0);
+        let segment = segment.filter(|label| {
+            let is_free = self.table.share(&self.protocol, *label, &purpose, hops.clone());
+            if !is_free {
+                warn!(protocol = %self.protocol, prefix = %route.prefix, label, "the label that belongs to the index of this prefix is in use for something else");
+            }
+            is_free
+        });
         // Without a free label, the route itself still leads to the destination.
-        let Some(label) = self.table.assign(&self.protocol, &purpose) else {
+        let Some(label) = segment.or_else(|| self.table.assign(&self.protocol, &purpose)) else {
             return IMPLICIT_NULL;
         };
-        self.table.set(&self.protocol, label, &purpose, Some(hops.clone()));
+        if segment.is_none() {
+            self.table.set(&self.protocol, label, &purpose, Some(hops));
+        }
         let mut used = self.used.lock().expect("label lock poisoned");
-        used.insert((route.prefix, path_id), label);
+        let old = used.insert((route.prefix, path_id), label);
+        if let Some(old) = old.filter(|old| *old != label) {
+            self.table.release(&self.protocol, old);
+        }
         label
     }
 
@@ -1449,11 +1478,41 @@ impl BgpProtocol {
         *slot = None;
     }
 
+    /// The families for flow rules and virtual networks, and whether packets for the routes are
+    /// still forwarded. A new process first removes the tunnels of the old one for EVPN.
+    fn other_families(
+        &self,
+        is_new: bool,
+        forwarding: bool,
+    ) -> impl Iterator<Item = (u16, u8, bool)> {
+        let has_flows = self.cfg.flow_spec != FlowSpecMode::Off;
+        let flows = [Some(self.afi()), self.secondary_afi()].into_iter().flatten();
+        let flows = flows.filter(move |_| has_flows);
+        let overlays = self.cfg.overlays.iter().map(move |family| {
+            let (afi, safi) = family.afi_safi();
+            (afi, safi, forwarding && !(is_new && *family == OverlayFamily::Evpn))
+        });
+        flows.map(move |afi| (afi, SAFI_FLOW_SPEC, forwarding)).chain(overlays)
+    }
+
+    /// Until when to keep the routes of a family now that the session is lost
+    fn stay(&self, peer_open: &OpenMessage, afi: u16, safi: u8) -> Option<Stay> {
+        let short = peer_open.graceful_restart_time_of(afi, safi);
+        let has_long = self.cfg.long_lived_gr != GracefulRestart::Off;
+        let long = peer_open.long_lived_gr(afi, safi).filter(|_| has_long);
+        let first = Duration::from_secs(short.unwrap_or(0).max(1).into());
+        (short.is_some() || long.is_some()).then(|| Stay {
+            until: tokio::time::Instant::now() + first,
+            then: long.map(|(time, _)| time),
+            is_long_lived: false,
+        })
+    }
+
     /// `forwarding`: an earlier session was lost, but this router kept forwarding all along.
     /// `restarting`: that was because this process has replaced another one.
     fn build_open(&self, router_id: Ipv4Addr, forwarding: bool, restarting: bool) -> BgpMessage {
-        // The new process hands out other labels.
-        let forwarding = |afi| forwarding || restarting && self.safi(afi) == SAFI_UNICAST;
+        let is_new = restarting && !forwarding;
+        let forwarding = |_| forwarding || restarting;
         let my_as = self.session_as();
         let my_as_16 = u16::try_from(my_as).unwrap_or(AS_TRANS);
         let mut caps = vec![
@@ -1496,6 +1555,7 @@ impl BgpProtocol {
                 if let Some(sec_afi) = self.secondary_afi() {
                     afis.push((sec_afi, self.safi(sec_afi), forwarding(sec_afi)));
                 }
+                afis.extend(self.other_families(is_new, forwarding(0)));
             }
             caps.push(BgpCapability::GracefulRestart {
                 restart_time: self.cfg.gr_time,
@@ -1511,6 +1571,8 @@ impl BgpProtocol {
                     if let Some(sec_afi) = self.secondary_afi() {
                         afis.push((sec_afi, self.safi(sec_afi), forwarding(sec_afi), time));
                     }
+                    let others = self.other_families(is_new, forwarding(0));
+                    afis.extend(others.map(|(afi, safi, forwarding)| (afi, safi, forwarding, time)));
                 }
                 caps.push(BgpCapability::LongLivedGracefulRestart(afis));
             }
@@ -2085,7 +2147,9 @@ impl BgpProtocol {
             open_supports_family(peer_open, afi, safi)
         });
         (!families.is_empty()).then(|| {
-            OverlaySession::new(ctx.overlay.clone(), &self.cfg.name, self.cfg.local_as, families)
+            let is_recovering = ctx.restart.is_recovering();
+            let (table, name) = (ctx.overlay.clone(), &self.cfg.name);
+            OverlaySession::new(table, name, self.cfg.local_as, families, is_recovering)
         })
     }
 
@@ -2119,7 +2183,20 @@ impl BgpProtocol {
         let addresses = [self.cfg.local_addr, self.cfg.secondary_local_addr];
         let own_v6 = addresses.into_iter().flatten().find(|ip| ip.is_ipv6());
         let own = own_v6.filter(|_| key.family() == OverlayFamily::Vpn6).unwrap_or(own);
-        let next_hop = route.next_hop().unwrap_or(own);
+        let mut next_hop = route.next_hop().unwrap_or(own);
+        let mut info = route.info.clone();
+        let mut lease = None;
+        if self.cfg.vpn_next_hop_self
+            && matches!(key, OverlayKey::Vpn { .. })
+            && route.next_hop().is_some()
+            // Segments lead to their router from everywhere.
+            && route.attribute(ATTR_PREFIX_SID).is_none()
+        {
+            let label = session.switch.lease(next_hop, &info.labels)?;
+            info.labels = vec![label.label];
+            lease = Some(label);
+            next_hop = own;
+        }
         if next_hop == self.cfg.peer_addr && !next_hop.is_loopback() {
             return None;
         }
@@ -2132,8 +2209,9 @@ impl BgpProtocol {
         }));
         Some(Announcement {
             next_hop,
-            info: route.info.clone(),
+            info,
             attributes,
+            lease,
         })
     }
 
@@ -2151,6 +2229,7 @@ impl BgpProtocol {
             next_hop: own,
             info: OverlayInfo::default(),
             attributes,
+            lease: None,
         })
     }
 
@@ -2180,7 +2259,10 @@ impl BgpProtocol {
         tables
             .iter()
             .any(Option::is_some)
-            .then(|| FlowSession::new(ctx.flows.clone(), &self.cfg.name, is_checked, tables))
+            .then(|| {
+                let is_recovering = ctx.restart.is_recovering();
+                FlowSession::new(ctx.flows.clone(), &self.cfg.name, is_checked, tables, is_recovering)
+            })
     }
 
     fn build_announce_update(
@@ -2236,9 +2318,11 @@ impl BgpProtocol {
             _ => {}
         }
         let label = (safi == SAFI_LABELED).then(|| {
+            let is_external = self.is_external(session.peer_as);
+            let segment = self.label_index(route, &mut attrs, is_external);
             // RFC 8277 §3.2: whoever is the next hop chooses the label.
             if nh_ip == self_nh {
-                labels.announce(path_id, route)
+                labels.announce(path_id, route, segment)
             } else {
                 received_label(route).unwrap_or(IMPLICIT_NULL)
             }
@@ -2256,6 +2340,37 @@ impl BgpProtocol {
             attributes: attrs,
             ..UpdateMessage::default()
         })
+    }
+
+    /// Adds the attribute with the index of a labeled route (RFC 8669), and returns the label that
+    /// belongs to it.
+    fn label_index(
+        &self,
+        route: &RouteEntry,
+        attrs: &mut Vec<PathAttribute>,
+        is_external: bool,
+    ) -> Option<(u32, LastHop)> {
+        let is_other = |a: &PathAttribute| {
+            !matches!(a, PathAttribute::Unknown { type_code: ATTR_PREFIX_SID, .. })
+        };
+        let Some(sr) = &self.cfg.segment_routing else {
+            if is_external {
+                // It means nothing outside of the segment routing domain.
+                attrs.retain(is_other);
+            }
+            return None;
+        };
+        let own = || sr.prefix_sids.iter().find(|s| NetAddr::from(s.prefix) == route.prefix);
+        let (attribute, index, last_hop) = if let Some(index) = srv6::received_index(route) {
+            (srv6::unchanged(route)?, index, LastHop::Pop)
+        } else {
+            let own = own()?;
+            (srv6::with_index(own.index, sr), own.index, own.last_hop)
+        };
+        attrs.retain(is_other);
+        attrs.push(attribute);
+        let label = sr.global_block.start().checked_add(index)?;
+        sr.global_block.contains(&label).then_some((label, last_hop))
     }
 
     /// The attribute with the signed path for the neighbor (RFC 8205 §4.2), or `None` if the
@@ -2526,6 +2641,9 @@ impl BgpProtocol {
         let mut prefix_sid = None;
         let mut signed_path = None;
         let is_overlay = attributes.iter().any(|a| matches!(a, PathAttribute::OverlayReach { .. }));
+        let is_labeled = attributes
+            .iter()
+            .any(|a| matches!(a, PathAttribute::MpReachNlri { safi: SAFI_LABELED, .. }));
 
         let mut seen_attr_codes: HashSet<u8> = HashSet::new();
         let mut treat_as_withdraw_reason: Option<String> = None;
@@ -2672,6 +2790,21 @@ impl BgpProtocol {
                         }
                     }
                     prefix_sid = Some((flags, ATTR_PREFIX_SID, data));
+                }
+                PathAttribute::Unknown {
+                    flags,
+                    type_code: ATTR_PREFIX_SID,
+                    data,
+                } if is_labeled => {
+                    if srv6::read_index(&data).is_none() {
+                        warn!(protocol = %self.cfg.name, "ignoring a malformed Prefix-SID attribute");
+                    } else if self.cfg.segment_routing.is_some() {
+                        prefix_sid = Some((flags, ATTR_PREFIX_SID, data));
+                    } else if is_ebgp {
+                        debug!(protocol = %self.cfg.name, "ignoring a Prefix-SID attribute from outside of the segment routing domain");
+                    } else {
+                        unknown_transitive.push((flags, ATTR_PREFIX_SID, data));
+                    }
                 }
                 PathAttribute::Unknown {
                     flags,
@@ -2901,6 +3034,10 @@ impl BgpProtocol {
             ExtAttrKey::BgpPeerAs,
             ExtAttrValue::U32(session_peer_as),
         );
+        if let Some(role) = self.cfg.local_role {
+            let role = ExtAttrValue::U32(role as u32);
+            attrs.ext_attrs.insert(ExtAttrKey::BgpOwnRole, role);
+        }
         if !is_ebgp && !is_internal {
             attrs
                 .ext_attrs
@@ -3094,6 +3231,13 @@ impl BgpProtocol {
         let mut gr_refreshed = gr_refreshed;
         let mut overlay = overlay;
         let is_ebgp = self.is_external(session_peer_as);
+        let mut flows = flows;
+        if let [PathAttribute::FlowUnreach { v6, rules }] = &upd.attributes[..]
+            && let Some(flows) = &mut flows
+            && rules.is_empty()
+        {
+            flows.end_of_rib(*v6);
+        }
         if let [PathAttribute::OverlayUnreach { family, routes }] = &upd.attributes[..]
             && let Some(overlay) = &mut overlay
             && routes.is_empty()
@@ -3791,6 +3935,9 @@ impl Protocol for BgpProtocol {
         } else {
             None
         };
+        // What the neighbor said about flow rules and virtual networks before the session was lost
+        let mut kept_rules: Option<KeptRules> = None;
+        let mut kept_routes: Option<KeptRoutes> = None;
         let mut hold: Option<Hold> = None;
         let mut limit_wait = LIMIT_WAIT;
 
@@ -3912,6 +4059,9 @@ impl Protocol for BgpProtocol {
 
                 let gr_timer_fut = wait_until(gr_deadline);
                 let hold_fut = wait_until(hold.as_ref().and_then(|h| h.until));
+                let kept_rules_until = kept_rules.as_ref().and_then(KeptRules::deadline);
+                let kept_routes_until = kept_routes.as_ref().and_then(KeptRoutes::deadline);
+                let kept_fut = wait_until(kept_rules_until.into_iter().chain(kept_routes_until).min());
                 let give_up_fut = wait_until(restart_hold.is_some().then_some(give_up_at));
                 let forget_fut = wait_until(is_temporary.then_some(last_seen + FORGET_AFTER));
                 let dial_fut = async {
@@ -3942,6 +4092,14 @@ impl Protocol for BgpProtocol {
                     }
                     () = forget_fut => break 'outer,
                     () = give_up_fut => restart_hold = None,
+                    () = kept_fut => {
+                        if let Some(kept) = &mut kept_rules {
+                            kept.check();
+                        }
+                        if let Some(kept) = &mut kept_routes {
+                            kept.check();
+                        }
+                    }
                     _ = gr_timer_fut => {
                         let now = tokio::time::Instant::now();
                         if !llgr_active {
@@ -4198,6 +4356,7 @@ impl Protocol for BgpProtocol {
                 extended_next_hop: negotiated_ext_nh,
                 long_lived_gr: peer_open.supports_long_lived_gr(),
                 labels: Arc::clone(&out_labels),
+                switch: ctx.label_switch.clone(),
                 secure: match &self.cfg.bgpsec {
                     Some(b) if use_4byte_asn => b.agree(&peer_open, session_peer_as == self.cfg.local_as),
                     _ => SecureFamilies::default(),
@@ -4430,13 +4589,17 @@ impl Protocol for BgpProtocol {
             // The families that nothing is sent for yet
             let mut orf_awaited: HashSet<u16> = orfs.keys().copied().collect();
             let mut recovering = ctx.restart.is_recovering();
-            let mut eor_awaited: HashSet<u16> = HashSet::new();
+            let mut eor_awaited: HashSet<(u16, u8)> = HashSet::new();
             if recovering {
                 let families = [primary_afi_negotiated.then(|| self.afi()), sec_afi_negotiated];
                 let families = families.into_iter().flatten();
                 orf_awaited.extend(families.clone());
                 if peer_open.sends_end_of_rib() == Some(false) {
-                    eor_awaited.extend(families);
+                    eor_awaited.extend(families.map(|afi| (afi, self.safi(afi))));
+                    let others = self.other_families(false, true).map(|(afi, safi, _)| (afi, safi));
+                    eor_awaited.extend(others.filter(|&(afi, safi)| {
+                        open_supports_family(&peer_open, afi, safi)
+                    }));
                 } else {
                     restart_hold = None;
                 }
@@ -4446,11 +4609,28 @@ impl Protocol for BgpProtocol {
                 && open_supports_family(&peer_open, AFI_LINK_STATE, SAFI_LINK_STATE))
             .then(|| self.link_state_session(&ctx, local_sock_ip, session_peer_as, use_4byte_asn));
 
+            // RFC 4724 §4.2, and RFC 9494 §4.2 after the restart time
+            let is_good = |afi, safi, stay: Stay| match stay.is_long_lived {
+                true => peer_open.long_lived_gr(afi, safi).is_some_and(|(_, fwd)| fwd),
+                false => peer_open.graceful_restart_fwd_preserved(afi, safi),
+            };
             let mut flows = self.flow_session(&ctx, &peer_open).await;
+            if let (Some(flows), Some(kept)) = (&mut flows, kept_rules.take()) {
+                let afi = |v6| if v6 { AFI_IPV6 } else { AFI_IPV4 };
+                let is_good = |v6, stay| is_good(afi(v6), SAFI_FLOW_SPEC, stay);
+                flows.resume(kept, is_good, eor_deadline);
+            }
             if let Some(flows) = &mut flows {
                 flows.compare(|route| self.flow_attributes(route, &session));
             }
             let mut overlay = self.overlay_session(&ctx, &peer_open);
+            if let (Some(overlay), Some(kept)) = (&mut overlay, kept_routes.take()) {
+                let is_good = |family: OverlayFamily, stay| {
+                    let (afi, safi) = family.afi_safi();
+                    is_good(afi, safi, stay)
+                };
+                overlay.resume(kept, is_good, eor_deadline);
+            }
             if let Some(overlay) = &mut overlay {
                 self.compare_overlay(overlay, &session);
             }
@@ -5164,6 +5344,12 @@ impl Protocol for BgpProtocol {
                     () = ctx.restart.recovered(), if recovering => {
                         recovering = false;
                         restart_hold = None;
+                        if let Some(flows) = &mut flows {
+                            flows.recovered();
+                        }
+                        if let Some(overlay) = &mut overlay {
+                            overlay.recovered();
+                        }
                         for &afi in &orf_awaited {
                             // Some still wait for the neighbor's filter.
                             if !orfs.contains_key(&afi) {
@@ -5171,8 +5357,10 @@ impl Protocol for BgpProtocol {
                             }
                         }
                     }
-                    _ = ctx.cancel.cancelled(), if ctx.restart.is_leaving() => {}
                     _ = ctx.cancel.cancelled() => {
+                        if ctx.restart.is_leaving() {
+                            continue;
+                        }
                         let msg = final_notify(NotificationMessage {
                             code: 6,
                             subcode: 2,
@@ -5561,6 +5749,9 @@ impl Protocol for BgpProtocol {
                                 }
                             }
                             Some(ProtoCmd::Shutdown) | None => {
+                                if ctx.restart.is_leaving() {
+                                    continue;
+                                }
                                 let cease = NotificationMessage::shutdown_comm_message(
                                     2,
                                     "Iris administrative shutdown",
@@ -5604,9 +5795,6 @@ impl Protocol for BgpProtocol {
                                 .find(|afi| upd.is_end_of_rib_for(*afi, self.safi(*afi)))
                             {
                                 handled_eor = true;
-                                if eor_awaited.remove(&afi) && eor_awaited.is_empty() {
-                                    restart_hold = None;
-                                }
                                 if gr_pending_afis.remove(&afi).is_some() {
                                     info!(protocol = %self.cfg.name, afi, "received End-of-RIB -> sweeping GR stale routes");
                                     self.end_restart(afi, &ctx, secondary_ch.as_ref(), &mut adj_rib_in, gr_refreshed.as_ref(), &mut llgr_until)
@@ -5615,6 +5803,12 @@ impl Protocol for BgpProtocol {
                                     if gr_deadline.is_none() {
                                         gr_refreshed = None;
                                     }
+                                }
+                            }
+                            if let Some((afi, safi)) = upd.end_of_rib() {
+                                debug!(protocol = %self.cfg.name, afi, safi, "End-of-RIB received");
+                                if eor_awaited.remove(&(afi, safi)) && eor_awaited.is_empty() {
+                                    restart_hold = None;
                                 }
                             }
                             if !handled_eor
@@ -5830,6 +6024,18 @@ impl Protocol for BgpProtocol {
                     }
                 }
             }
+
+            let is_graceful = !clean_shutdown && self.cfg.graceful_restart != GracefulRestart::Off;
+            kept_rules = flows.filter(|_| is_graceful).map(|flows| {
+                let afi = |v6| if v6 { AFI_IPV6 } else { AFI_IPV4 };
+                flows.keep(|v6| self.stay(&peer_open, afi(v6), SAFI_FLOW_SPEC))
+            });
+            kept_routes = overlay.filter(|_| is_graceful).map(|overlay| {
+                overlay.keep(|family| {
+                    let (afi, safi) = family.afi_safi();
+                    self.stay(&peer_open, afi, safi)
+                })
+            });
 
             // REV-30: Publish true BGP session Down state for BMP
             ctx.bgp_sessions

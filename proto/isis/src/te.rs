@@ -3,21 +3,28 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
-use iris_core::{TeEnd, TeLink, TeNetwork};
+use iris_core::{NOT_RESERVABLE, TeEnd, TeLink, TeNetwork};
 use iris_types::te::{Groups, read_groups, write_groups};
 
 use crate::engine::{Circuit, Engine, nearest};
 use crate::packet::{BASE, Link, Node, SubTlv};
+use crate::sr::is_from_elsewhere;
 
-const SUB_GROUP: u8 = 3;
-const SUB_LOCAL: u8 = 6;
+pub const SUB_GROUP: u8 = 3;
+pub const SUB_LOCAL: u8 = 6;
 const SUB_REMOTE: u8 = 8;
 const SUB_BANDWIDTH: u8 = 9;
 const SUB_RESERVABLE: u8 = 10;
 const SUB_FREE: u8 = 11;
-const SUB_GROUPS: u8 = 14;
-const SUB_METRIC: u8 = 18;
-const SUB_DELAY: u8 = 34;
+pub const SUB_GROUPS: u8 = 14;
+pub const SUB_METRIC: u8 = 18;
+pub const SUB_DELAY: u8 = 34;
+
+/// There are only three bytes for it.
+pub fn short_metric(metric: u32) -> [u8; 3] {
+    let [_, a, b, c] = metric.min(0xff_ffff).to_be_bytes();
+    [a, b, c]
+}
 
 fn read_link(from: Ipv4Addr, to: TeEnd, link: &Link) -> TeLink {
     let mut out = TeLink {
@@ -26,7 +33,7 @@ fn read_link(from: Ipv4Addr, to: TeEnd, link: &Link) -> TeLink {
         local: None,
         remote: None,
         metric: link.metric,
-        free: [0.0; 8],
+        free: NOT_RESERVABLE,
         groups: Groups::new(),
     };
     let ip = |value: &[u8]| {
@@ -88,7 +95,7 @@ impl Engine {
         let free = free.iter().flat_map(|f| f.to_be_bytes());
         out.push((SUB_FREE, free.collect()));
         if let Some(metric) = te.metric {
-            out.push((SUB_METRIC, metric.to_be_bytes()[1..].to_vec()));
+            out.push((SUB_METRIC, short_metric(metric).to_vec()));
         }
         if let Some((least, most)) = te.delay {
             let both = [least.to_be_bytes(), most.to_be_bytes()];
@@ -117,6 +124,14 @@ impl Engine {
                     continue;
                 };
                 out.routers.insert(from, from.into());
+                let segments = &mut out.segments;
+                for (_, reachable) in &said.reachable {
+                    let prefix = reachable.prefix;
+                    let is_host = prefix.prefix_len() == prefix.max_prefix_len();
+                    if is_host && !reachable.is_down && !is_from_elsewhere(&reachable.subs) {
+                        segments.hosts.insert(prefix.addr(), from);
+                    }
+                }
                 for (_, link) in said.links.iter().filter(|(t, _)| *t == BASE) {
                     let to = if link.to.circuit == 0 {
                         address(&link.to).map(TeEnd::Router)
@@ -126,14 +141,21 @@ impl Engine {
                         let id = networks.entry(link.to).or_insert(number.into());
                         Some(TeEnd::Network(*id))
                     };
-                    let has_free = link.subs.iter().any(|(kind, _)| *kind == SUB_FREE);
-                    if let Some(to) = to.filter(|_| has_free) {
-                        out.links.push(read_link(from, to, link));
+                    if let Some(to) = to {
+                        segments.add_link(TeEnd::Router(from), to, link.metric);
+                        if let TeEnd::Network(_) = to {
+                            segments.add_link(to, TeEnd::Router(from), 0);
+                        }
                     }
+                    out.links.extend(to.map(|to| read_link(from, to, link)));
                 }
             }
         }
         out.links.dedup();
+        for level in self.levels.iter().flatten() {
+            let address = |system| level.network.get(&Node::router(system))?.router_id;
+            level.announced.describe(address, &mut out.segments);
+        }
         out
     }
 }

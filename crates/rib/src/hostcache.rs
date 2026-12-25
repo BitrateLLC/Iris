@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::table::Tunnels;
 use crate::trie::PrefixTrie;
 
+/// Implicit null (RFC 3032 2.1)
+const NO_LABEL: u32 = 3;
+
 const MAX_RECURSION_DEPTH: usize = 8;
 
 /// Resolved next-hop information for a single target host IP.
@@ -161,11 +164,26 @@ impl HostCache {
         if let Some(cached) = self.entries.get(&target) {
             return cached.clone();
         }
-        let resolved = resolve_recursive_generic(target, trie, &extract_best, tunnels);
+        let resolved = resolve_recursive_generic(target, trie, &extract_best, tunnels, false);
         self.index_entry(target, &resolved);
         self.entries.insert(target, resolved.clone());
         resolved
     }
+}
+
+/// Like [`HostCache::resolve_with`], but labeled BGP routes count as well: they lead through a
+/// tunnel to their next hop. This must not be used for routes of the same table, which could lead
+/// to each other.
+pub(crate) fn resolve_tunnel<T, E>(
+    target: IpAddr,
+    trie: &PrefixTrie<T>,
+    extract_best: E,
+    tunnels: &Tunnels,
+) -> HostEntry
+where
+    E: Fn(&T) -> Option<&RouteEntry>,
+{
+    resolve_recursive_generic(target, trie, &extract_best, tunnels, true)
 }
 
 fn resolve_recursive_generic<T, E>(
@@ -173,6 +191,7 @@ fn resolve_recursive_generic<T, E>(
     trie: &PrefixTrie<T>,
     extract_best: &E,
     tunnels: &Tunnels,
+    with_labeled: bool,
 ) -> HostEntry
 where
     E: Fn(&T) -> Option<&RouteEntry>,
@@ -193,6 +212,7 @@ where
         trie,
         extract_best,
         tunnels,
+        with_labeled,
         &mut visited_set,
         &mut visited_ips,
         &mut resolving_prefixes,
@@ -230,6 +250,7 @@ fn resolve_branch<T, E>(
     trie: &PrefixTrie<T>,
     extract_best: &E,
     tunnels: &Tunnels,
+    with_labeled: bool,
     path_visited: &mut HashSet<IpAddr>,
     all_visited_ips: &mut Vec<IpAddr>,
     all_prefixes: &mut Vec<NetAddr>,
@@ -274,7 +295,10 @@ fn resolve_branch<T, E>(
                 best.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
                 Some(ExtAttrValue::Bool(true))
             );
-        if !is_direct_ebgp {
+        let is_labeled = depth == 0
+            && with_labeled
+            && best.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpLabel);
+        if !is_direct_ebgp && !is_labeled {
             path_visited.remove(&cur_ip);
             return;
         }
@@ -296,7 +320,11 @@ fn resolve_branch<T, E>(
             for nh in nhs {
                 let mut nh = nh.clone();
                 if best.attrs.source != RouteSource::Bgp {
-                    tunnels.apply(&matched_prefix, &mut nh);
+                    if with_labeled && tunnels.ends_at(&matched_prefix, &nh) {
+                        nh.labels = vec![NO_LABEL];
+                    } else {
+                        tunnels.apply(&matched_prefix, &mut nh);
+                    }
                 }
                 nh.labels.extend(acc_labels);
                 // Case 1: Directly attached interface route (Direct or device-only route)
@@ -334,6 +362,7 @@ fn resolve_branch<T, E>(
                         trie,
                         extract_best,
                         tunnels,
+                        with_labeled,
                         path_visited,
                         all_visited_ips,
                         all_prefixes,
@@ -345,7 +374,10 @@ fn resolve_branch<T, E>(
                     // Without `protocol direct` that link's subnet is not in the table, which
                     // knows no route to the gateway then, or just this one (a default route).
                     let on_link = match best.attrs.source {
-                        RouteSource::Bgp => best.attrs.igp_metric.is_none(),
+                        // Those of the others are resolved already.
+                        RouteSource::Bgp => {
+                            best.attrs.igp_metric.is_none() || nh.interface.is_some()
+                        }
                         _ => true,
                     };
                     if out_nhs.len() == before_len

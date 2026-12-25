@@ -1,7 +1,7 @@
-//! RPKI-to-Router (RTR) client (RFC 6810, RFC 8210).
+//! RPKI-to-Router (RTR) client (RFC 6810, RFC 8210, draft-ietf-sidrops-8210bis-32).
 //!
-//! Gets the validated ROA payloads of an RPKI cache, such as Routinator or StayRTR, and keeps them
-//! up to date in `ctx.roa_table`. Entries from the configuration go there too.
+//! Gets the validated ROA payloads, router keys and ASPAs of an RPKI cache, such as Routinator or
+//! StayRTR, and keeps them up to date in `ctx.roa_table`. Entries from the configuration go there too.
 
 pub mod pdu;
 mod transport;
@@ -12,28 +12,35 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext, RestartHold};
 use iris_rib::ChannelConfig;
-use iris_types::{ProtoClass, RoaRecord, RoaTable, RouterKeyRecord, RouterKeys};
+use iris_types::{AspaRecord, ProtoClass, RoaRecord, RoaTable, RouterKeyRecord, RouterKeys};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::pdu::{RtrError, RtrPdu, read_pdu, write_pdu};
-use crate::transport::{Connection, Reader};
+use crate::transport::{Connection, Reader, Writer};
 pub use crate::transport::{Server, Ssh};
 
 /// The newest version of the protocol that is supported
-pub const MAX_VERSION: u8 = 1;
+pub const MAX_VERSION: u8 = 2;
 /// A cache that takes longer is treated as gone.
 const MIN_PATIENCE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a graceful restart of Iris waits for the cache
 const RESTART_PATIENCE: Duration = Duration::from_secs(30);
 
-/// Error codes of RFC 8210 12
+/// How long to leave a cache without data alone at least
+const NO_DATA_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Error codes of RFC 8210 12 and draft-ietf-sidrops-8210bis 13
 const CORRUPT_DATA: u16 = 0;
 const NO_DATA_AVAILABLE: u16 = 2;
 const UNSUPPORTED_VERSION: u16 = 4;
+const UNSUPPORTED_TYPE: u16 = 5;
 const UNEXPECTED_VERSION: u16 = 8;
+const WRONG_PROVIDERS: u16 = 9;
+const TRANSPORT_FAILURE: u16 = 10;
+const CACHE_RESTART: u16 = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interval {
@@ -57,6 +64,7 @@ pub struct RpkiConfig {
     /// For filters that only want to know about these ROAs
     pub roa_tables: Vec<String>,
     pub static_roas: Vec<RoaRecord>,
+    pub static_aspas: Vec<AspaRecord>,
     pub static_keys: Vec<RouterKeyRecord>,
 }
 
@@ -88,8 +96,8 @@ struct Client {
     reload: Arc<Notify>,
     hold: Option<RestartHold>,
     version: u8,
-    /// The session and the serial number of the data
-    serial: Option<(u16, u32)>,
+    /// The version, the session and the serial number of the data
+    serial: Option<(u8, u16, u32)>,
     expires: Option<Instant>,
 }
 
@@ -98,6 +106,11 @@ struct Client {
 async fn read_owned(mut reader: Reader) -> (Reader, Result<RtrPdu, RtrError>) {
     let result = read_pdu(&mut reader).await;
     (reader, result)
+}
+
+/// What the ASPAs of the configuration are kept under. They are added to those of the server.
+fn fixed_source(name: &str) -> String {
+    format!("{name} (configuration)")
 }
 
 async fn at(time: Option<Instant>) {
@@ -140,6 +153,8 @@ impl Client {
             if matches!(next, Next::Now) {
                 continue;
             }
+            // It may be a newer one by then.
+            self.version = self.cfg.max_version;
             let retry_at = Instant::now() + secs(self.cfg.retry);
             loop {
                 tokio::select! {
@@ -155,19 +170,41 @@ impl Client {
     }
 
     fn expire(&mut self) {
-        warn!(protocol = %self.cfg.name, "no news from the RPKI cache for too long, dropping its ROAs");
+        warn!(protocol = %self.cfg.name, "no news from the RPKI cache for too long, dropping its data");
+        self.flush();
+    }
+
+    /// Since version 2, nothing stays after an error that ends the session.
+    fn fail(&mut self) {
+        if self.version >= 2 && self.serial.is_some() {
+            warn!(protocol = %self.cfg.name, "dropping the data of the RPKI cache");
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
         self.roas
             .replace_source(&self.cfg.name, self.cfg.static_roas.iter().copied());
         self.keys
             .replace_source(&self.cfg.name, self.cfg.static_keys.iter().cloned());
+        self.roas.replace_aspas(&self.cfg.name, []);
         self.serial = None;
         self.expires = None;
     }
 
+    async fn report(&self, writer: &mut Writer, error_code: u16, text: &str) {
+        let report = RtrPdu::ErrorReport {
+            version: self.version,
+            error_code,
+            text: text.to_string(),
+        };
+        let _ = write_pdu(writer, &report).await;
+    }
+
     fn query(&self, all: bool) -> RtrPdu {
         let version = self.version;
-        match self.serial.filter(|_| !all) {
-            Some((session_id, serial)) => RtrPdu::SerialQuery {
+        match self.serial.filter(|s| !all && s.0 == version) {
+            Some((_, session_id, serial)) => RtrPdu::SerialQuery {
                 version,
                 session_id,
                 serial,
@@ -188,13 +225,16 @@ impl Client {
         // What the server has sent since its last `Cache Response`; for a `Reset Query`, all of it
         let mut changes: Vec<(bool, RoaRecord)> = Vec::new();
         let mut key_changes: Vec<(bool, RouterKeyRecord)> = Vec::new();
-        let mut wants_all = self.serial.is_none();
+        let mut aspa_changes: Vec<AspaRecord> = Vec::new();
+        let first = self.query(false);
+        let mut wants_all = matches!(first, RtrPdu::ResetQuery { .. });
+        let mut current_session = None;
         // The time by which the server has to say something
         let mut answer_by = Some(Instant::now() + patience);
         let mut next_query = None;
         let mut has_agreed_on_version = false;
         self.set_status(ProtoState::Start, "Connected, waiting for data".to_string());
-        if write_pdu(&mut writer, &self.query(false)).await.is_err() {
+        if write_pdu(&mut writer, &first).await.is_err() {
             return Next::AfterRetry;
         }
         let reading = read_owned(reader);
@@ -208,6 +248,9 @@ impl Client {
                 }
                 () = at(answer_by) => {
                     warn!(protocol = %name, "the RPKI cache does not answer, connecting again");
+                    if self.version >= 2 && has_agreed_on_version {
+                        self.report(&mut writer, TRANSPORT_FAILURE, "no answer").await;
+                    }
                     return Next::AfterRetry;
                 }
                 () = at(next_query), if is_idle => false,
@@ -223,17 +266,23 @@ impl Client {
                             };
                             warn!(protocol = %name, %error, "lost the connection to the RPKI cache");
                             self.set_status(ProtoState::Start, format!("Disconnected ({error})"));
+                            // Some do that when they do not know the version.
+                            if !has_agreed_on_version && self.version > self.cfg.min_version {
+                                self.version -= 1;
+                                return Next::Now;
+                            }
                             return Next::AfterRetry;
                         }
                         Err(error) => {
                             warn!(protocol = %name, %error, "bad data from the RPKI cache");
                             self.set_status(ProtoState::Start, format!("Error ({error})"));
-                            let report = RtrPdu::ErrorReport {
-                                version: self.version,
-                                error_code: CORRUPT_DATA,
-                                text: error.to_string(),
+                            let code = match error {
+                                RtrError::UnknownType(_) => UNSUPPORTED_TYPE,
+                                RtrError::Providers(_) if self.version >= 2 => WRONG_PROVIDERS,
+                                _ => CORRUPT_DATA,
                             };
-                            let _ = write_pdu(&mut writer, &report).await;
+                            self.report(&mut writer, code, &error.to_string()).await;
+                            self.fail();
                             return Next::AfterRetry;
                         }
                     };
@@ -246,7 +295,8 @@ impl Client {
                             info!(protocol = %name, %text, "the RPKI cache has no data yet");
                             self.set_status(ProtoState::Up, format!("Waiting (no data: {text})"));
                             answer_by = None;
-                            next_query = Some(Instant::now() + secs(self.cfg.retry));
+                            let pause = secs(self.cfg.retry).max(NO_DATA_PATIENCE);
+                            next_query = Some(Instant::now() + pause);
                             continue;
                         }
                         let lower = (*version).min(self.version.saturating_sub(1));
@@ -257,11 +307,15 @@ impl Client {
                         {
                             info!(protocol = %name, version = lower, "the RPKI cache wants an older version of the protocol");
                             self.version = lower;
-                            self.serial = None;
                             return Next::Now;
                         }
                         warn!(protocol = %name, error_code, %text, "the RPKI cache reports an error");
                         self.set_status(ProtoState::Start, format!("Error {error_code} ({text})"));
+                        // The others mean that what we have is still right.
+                        let codes = [UNSUPPORTED_VERSION, TRANSPORT_FAILURE, CACHE_RESTART];
+                        if !codes.contains(error_code) {
+                            self.fail();
+                        }
                         return Next::AfterRetry;
                     }
 
@@ -277,12 +331,10 @@ impl Client {
                             let text = format!("version {version} instead of {}", self.version);
                             warn!(protocol = %name, "the RPKI cache uses {text}");
                             self.set_status(ProtoState::Start, format!("Error ({text})"));
-                            let report = RtrPdu::ErrorReport {
-                                version: self.version,
-                                error_code: UNEXPECTED_VERSION,
-                                text,
-                            };
-                            let _ = write_pdu(&mut writer, &report).await;
+                            self.report(&mut writer, UNEXPECTED_VERSION, &text).await;
+                            if has_agreed_on_version {
+                                self.fail();
+                            }
                             return Next::AfterRetry;
                         }
                         info!(protocol = %name, version, "the RPKI cache uses an older version of the protocol");
@@ -294,8 +346,14 @@ impl Client {
                             has_agreed_on_version = true;
                             changes.clear();
                             key_changes.clear();
-                            if !wants_all && self.serial.is_some_and(|(old, _)| old != session_id) {
+                            aspa_changes.clear();
+                            current_session = Some(session_id);
+                            if !wants_all && self.serial.is_some_and(|(_, old, _)| old != session_id) {
                                 info!(protocol = %name, "the RPKI cache has started a new session");
+                                if self.version >= 2 {
+                                    self.report(&mut writer, CORRUPT_DATA, "wrong session").await;
+                                    self.fail();
+                                }
                                 self.serial = None;
                                 return Next::Now;
                             }
@@ -316,6 +374,14 @@ impl Client {
                             expire_interval,
                             ..
                         } => {
+                            if current_session != Some(session_id) {
+                                warn!(protocol = %name, "the RPKI cache mixes up its sessions");
+                                let text = "wrong session at the end of the data";
+                                self.set_status(ProtoState::Start, format!("Error ({text})"));
+                                self.report(&mut writer, CORRUPT_DATA, text).await;
+                                self.fail();
+                                return Next::AfterRetry;
+                            }
                             if wants_all {
                                 let new = changes.drain(..).filter(|(announce, _)| *announce);
                                 let new = new.map(|(_, record)| record);
@@ -325,6 +391,8 @@ impl Client {
                                 let new = new.map(|(_, key)| key);
                                 let all = new.chain(self.cfg.static_keys.iter().cloned());
                                 self.keys.replace_source(&name, all);
+                                let new = aspa_changes.drain(..);
+                                self.roas.replace_aspas(&name, new.filter(|r| !r.providers.is_empty()));
                             } else {
                                 // Entries of the configuration stay, whatever the server says.
                                 let fixed = &self.cfg.static_roas;
@@ -337,9 +405,10 @@ impl Client {
                                     .drain(..)
                                     .filter(|(announce, key)| *announce || !fixed.contains(key));
                                 self.keys.update_source(&name, changes);
+                                self.roas.update_aspas(&name, aspa_changes.drain(..));
                             }
                             wants_all = false;
-                            self.serial = Some((session_id, serial));
+                            self.serial = Some((version, session_id, serial));
                             for (interval, new, least) in [
                                 (&mut self.cfg.refresh, refresh_interval, 10),
                                 (&mut self.cfg.retry, retry_interval, 1),
@@ -355,18 +424,23 @@ impl Client {
                             answer_by = None;
                             self.hold = None;
                             let roas = self.roas.len_of(&name);
-                            let keys = match self.keys.len_of(&name) {
-                                0 => String::new(),
-                                keys => format!(", {keys} router keys"),
-                            };
+                            let mut others = String::new();
+                            for (count, what) in [
+                                (self.keys.len_of(&name), "router keys"),
+                                (self.roas.aspas_of(&name), "ASPAs"),
+                            ] {
+                                if count > 0 {
+                                    others += &format!(", {count} {what}");
+                                }
+                            }
                             self.set_status(
                                 ProtoState::Up,
-                                format!("Established (v{version}, serial {serial}, {roas} ROAs{keys})"),
+                                format!("Established (v{version}, serial {serial}, {roas} ROAs{others})"),
                             );
                             info!(protocol = %name, version, serial, roas, "RPKI data is complete");
                         }
                         RtrPdu::SerialNotify { session_id, serial, .. } => {
-                            if is_idle && self.serial.is_some_and(|old| old != (session_id, serial)) {
+                            if is_idle && self.serial.is_some_and(|old| (old.1, old.2) != (session_id, serial)) {
                                 next_query = Some(Instant::now());
                             }
                         }
@@ -379,6 +453,7 @@ impl Client {
                             let key = RouterKeyRecord { asn, id: ski, key: spki };
                             key_changes.push((announce, key));
                         }
+                        RtrPdu::Aspa { record, .. } => aspa_changes.push(record),
                         // Not for a router: `ErrorReport` is handled above.
                         RtrPdu::SerialQuery { .. }
                         | RtrPdu::ResetQuery { .. }
@@ -389,9 +464,11 @@ impl Client {
             };
             changes.clear();
             key_changes.clear();
-            wants_all = query || self.serial.is_none();
+            aspa_changes.clear();
+            let query = self.query(query);
+            wants_all = matches!(query, RtrPdu::ResetQuery { .. });
             answer_by = Some(Instant::now() + patience);
-            if write_pdu(&mut writer, &self.query(query)).await.is_err() {
+            if write_pdu(&mut writer, &query).await.is_err() {
                 return Next::AfterRetry;
             }
         }
@@ -436,6 +513,9 @@ impl Protocol for RpkiProtocol {
             .replace_source(&name, self.cfg.static_roas.iter().copied());
         ctx.router_keys
             .replace_source(&name, self.cfg.static_keys.iter().cloned());
+        let fixed = fixed_source(&name);
+        ctx.roa_table
+            .replace_aspas(&fixed, self.cfg.static_aspas.iter().cloned());
 
         let configured = format!("{} ROAs from the configuration", self.cfg.static_roas.len());
         let status: Status = Arc::new(Mutex::new((ProtoState::Up, configured)));
@@ -487,6 +567,8 @@ impl Protocol for RpkiProtocol {
             }
         }
         ctx.roa_table.clear_source(&name);
+        ctx.roa_table.replace_aspas(&name, []);
+        ctx.roa_table.replace_aspas(&fixed, []);
         ctx.router_keys.replace_source(&name, []);
         let _ = ctx.channel.detach().await;
         Ok(())
@@ -589,6 +671,7 @@ mod tests {
             ignore_max_length: false,
             roa_tables: vec!["r4".into()],
             static_roas: Vec::new(),
+            static_aspas: Vec::new(),
             static_keys: Vec::new(),
         };
         change(&mut cfg);
@@ -662,6 +745,69 @@ mod tests {
         let again = read_pdu(&mut sock).await.unwrap();
         assert_eq!(again, RtrPdu::ResetQuery { version: 1 });
         daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn providers_come_with_version_2() {
+        let record = |customer, providers: &[u32]| AspaRecord {
+            customer,
+            providers: providers.iter().copied().collect(),
+        };
+        let (daemon, listener) = start(|cfg| {
+            cfg.max_version = 2;
+            cfg.static_aspas = vec![record(1, &[9])];
+        })
+        .await;
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let first = read_pdu(&mut sock).await.unwrap();
+        assert_eq!(first, RtrPdu::ResetQuery { version: 2 });
+        let aspa = |customer, providers: &[u32]| RtrPdu::Aspa {
+            version: 2,
+            record: record(customer, providers),
+        };
+        let response = RtrPdu::CacheResponse {
+            version: 2,
+            session_id: 7,
+        };
+        let data = [
+            response.clone(),
+            prefix(2, true, "10.0.0.0/8", 8, 2),
+            aspa(1, &[2, 3]),
+            aspa(2, &[0]),
+            end(2, 1),
+        ];
+        send(&mut sock, &data).await;
+        wait_for(&daemon, "v2, serial 1, 1 ROAs, 2 ASPAs").await;
+        let table = daemon.roa_table();
+        assert_eq!(table.aspas(), [record(1, &[2, 3, 9]), record(2, &[0])]);
+
+        daemon.reload_protocol("rpki1").await.unwrap();
+        read_pdu(&mut sock).await.unwrap();
+        send(&mut sock, &data).await;
+        let news = RtrPdu::SerialNotify {
+            version: 2,
+            session_id: 7,
+            serial: 2,
+        };
+        send(&mut sock, &[news]).await;
+        read_pdu(&mut sock).await.unwrap();
+        let changes = [response, aspa(1, &[4]), aspa(2, &[]), end(2, 2)];
+        send(&mut sock, &changes).await;
+        wait_for(&daemon, "serial 2, 1 ROAs, 1 ASPAs").await;
+        assert_eq!(table.aspas(), [record(1, &[4, 9])]);
+
+        // Nothing of the server stays after an error.
+        send(&mut sock, &[aspa(3, &[3])]).await;
+        let report = read_pdu(&mut sock).await.unwrap();
+        let RtrPdu::ErrorReport { error_code, .. } = report else {
+            panic!("{report:?}");
+        };
+        assert_eq!(error_code, WRONG_PROVIDERS);
+        wait_for(&daemon, "Error").await;
+        assert!(table.is_empty());
+        assert_eq!(table.aspas(), [record(1, &[9])]);
+        daemon.shutdown().await;
+        assert!(table.aspas().is_empty());
     }
 
     #[tokio::test]

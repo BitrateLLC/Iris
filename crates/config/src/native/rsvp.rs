@@ -1,8 +1,7 @@
 use iris_types::NetAddr;
-use iris_types::te::Groups;
 
 use super::{Args, Block, Result, te};
-use crate::more::{RsvpHop, RsvpSettings, RsvpTunnel};
+use crate::more::{RsvpHop, RsvpProtection, RsvpSettings, RsvpTunnel};
 
 const ADDRESS: &str = "an IPv4 address";
 const SECONDS: std::ops::RangeInclusive<u64> = 1..=3600;
@@ -18,19 +17,27 @@ fn hops(a: &mut Args<'_>) -> Result<Vec<RsvpHop>> {
     Ok(out)
 }
 
+fn protection(a: &mut Args<'_>) -> Result<RsvpProtection> {
+    let mut out = RsvpProtection {
+        node: false,
+        bandwidth: false,
+    };
+    while a.peek().is_some() {
+        if a.eat("node") {
+            out.node = true;
+        } else if a.eat("bandwidth") {
+            out.bandwidth = true;
+        } else {
+            return Err(a.err("takes `node` and `bandwidth`"));
+        }
+    }
+    Ok(out)
+}
+
 fn tunnel(a: Args<'_>, name: &str) -> Result<RsvpTunnel> {
     let mut b = a.block(format!("tunnel {name}"))?;
     let to = b.get("to", |a| a.parse(ADDRESS))?;
-    let priorities = b.get("priority", |a| {
-        let setup = a.num(0..=7)?;
-        // It must not lose to those that it could take the bandwidth from.
-        let hold = match a.peek() {
-            Some(_) => a.num(0..=u64::from(setup))?,
-            None => setup,
-        };
-        Ok((setup, hold))
-    })?;
-    let (setup, hold) = priorities.unwrap_or((7, 7));
+    let (setup, hold) = te::priorities(&mut b)?;
     let mut routes = Vec::new();
     for mut a in b.take_all("route") {
         while a.peek().is_some() {
@@ -41,6 +48,7 @@ fn tunnel(a: Args<'_>, name: &str) -> Result<RsvpTunnel> {
         }
         a.done()?;
     }
+    let groups = te::link_groups(&mut b)?;
     let out = RsvpTunnel {
         name: name.into(),
         to: to.ok_or_else(|| b.err("needs `to <address>;`"))?,
@@ -49,15 +57,12 @@ fn tunnel(a: Args<'_>, name: &str) -> Result<RsvpTunnel> {
         hold,
         path: b.get("path", hops)?.unwrap_or_default(),
         ask: b.flag("pce", false)?,
-        exclude: te::groups(&mut b, "exclude")?,
-        include_any: te::groups(&mut b, "include-any")?,
-        include_all: te::groups(&mut b, "include-all")?,
+        exclude: groups.exclude,
+        include_any: groups.include_any,
+        include_all: groups.include_all,
+        protection: b.get("fast-reroute", protection)?,
         routes,
     };
-    let has_far = |groups: &Groups| groups.iter().any(|group| *group > 31);
-    if has_far(&out.exclude) || has_far(&out.include_any) || has_far(&out.include_all) {
-        return Err(b.err("can only go by the groups 0 to 31"));
-    }
     if out.ask && !out.path.is_empty() {
         return Err(b.err("takes either `path` or `pce`, not both"));
     }
@@ -99,6 +104,8 @@ pub(super) fn rsvp(b: &mut Block<'_>) -> Result<RsvpSettings> {
         interfaces,
         refresh: b.get("refresh", |a| a.secs(SECONDS))?.unwrap_or(30),
         hello: b.get("hello", |a| a.secs(SECONDS))?,
+        refresh_reduction: b.flag("refresh-reduction", true)?,
+        node_hello: b.get("node-hello", |a| a.secs(SECONDS))?.unwrap_or(9),
         tunnels,
     })
 }

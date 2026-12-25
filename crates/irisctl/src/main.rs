@@ -172,6 +172,8 @@ enum ShowTarget {
         #[arg(long = "asn")]
         asn: Option<u32>,
     },
+    /// Display which providers the ASes have authorized (ASPA)
+    Aspa,
 }
 
 #[cfg(unix)]
@@ -345,6 +347,9 @@ fn command_to_request(command: Command) -> Result<(RpcRequest, bool)> {
             )
         }
         Command::Show {
+            target: ShowTarget::Aspa,
+        } => (RpcRequest::ShowAspa, false),
+        Command::Show {
             target: ShowTarget::Roa { check, asn },
         } => match (check, asn) {
             (Some(pfx), Some(asn)) => (
@@ -436,6 +441,7 @@ async fn run_repl(socket: &Path) -> Result<()> {
                 println!("  show config                         Print the configuration in use");
                 println!("  show bgp [vpn4|vpn6|evpn|...]       List BGP routes into virtual networks");
                 println!("  show memory                         Show RIB/ROA/HostCache statistics");
+                println!("  show aspa                          List the authorized providers of ASes");
                 println!("  show roa [check <prefix> <asn>]     List VRPs or run RFC 6811 roa_check");
                 println!("  show route [table|prefix] [all]     Show routes (add 'all' for full attrs)");
                 println!("  show route for <ip> [table] [all]   Longest Prefix Match lookup");
@@ -603,6 +609,7 @@ fn parse_repl_request(parts: &[&str]) -> Result<(RpcRequest, bool), String> {
         },
         ["show", "memory"] => RpcRequest::ShowMemory,
         ["show", "config"] => RpcRequest::ShowConfig,
+        ["show", "aspa"] => RpcRequest::ShowAspa,
         ["show", "roa"] => RpcRequest::ShowRoa,
         ["show", "roa", "check", pfx, asn] => RpcRequest::CheckRoa {
             prefix: NetAddr::from_str(pfx).map_err(|_| format!("invalid prefix '{pfx}'"))?,
@@ -1002,7 +1009,7 @@ fn print_response(resp: RpcResponse, show_all: bool) {
                     format!("{name} ({from})"),
                     e.candidate.preference.to_string(),
                     lists.collect::<Vec<_>>().join(" | "),
-                    e.binding.map_or(String::new(), |label| label.to_string()),
+                    e.binding.map_or(String::new(), |b| b.to_string()),
                     state.into(),
                 ]
             }),
@@ -1075,6 +1082,17 @@ fn print_response(resp: RpcResponse, show_all: bool) {
                     r.max_len.to_string(),
                     format!("AS{}", r.asn),
                 ]
+            }),
+        ),
+        RpcResponse::Aspa(records) => print_table(
+            ["Customer", "Providers"],
+            records.into_iter().map(|r| {
+                let providers: Vec<_> = r.providers.iter().map(|p| format!("AS{p}")).collect();
+                let providers = match r.providers.first() {
+                    Some(0) => "none".to_string(),
+                    _ => providers.join(" "),
+                };
+                [format!("AS{}", r.customer), providers]
             }),
         ),
         RpcResponse::RoaCheck {

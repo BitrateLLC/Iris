@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use iris_core::{Constraints, PathAnswer, PathQuestion, PathStep, TeEnd, TeNetwork};
+use iris_core::{
+    Constraints, NOT_RESERVABLE, PathAnswer, PathQuestion, PathStep, TeEnd, TeNetwork,
+};
 
+use crate::lsp::{Route, Setup, tlvs};
 use crate::packet::{
     ATTRIBUTES, BANDWIDTH, CLASSES, ENDS_IPV4, ENDS_IPV6, ERROR, INCLUDE, Kind, LOAD_BALANCING,
     METRIC, Message, NO_PATH, OLD_BANDWIDTH, Object, RECORDED_ROUTE, REQUEST, ROUTE, TOGETHER,
@@ -22,7 +25,7 @@ const IS_BOUND: u8 = 1;
 const IS_WANTED: u8 = 2;
 
 /// An error code with its value
-type Problem = (u8, u8);
+pub type Problem = (u8, u8);
 const UNKNOWN_CLASS: Problem = (3, 1);
 const UNKNOWN_TYPE: Problem = (3, 2);
 const UNSUPPORTED_CLASS: Problem = (4, 1);
@@ -152,31 +155,58 @@ struct Group {
     used: Vec<IpAddr>,
 }
 
-struct Request {
+#[derive(Debug)]
+pub struct Request {
     number: u32,
     flags: u32,
-    from: IpAddr,
-    to: IpAddr,
-    wanted: Constraints,
-    replaces: Option<(Vec<IpAddr>, f32)>,
-    include: Vec<IpAddr>,
+    pub setup: Setup,
+    /// How many labels there may be
+    pub depth: Option<u8>,
+    pub from: IpAddr,
+    pub to: IpAddr,
+    pub wanted: Constraints,
+    pub replaces: Option<(Vec<IpAddr>, f32)>,
+    pub include: Vec<IpAddr>,
     /// Kinds of metrics with what they may be at most, and whether the client wants to know them
     metrics: Vec<(u8, Option<f32>, bool)>,
     ignored: Vec<Object>,
 }
 
+/// A path that fits
+pub struct Found {
+    pub path: Vec<IpAddr>,
+    pub metric: u32,
+    pub route: Route,
+}
+
 impl Request {
-    fn read(number: u32, flags: u32, objects: &[Object]) -> Result<Self, Problem> {
-        let mut out = Self {
-            number,
-            flags,
-            from: IpAddr::from([0; 4]),
-            to: IpAddr::from([0; 4]),
+    pub fn new(from: IpAddr, to: IpAddr, setup: Setup) -> Self {
+        Self {
+            number: 0,
+            flags: 0,
+            setup,
+            depth: None,
+            from,
+            to,
             wanted: Constraints::default(),
             replaces: None,
             include: Vec::new(),
             metrics: Vec::new(),
             ignored: Vec::new(),
+        }
+    }
+
+    fn read(
+        (number, flags, setup): (u32, u32, Setup),
+        objects: &[Object],
+        depth: Option<u8>,
+    ) -> Result<Self, Problem> {
+        let nowhere = IpAddr::from([0; 4]);
+        let mut out = Self {
+            number,
+            flags,
+            depth,
+            ..Self::new(nowhere, nowhere, setup)
         };
         let mut has_ends = false;
         let mut recorded = None;
@@ -263,11 +293,7 @@ impl Request {
     }
 
     /// The path and its metric, or the flags of the reason why there is none
-    fn solve(
-        &self,
-        networks: &[Arc<TeNetwork>],
-        group: &[IpAddr],
-    ) -> Result<(Vec<IpAddr>, u32), u32> {
+    pub fn solve(&self, networks: &[Arc<TeNetwork>], group: &[IpAddr]) -> Result<Found, u32> {
         let mut reason = UNAVAILABLE;
         for network in networks {
             let Some(mut network) = network.seen_from(self.from) else {
@@ -281,16 +307,38 @@ impl Request {
             if let Some((path, bandwidth)) = &self.replaces {
                 network = network.without(path, *bandwidth);
             }
-            if let Some(path) = self.path(network, group) {
-                return Ok(path);
+            let Some((path, metric)) = self.path(network.clone(), group) else {
+                return Err(0);
+            };
+            let route = if self.setup == Setup::Rsvp {
+                let steps = path.iter().map(|address| PathStep {
+                    address: *address,
+                    loose: false,
+                });
+                Route::Steps(steps.collect())
+            } else {
+                let segments = network.segments(&path, self.setup == Setup::Srv6);
+                Route::from(&segments.ok_or(0_u32)?)
+            };
+            if let (Route::Labels(all), Some(depth)) = (&route, self.depth)
+                && all.len() > depth.into()
+            {
+                return Err(0);
             }
-            return Err(0);
+            return Ok(Found {
+                path,
+                metric,
+                route,
+            });
         }
         Err(reason)
     }
 
     fn path(&self, mut network: TeNetwork, group: &[IpAddr]) -> Option<(Vec<IpAddr>, u32)> {
         let mut wanted = self.wanted.clone();
+        if self.setup != Setup::Rsvp && wanted.bandwidth == 0.0 {
+            wanted.bandwidth = NOT_RESERVABLE[0];
+        }
         let mut whole = Vec::new();
         let mut sum = 0_u32;
         // The path has to begin and end at these, whatever others do.
@@ -371,7 +419,7 @@ pub fn unknown_request(number: u32) -> Message {
 }
 
 /// Computes the paths for a message of a client.
-pub fn serve(networks: &[Arc<TeNetwork>], message: &Message) -> Vec<Message> {
+pub fn serve(networks: &[Arc<TeNetwork>], message: &Message, depth: Option<u8>) -> Vec<Message> {
     let first = message.objects.iter().position(|o| o.class == REQUEST);
     let (before, rest) = message
         .objects
@@ -389,7 +437,10 @@ pub fn serve(networks: &[Arc<TeNetwork>], message: &Message) -> Vec<Message> {
             out.push(error(&[(0, 0)], UNKNOWN_REQUEST));
             continue;
         }
-        match Request::read(number, flags, &part[1..]) {
+        let tlvs = part[0].body.get(8..).and_then(tlvs);
+        let request = Setup::read(&tlvs.unwrap_or_default())
+            .and_then(|setup| Request::read((number, flags, setup), &part[1..], depth));
+        match request {
             Ok(request) => requests.push(request),
             Err(problem) => out.push(error(&[(number, flags)], problem)),
         }
@@ -428,19 +479,20 @@ pub fn serve(networks: &[Arc<TeNetwork>], message: &Message) -> Vec<Message> {
         let used: Vec<IpAddr> = used.collect();
         let answer = r.solve(networks, &used);
         // Nothing but strict steps, and the priority was not taken into account.
-        objects.push(request(r.number, r.flags & (REPLACES | BOTH_WAYS)));
+        let mut first = request(r.number, r.flags & (REPLACES | BOTH_WAYS));
+        r.setup.write(&mut first.body);
+        objects.push(first);
         match answer {
-            Ok((path, metric)) => {
+            Ok(Found {
+                path,
+                metric,
+                route,
+            }) => {
                 for group in groups.iter_mut().filter(mine) {
                     let more = used_by(networks, r.from, &path, group);
                     group.used.extend(more);
                 }
-                let steps = path.iter().map(|address| PathStep {
-                    address: *address,
-                    loose: false,
-                });
-                let route = write_route(&steps.collect::<Vec<_>>());
-                objects.push(Object::new(ROUTE, route));
+                objects.push(route.write());
                 let mut told = BTreeMap::new();
                 for (kind, _, is_wanted) in &r.metrics {
                     if *is_wanted {

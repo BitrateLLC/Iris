@@ -5,6 +5,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use iris_auth::{IsisAuth, equal};
+use iris_types::te::SidRange;
 
 pub type System = [u8; 6];
 pub type Mac = [u8; 6];
@@ -28,7 +29,7 @@ impl Node {
         Self { system, circuit: 0 }
     }
 
-    fn bytes(self) -> [u8; 7] {
+    pub fn bytes(self) -> [u8; 7] {
         let [a, b, c, d, e, f] = self.system;
         [a, b, c, d, e, f, self.circuit]
     }
@@ -97,6 +98,7 @@ const TLV_AUTH: u8 = 10;
 pub const TLV_ORIGINATOR: u8 = 13;
 pub const TLV_REACH: u8 = 22;
 pub const TLV_REACH_MT: u8 = 222;
+pub const TLV_LOCATOR: u8 = 27;
 pub const TLV_IP_NARROW: u8 = 128;
 pub const TLV_PROTOCOLS: u8 = 129;
 pub const TLV_IP_NARROW_EXTERNAL: u8 = 130;
@@ -109,6 +111,8 @@ pub const TLV_TOPOLOGIES: u8 = 229;
 pub const TLV_ADDRESSES_V6: u8 = 232;
 pub const TLV_IPV6: u8 = 236;
 pub const TLV_IPV6_MT: u8 = 237;
+pub const TLV_BINDING: u8 = 149;
+pub const TLV_RISKS: u8 = 238;
 const TLV_THREE_WAY: u8 = 240;
 pub const TLV_CAPABILITY: u8 = 242;
 
@@ -124,6 +128,9 @@ pub const TOPOLOGY_V6: u16 = 2;
 pub const UNUSABLE: u32 = 0xff_ffff;
 /// The same for networks (RFC 5305 4)
 pub const MAX_PATH: u32 = 0xfe00_0000;
+
+/// The index of a prefix (RFC 8667 2.1)
+pub const SUB_PREFIX_SID: u8 = 3;
 
 const AUTH_PASSWORD: u8 = 1;
 const AUTH_KEYS: u8 = 3;
@@ -159,14 +166,30 @@ pub struct Link {
     pub subs: Vec<SubTlv>,
 }
 
+impl Lsp {
+    /// The nodes that it names as neighbors
+    pub fn links(&self) -> impl Iterator<Item = Node> {
+        self.tlvs.iter().flat_map(|tlv| {
+            let links = match tlv {
+                Tlv::Links(_, links) => &links[..],
+                _ => &[],
+            };
+            links.iter().map(|link| link.to)
+        })
+    }
+}
+
 impl Link {
+    /// How many bytes sub-TLVs can have, with the topology in front
+    pub const SPACE: usize = 255 - 11 - 2;
+
     pub fn write(&self) -> Vec<u8> {
         let mut out = self.to.bytes().to_vec();
         out.extend(&self.metric.to_be_bytes()[1..]);
         let mut subs = Vec::new();
         for (kind, value) in &self.subs {
             // There can be no more than that.
-            if subs.len() + 2 + value.len() <= 255 - 11 - 2 {
+            if subs.len() + 2 + value.len() <= Self::SPACE {
                 write_sub(&mut subs, *kind, value);
             }
         }
@@ -201,7 +224,10 @@ impl Reachable {
         let bytes = usize::from(len).div_ceil(8);
         let mut subs = Vec::new();
         for (kind, value) in &self.subs {
-            write_sub(&mut subs, *kind, value);
+            // There can be no more than that, with the topology in front.
+            if subs.len() + 2 + value.len() <= 255 - 2 - 7 - bytes {
+                write_sub(&mut subs, *kind, value);
+            }
         }
         let down = u8::from(self.is_down) << 7;
         match self.prefix {
@@ -235,6 +261,36 @@ impl Reachable {
     }
 }
 
+/// The prefix for the addresses of a router's SRv6 segments (RFC 9352 7.1)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Locator {
+    pub prefix: Ipv6Net,
+    pub metric: u32,
+    /// It was led down from level 2 to level 1.
+    pub is_down: bool,
+    pub algorithm: u8,
+    pub subs: Vec<SubTlv>,
+}
+
+impl Locator {
+    pub fn write(&self) -> Vec<u8> {
+        let len = self.prefix.prefix_len();
+        let mut out = self.metric.to_be_bytes().to_vec();
+        out.extend([u8::from(self.is_down) << 7, self.algorithm, len]);
+        out.extend(&self.prefix.network().octets()[..usize::from(len).div_ceil(8)]);
+        let mut subs = Vec::new();
+        for (kind, value) in &self.subs {
+            // There can be no more than that, with the topology in front.
+            if out.len() + 1 + subs.len() + 2 + value.len() <= 255 - 2 {
+                write_sub(&mut subs, *kind, value);
+            }
+        }
+        out.push(subs.len() as u8);
+        out.extend(subs);
+        out
+    }
+}
+
 /// Whether both sides of a link know each other (RFC 5303)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Handshake {
@@ -258,6 +314,10 @@ pub struct Restart {
     pub acknowledge: Option<(System, u16)>,
     /// The neighbor should not tell others about us yet.
     pub suppress: bool,
+    /// The router will restart soon (RFC 8706 3.2.3).
+    pub planned: bool,
+    /// `acknowledge` is about that.
+    pub knows_plan: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +340,13 @@ pub enum Tlv {
     Restart(Restart),
     ThreeWay(ThreeWay),
     Capability(Ipv4Addr, Vec<SubTlv>),
+    /// In a topology
+    Locators(u16, Vec<Locator>),
+    /// The labels of a mapping server (RFC 8667 2.4)
+    Binding(SidRange),
+    /// The risk groups of a link for applications (RFC 9479 4.3): to whom, the applications,
+    /// what tells it apart from others, and the groups
+    Risks(Node, Vec<u8>, Vec<SubTlv>, Vec<u32>),
 }
 
 pub const TOPOLOGY_OVERLOAD: u16 = 0x8000;
@@ -402,6 +469,62 @@ impl<'a> Reader<'a> {
         })
     }
 
+    fn locator(&mut self) -> Option<Locator> {
+        let metric = self.u32()?;
+        let [flags, algorithm, len] = self.array()?;
+        let bytes = self.take(usize::from(len).div_ceil(8))?;
+        let mut address = [0; 16];
+        address.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        let subs = self.u8()?;
+        Some(Locator {
+            prefix: Ipv6Net::new(address.into(), len).ok()?.trunc(),
+            metric,
+            is_down: flags & 0x80 != 0,
+            algorithm,
+            subs: read_subs(self.take(subs.into())?),
+        })
+    }
+
+    fn binding(&mut self) -> Option<SidRange> {
+        let [flags, _] = self.array()?;
+        let count = self.u16()?;
+        let len = self.u8()?;
+        let bytes = self.take(usize::from(len).div_ceil(8))?;
+        let mut address = [0; 16];
+        address.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        let first = match flags & 0x80 != 0 {
+            true => Ipv6Net::new(address.into(), len).ok()?.trunc().into(),
+            false => {
+                let address = Ipv4Addr::from(*address.first_chunk::<4>()?);
+                Ipv4Net::new(address, len).ok()?.trunc().into()
+            }
+        };
+        let subs = read_subs(self.0);
+        let mut sids = subs.iter().filter(|(kind, _)| *kind == SUB_PREFIX_SID);
+        // An index for the shortest paths
+        let index = sids.find_map(|(_, value)| match value[..] {
+            [flags, 0, a, b, c, d] if flags & 0x0c == 0 => Some(u32::from_be_bytes([a, b, c, d])),
+            _ => None,
+        })?;
+        Some(SidRange {
+            first,
+            count: count.into(),
+            index,
+        })
+    }
+
+    fn risks(&mut self) -> Option<Tlv> {
+        let to = self.node()?;
+        let [standard, other] = self.array()?;
+        let applications = self.take(usize::from(standard & 0x7f))?.to_vec();
+        self.take(other.into())?;
+        let len = self.u8()?;
+        let subs = read_subs(self.take(len.into())?);
+        let risks = self.0.as_chunks::<4>().0.iter();
+        let risks = risks.map(|risk| u32::from_be_bytes(*risk));
+        Some(Tlv::Risks(to, applications, subs, risks.collect()))
+    }
+
     fn entry(&mut self) -> Option<Entry> {
         Some(Entry {
             lifetime: self.u16()?,
@@ -451,7 +574,7 @@ impl Tlv {
             TLV_TOPOLOGIES => Self::Topologies(r.all(Reader::u16)?),
             TLV_RESTART => {
                 let flags = r.u8()?;
-                let acknowledge = (flags & 2 != 0).then(|| {
+                let acknowledge = (flags & 0x12 != 0).then(|| {
                     let time = r.u16().unwrap_or(0);
                     (r.array().unwrap_or_default(), time)
                 });
@@ -459,6 +582,8 @@ impl Tlv {
                     request: flags & 1 != 0,
                     acknowledge,
                     suppress: flags & 4 != 0,
+                    planned: flags & 8 != 0,
+                    knows_plan: flags & 0x10 != 0,
                 })
             }
             TLV_THREE_WAY => {
@@ -481,6 +606,9 @@ impl Tlv {
                 let _flags = r.u8()?;
                 Self::Capability(router, read_subs(r.0))
             }
+            TLV_LOCATOR => Self::Locators(topology(&mut r)?, r.all(Reader::locator)?),
+            TLV_BINDING => Self::Binding(r.binding()?),
+            TLV_RISKS => r.risks()?,
             _ => return None,
         })
     }
@@ -522,8 +650,10 @@ impl Tlv {
                 );
             }
             Self::Restart(r) => {
-                let ack = u8::from(r.acknowledge.is_some()) << 1;
-                let mut value = vec![u8::from(r.request) | ack | u8::from(r.suppress) << 2];
+                let mut flags = u8::from(r.request) | u8::from(r.suppress) << 2;
+                flags |= u8::from(r.planned) << 3 | u8::from(r.knows_plan) << 4;
+                flags |= u8::from(r.acknowledge.is_some() && !r.knows_plan) << 1;
+                let mut value = vec![flags];
                 if let Some((system, time)) = r.acknowledge {
                     value.extend(time.to_be_bytes());
                     value.extend(system);
@@ -547,7 +677,10 @@ impl Tlv {
             | Self::Reachable(..)
             | Self::RouterId(_)
             | Self::Hostname(_)
-            | Self::Capability(..) => debug_assert!(false, "only in LSPs"),
+            | Self::Capability(..)
+            | Self::Locators(..)
+            | Self::Binding(_)
+            | Self::Risks(..) => debug_assert!(false, "only in LSPs"),
         }
     }
 }
@@ -1073,6 +1206,8 @@ mod tests {
                     request: true,
                     acknowledge: Some(([9; 6], 20)),
                     suppress: true,
+                    planned: true,
+                    knows_plan: false,
                 }),
                 Tlv::ThreeWay(ThreeWay {
                     state: Handshake::Initializing,

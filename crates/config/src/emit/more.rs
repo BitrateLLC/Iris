@@ -15,7 +15,8 @@ use super::rip::rip;
 use super::rsvp::rsvp;
 use crate::IrisConfig;
 use crate::more::{
-    EvpnSettings, L3vpnSettings, MoreKind, MoreProtoConfig, PolicyPath, PolicySegments,
+    EvpnElection, EvpnSettings, L3vpnSettings, MoreKind, MoreProtoConfig, PolicyBinding,
+    PolicyPath, PolicySegments,
 };
 
 fn targets(w: &mut Writer, key: &str, all: &BTreeSet<u64>) {
@@ -71,11 +72,26 @@ fn evpn(w: &mut Writer, c: &EvpnSettings) {
         w.line(format!("interface {}", c.interfaces.join(" ")));
     }
     w.flag("advertise-gateway", c.advertise_gateway);
+    w.flag("multicast-proxy", c.proxy);
+    w.flag("without-tunnels", c.without_tunnels);
     for (vni, n) in &c.networks {
-        w.block(&format!("vni {vni}"), |w| {
+        let kind = if n.mpls.is_some() { "network" } else { "vni" };
+        w.block(&format!("{kind} {vni}"), |w| {
+            w.some("mpls", n.mpls.as_ref());
             w.some("rd", n.rd);
             both_targets(w, &n.import_targets, &n.export_targets);
             w.some("vlan", n.vlan);
+        });
+    }
+    for (interface, s) in &c.segments {
+        w.block(&format!("segment {interface}"), |w| {
+            w.line(format!("esi {}", s.esi));
+            w.flag("single-active", s.single_active);
+            match s.election {
+                EvpnElection::Modulo => {}
+                EvpnElection::HighestWeight => w.line("election highest-weight"),
+                EvpnElection::Preference(p) => w.line(format!("election preference {p}")),
+            }
         });
     }
 }
@@ -90,15 +106,23 @@ fn sr_policies(w: &mut Writer, paths: &[PolicyPath]) {
                 let all: Vec<String> = first.headends.iter().map(ToString::to_string).collect();
                 w.line(format!("headend {}", all.join(" ")));
             }
-            if first.binding != 0 {
+            if let Some(binding) = first.binding {
                 let only = if first.binding_only { " only" } else { "" };
-                w.line(format!("binding {}{only}", first.binding));
+                w.line(match binding {
+                    PolicyBinding::Label(label) => format!("binding {label}{only}"),
+                    PolicyBinding::Sid(sid) => format!("binding {sid}{only}"),
+                });
             }
             w.flag("drop-if-invalid", first.drop_if_invalid);
             for path in all {
                 let name = path.name.as_ref().map(|n| format!(" {n}"));
                 w.block(&format!("path{}", name.unwrap_or_default()), |w| {
                     w.opt("preference", path.preference, 100);
+                    if let Some(computed) = &path.computed {
+                        let kind = if computed.srv6 { "srv6" } else { "labels" };
+                        w.line(format!("pce {kind}"));
+                        super::te::link_groups(w, &computed.groups);
+                    }
                     for (weight, segments) in &path.lists {
                         let segments: Vec<String> = match segments {
                             PolicySegments::Labels(all) => all.iter().map(u32::to_string).collect(),

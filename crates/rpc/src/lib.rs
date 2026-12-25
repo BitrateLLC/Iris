@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use iris_core::{BfdSessionSnapshot, DampedRoute, FlowEntry, OverlayEntry, PolicyEntry, IrisDaemon, Section, LabelEntry, LinkStateEntry, ProtoStatus};
 pub use iris_rib::PrefixRoutes;
 use iris_rib::{HostEntry, TableStats};
-use iris_types::{InterfaceInfo, NetAddr, OverlayFamily, RoaRecord, RoaStatus, RouteEntry, Sid};
+use iris_types::{AspaRecord, InterfaceInfo, NetAddr, OverlayFamily, RoaRecord, RoaStatus, RouteEntry, Sid};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -82,6 +82,7 @@ pub enum RpcRequest {
         ip: IpAddr,
     },
     ShowRoa,
+    ShowAspa,
     CheckRoa {
         prefix: NetAddr,
         asn: u32,
@@ -180,6 +181,7 @@ pub enum RpcResponse {
         entry: HostEntry,
     },
     Roa(Vec<RoaRecord>),
+    Aspa(Vec<AspaRecord>),
     RoaCheck {
         prefix: NetAddr,
         asn: u32,
@@ -367,6 +369,7 @@ pub async fn handle_request(
                 message: e.to_string(),
             },
         },
+        RpcRequest::ShowAspa => RpcResponse::Aspa(daemon.roa_table().aspas()),
         RpcRequest::ShowRoa => RpcResponse::Roa(daemon.roa_table().snapshot()),
         RpcRequest::CheckRoa { prefix, asn } => {
             let status = daemon.roa_table().validate(prefix, asn);

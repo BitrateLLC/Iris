@@ -50,12 +50,11 @@ use tokio::time::{MissedTickBehavior, interval, sleep_until};
 use tracing::{debug, info, warn};
 
 use crate::engine::{Engine, Export, Output};
-pub use crate::flex::AlgorithmConfig;
 pub use crate::packet::Version;
 use crate::socket::{Device, Socket};
 use crate::spf::{Route, RouteKind};
-pub use crate::sr::{LastHop, PrefixSid, SegmentRouting};
 pub use crate::virtual_link::VirtualLinkConfig;
+use iris_types::te::{Algorithms, SegmentRouting};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AreaKind {
@@ -185,7 +184,7 @@ pub struct Settings {
     pub exports: bool,
     pub segment_routing: Option<SegmentRouting>,
     /// The flexible algorithms (RFC 9350) that this router takes part in
-    pub algorithms: Vec<AlgorithmConfig>,
+    pub algorithms: Algorithms,
     /// Tell others what the links with attributes are like. This is an address of the router
     /// that does not depend on one of them.
     pub traffic_engineering: Option<IpAddr>,

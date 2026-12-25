@@ -1,4 +1,5 @@
-//! RSVP messages (RFC 2205 3) with the objects for LSPs (RFC 3209)
+//! RSVP messages (RFC 2205 3) with the objects for LSPs (RFC 3209), for less and more reliable
+//! messages (RFC 2961, RFC 8370), and for bypass tunnels (RFC 4090, RFC 9705)
 
 use std::net::Ipv4Addr;
 
@@ -14,18 +15,47 @@ pub enum Kind {
     ResvErr = 4,
     PathTear = 5,
     ResvTear = 6,
+    Ack = 13,
+    /// Repeats many other messages by their numbers.
+    Summary = 15,
     Hello = 20,
 }
 
-const KINDS: [Kind; 7] = [
+/// Contains other messages.
+pub const BUNDLE: u8 = 12;
+
+const KINDS: [Kind; 9] = [
     Kind::Path,
     Kind::Resv,
     Kind::PathErr,
     Kind::ResvErr,
     Kind::PathTear,
     Kind::ResvTear,
+    Kind::Ack,
+    Kind::Summary,
     Kind::Hello,
 ];
+
+/// The number of a message. An epoch begins when a router starts (RFC 2961 4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Id {
+    pub epoch: u32,
+    pub number: u32,
+}
+
+impl Id {
+    fn read(value: &[u8], at: usize) -> Option<Self> {
+        Some(Self {
+            epoch: word(value, 0)? & 0xff_ffff,
+            number: word(value, at)?,
+        })
+    }
+
+    /// Whether the other one has replaced it.
+    pub fn is_older_than(&self, other: Self) -> bool {
+        self.epoch == other.epoch && (self.number.wrapping_sub(other.number) as i32) < 0
+    }
+}
 
 /// A tunnel: all its LSPs share what they reserve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -85,6 +115,7 @@ pub const LOOP: u16 = 7;
 pub const NO_LABEL: u16 = 9;
 pub const BAD_PROTOCOL: u16 = 10;
 const NOTIFY: u8 = 25;
+const REPAIRED: u16 = 3;
 
 impl Problem {
     pub fn new(node: Ipv4Addr, code: u8, value: u16) -> Self {
@@ -100,8 +131,17 @@ impl Problem {
         Self::new(node, PREEMPTED, 0)
     }
 
+    /// RFC 4090 6.5.1: a bypass is in use, and the tunnel should get a new path.
+    pub fn repaired(node: Ipv4Addr) -> Self {
+        Self::new(node, NOTIFY, REPAIRED)
+    }
+
     pub fn is_notification(&self) -> bool {
         self.code == NOTIFY
+    }
+
+    pub fn is_repaired(&self) -> bool {
+        (self.code, self.value) == (NOTIFY, REPAIRED)
     }
 }
 
@@ -148,9 +188,50 @@ pub struct Attributes {
     pub affinities: Option<[u32; 3]>,
 }
 
+/// The LSP should have a bypass.
+pub const PROTECTED: u8 = 1;
 pub const RECORD_LABELS: u8 = 2;
 /// All LSPs of a tunnel can share their bandwidth.
 pub const SHARED: u8 = 4;
+/// The bypass should have enough bandwidth, and should not lead through the next router.
+pub const PROTECTED_BANDWIDTH: u8 = 8;
+pub const PROTECTED_NODE: u8 = 16;
+
+/// What a router says about a bypass where it records itself (RFC 4090 4.4)
+pub const HAS_BYPASS: u8 = 1;
+pub const USES_BYPASS: u8 = 2;
+pub const BYPASS_BANDWIDTH: u8 = 4;
+pub const BYPASS_NODE: u8 = 8;
+/// The address is that of the router and not one on a link (RFC 4561).
+const IS_NODE: u8 = 0x20;
+
+/// RFC 8370: does not need messages to be repeated often, and accepts to get fewer of them if it
+/// is busy.
+pub const RARE_REFRESH: u32 = 0x08;
+pub const FLOW_CONTROL: u32 = 0x10;
+
+/// What the bypasses of an LSP should be like (RFC 4090 4.1)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastReroute {
+    pub setup: u8,
+    pub hold: u8,
+    /// How many routers there can be on the way
+    pub hops: u8,
+    pub bandwidth: f32,
+    /// Exclude, include any of these, include all of these
+    pub affinities: [u32; 3],
+}
+
+/// Says that a router has a bypass to another one for an LSP (RFC 8796 3.1.1). `id` is one of
+/// the first router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BypassNote {
+    pub tunnel: u16,
+    pub from: Ipv4Addr,
+    pub to: Ipv4Addr,
+    pub group: u32,
+    pub id: Id,
+}
 
 pub const FIXED_FILTER: u8 = 10;
 pub const SHARED_EXPLICIT: u8 = 18;
@@ -181,6 +262,17 @@ pub struct Message {
     pub attributes: Option<Attributes>,
     /// Whether it is a request, the sender's number, and ours
     pub hello: Option<(bool, u32, u32)>,
+    pub capabilities: Option<u32>,
+    /// The sender knows RFC 2961.
+    pub reduces: bool,
+    /// Its number, and whether the sender wants to know that it has arrived
+    pub id: Option<(Id, bool)>,
+    /// Messages that have arrived, or are not known (`false`)
+    pub acks: Vec<(Id, bool)>,
+    /// Messages that this one repeats
+    pub repeated: Vec<Id>,
+    /// Whether routers behind a bypass keep what the message removes (RFC 9705 4.4)
+    pub is_conditional: bool,
     /// What we do not know, but have to pass on
     pub others: Vec<Vec<u8>>,
 }
@@ -204,6 +296,13 @@ const LABEL_REQUEST: u8 = 19;
 const EXPLICIT_ROUTE: u8 = 20;
 const RECORD_ROUTE: u8 = 21;
 const HELLO: u8 = 22;
+const MESSAGE_ID: u8 = 23;
+const MESSAGE_ACK: u8 = 24;
+const MESSAGE_LIST: u8 = 25;
+const CAPABILITY: u8 = 134;
+const CONDITIONS: u8 = 135;
+const ASSOCIATION: u8 = 199;
+const FAST_REROUTE: u8 = 205;
 const ATTRIBUTES: u8 = 207;
 
 /// The kinds of the objects for LSPs over IPv4
@@ -355,6 +454,79 @@ impl Attributes {
     }
 }
 
+impl FastReroute {
+    const ONLY_FACILITY: u8 = 2;
+
+    pub fn object(&self) -> Vec<u8> {
+        let mut value = vec![self.setup, self.hold, self.hops, Self::ONLY_FACILITY];
+        value.extend(self.bandwidth.to_be_bytes());
+        let [exclude, any, all] = self.affinities;
+        for number in [any, exclude, all] {
+            value.extend(number.to_be_bytes());
+        }
+        let mut out = Vec::new();
+        put(&mut out, FAST_REROUTE, 1, &value);
+        out
+    }
+
+    /// Finds it among the objects of a message.
+    pub fn find(objects: &[Vec<u8>]) -> Option<Self> {
+        let is_it = |o: &&Vec<u8>| o[2] == FAST_REROUTE && matches!(o[3], 1 | 7);
+        let object = objects.iter().find(is_it)?;
+        let value = &object[4..];
+        let bandwidth = f32::from_bits(word(value, 4)?);
+        // The old kind does not have the last number.
+        let numbers = [
+            word(value, 12)?,
+            word(value, 8)?,
+            word(value, 16).unwrap_or(0),
+        ];
+        Some(Self {
+            setup: value[0].min(7),
+            hold: value[1].min(7),
+            hops: value[2],
+            bandwidth: Some(bandwidth).filter(|b| b.is_finite() && *b >= 0.0)?,
+            affinities: numbers,
+        })
+    }
+}
+
+impl BypassNote {
+    const EXTENDED_IPV4: u8 = 3;
+    const READY: u16 = 5;
+
+    pub fn object(&self) -> Vec<u8> {
+        let mut value = Self::READY.to_be_bytes().to_vec();
+        value.extend(self.tunnel.to_be_bytes());
+        value.extend(self.from.octets());
+        value.extend([0; 4]);
+        value.extend(self.tunnel.to_be_bytes());
+        value.extend([0; 2]);
+        value.extend(self.from.octets());
+        value.extend(self.to.octets());
+        value.extend(self.group.to_be_bytes());
+        let id = [self.id.epoch.to_be_bytes(), self.id.number.to_be_bytes()];
+        put(&mut value, MESSAGE_ID, 1, &id.concat());
+        let mut out = Vec::new();
+        put(&mut out, ASSOCIATION, Self::EXTENDED_IPV4, &value);
+        out
+    }
+
+    pub fn read(object: &[u8]) -> Option<Self> {
+        let value = &object[4..];
+        let is_right = [object[2], object[3]] == [ASSOCIATION, Self::EXTENDED_IPV4]
+            && half(value, 0)? == Self::READY;
+        // The number is an object of its own.
+        is_right.then_some(Self {
+            tunnel: half(value, 12)?,
+            from: address(value, 4)?,
+            to: address(value, 20)?,
+            group: word(value, 24)?,
+            id: Id::read(value.get(32..)?, 4)?,
+        })
+    }
+}
+
 /// The parts of a route with their kinds, which includes the bit for loose ones
 fn steps(mut value: &[u8]) -> impl Iterator<Item = Option<(u8, &[u8])>> {
     std::iter::from_fn(move || {
@@ -386,11 +558,21 @@ fn read_route(value: &[u8]) -> Option<Vec<Step>> {
     steps(value).map(step).collect()
 }
 
-/// Adds a router to the front of a recorded route.
-pub fn record(own: Ipv4Addr, label: Option<u32>, before: &[u8]) -> Vec<u8> {
-    let mut out = vec![STEP_IPV4, 8];
-    out.extend(own.octets());
-    out.extend([32, 0]);
+/// Adds a router to the front of a recorded route: its address on the link, its own one, and what
+/// it says about its bypass.
+pub fn record(
+    own: Ipv4Addr,
+    node: Ipv4Addr,
+    flags: u8,
+    label: Option<u32>,
+    before: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (address, flags) in [(own, flags), (node, flags | IS_NODE)] {
+        out.extend([STEP_IPV4, 8]);
+        out.extend(address.octets());
+        out.extend([32, flags]);
+    }
     if let Some(label) = label {
         out.extend([STEP_LABEL, 8, 1, 1]);
         out.extend(label.to_be_bytes());
@@ -405,6 +587,95 @@ pub fn recorded(value: &[u8]) -> Vec<Ipv4Addr> {
     all.filter(|(kind, _)| *kind == STEP_IPV4)
         .filter_map(|(_, value)| address(value, 0))
         .collect()
+}
+
+/// A router in a recorded route
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recorded {
+    pub link: Option<Ipv4Addr>,
+    pub node: Option<Ipv4Addr>,
+    pub label: Option<u32>,
+    /// What it says about its bypass
+    pub flags: u8,
+}
+
+impl Recorded {
+    /// The address that is best known to others
+    pub fn address(&self) -> Option<Ipv4Addr> {
+        self.node.or(self.link)
+    }
+}
+
+/// The same with all they have said. Routers have one or both addresses, in any order.
+pub fn recorded_routers(value: &[u8]) -> Vec<Recorded> {
+    let mut out: Vec<Recorded> = Vec::new();
+    for (kind, value) in steps(value).flatten() {
+        match kind {
+            STEP_IPV4 => {
+                let (Some(address), Some(flags)) = (address(value, 0), value.get(5)) else {
+                    continue;
+                };
+                let is_node = flags & IS_NODE != 0;
+                let has_it = |r: &Recorded| if is_node { r.node } else { r.link }.is_some();
+                if out.last().is_none_or(has_it) {
+                    out.push(Recorded::default());
+                }
+                let router = out.last_mut().expect("there is one");
+                router.flags |= flags & !IS_NODE;
+                *(if is_node {
+                    &mut router.node
+                } else {
+                    &mut router.link
+                }) = Some(address);
+            }
+            STEP_LABEL => {
+                if let Some(router) = out.last_mut() {
+                    router.label = router.label.or(word(value, 2));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Puts messages that are for the same neighbor into one (RFC 2961 3).
+pub fn bundle(messages: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = vec![0x11, BUNDLE, 0, 0, 1, 0, 0, 0];
+    out.extend(messages.iter().flatten());
+    finish(&mut out);
+    out
+}
+
+/// Fills in the length and the checksum of a message.
+fn finish(out: &mut [u8]) {
+    let len = (out.len() as u16).to_be_bytes();
+    out[6..8].copy_from_slice(&len);
+    let sum = internet_checksum(&[&*out]).to_be_bytes();
+    out[2..4].copy_from_slice(&sum);
+}
+
+/// The message in there, or all of them if it is a bundle
+pub fn unbundle(data: &[u8]) -> Vec<&[u8]> {
+    if data.get(1) != Some(&BUNDLE) {
+        return vec![data];
+    }
+    let is_right = data[0] >> 4 == 1
+        && half(data, 6).map(usize::from) == Some(data.len())
+        && (data[2..4] == [0, 0] || internet_checksum(&[data]) == 0);
+    let mut rest = data.get(8..).filter(|_| is_right).unwrap_or_default();
+    let mut out = Vec::new();
+    while let Some(len) = half(rest, 6).map(usize::from).filter(|len| *len >= 8) {
+        let Some((message, after)) = rest.split_at_checked(len) else {
+            break;
+        };
+        // There are no bundles in bundles.
+        if message[1] != BUNDLE {
+            out.push(message);
+        }
+        rest = after;
+    }
+    out
 }
 
 impl Message {
@@ -422,12 +693,34 @@ impl Message {
             protocol: None,
             attributes: None,
             hello: None,
+            capabilities: None,
+            reduces: false,
+            id: None,
+            acks: Vec::new(),
+            repeated: Vec::new(),
+            is_conditional: false,
             others: Vec::new(),
         }
     }
 
     pub fn write(&self) -> Vec<u8> {
-        let mut out = vec![0x10, self.kind as u8, 0, 0, self.ttl, 0, 0, 0];
+        let flags = u8::from(self.reduces);
+        let mut out = vec![0x10 | flags, self.kind as u8, 0, 0, self.ttl, 0, 0, 0];
+        for (id, has_arrived) in &self.acks {
+            let value = [id.epoch.to_be_bytes(), id.number.to_be_bytes()].concat();
+            let kind = if *has_arrived { 1 } else { 2 };
+            put(&mut out, MESSAGE_ACK, kind, &value);
+        }
+        if let Some((id, wants_ack)) = self.id {
+            let first = id.epoch | u32::from(wants_ack) << 24;
+            let value = [first.to_be_bytes(), id.number.to_be_bytes()].concat();
+            put(&mut out, MESSAGE_ID, 1, &value);
+        }
+        for ids in self.repeated.chunk_by(|a, b| a.epoch == b.epoch) {
+            let mut value = ids[0].epoch.to_be_bytes().to_vec();
+            value.extend(ids.iter().flat_map(|id| id.number.to_be_bytes()));
+            put(&mut out, MESSAGE_LIST, 1, &value);
+        }
         if let Some(session) = &self.session {
             put(&mut out, SESSION, LSP_IPV4, &session.bytes());
         }
@@ -492,10 +785,13 @@ impl Message {
             let value = [own.to_be_bytes(), other.to_be_bytes()].concat();
             put(&mut out, HELLO, kind, &value);
         }
-        let len = (out.len() as u16).to_be_bytes();
-        out[6..8].copy_from_slice(&len);
-        let sum = internet_checksum(&[&out]).to_be_bytes();
-        out[2..4].copy_from_slice(&sum);
+        if let Some(capabilities) = self.capabilities {
+            put(&mut out, CAPABILITY, 1, &capabilities.to_be_bytes());
+        }
+        if self.is_conditional {
+            put(&mut out, CONDITIONS, 1, &1_u32.to_be_bytes());
+        }
+        finish(&mut out);
         out
     }
 
@@ -515,6 +811,7 @@ impl Message {
         }
         let mut out = Self {
             ttl,
+            reduces: version & 1 != 0,
             ..Self::new(kind)
         };
         let mut rest = &data[8..];
@@ -598,6 +895,18 @@ impl Message {
             // An empty one means that it does not make sense.
             (EXPLICIT_ROUTE, 1) => self.route = Some(read_route(value).unwrap_or_default()),
             (RECORD_ROUTE, 1) => self.flows.last_mut()?.record = Some(value.to_vec()),
+            (MESSAGE_ID, 1) => {
+                let wants_ack = value.first()? & 1 != 0;
+                self.id = Some((Id::read(value, 4)?, wants_ack));
+            }
+            (MESSAGE_ACK, 1 | 2) => self.acks.push((Id::read(value, 4)?, kind == 1)),
+            (MESSAGE_LIST, 1) => {
+                let all = (4..value.len()).step_by(4);
+                self.repeated
+                    .extend(all.filter_map(|at| Id::read(value, at)));
+            }
+            (CAPABILITY, 1) => self.capabilities = Some(word(value, 0)?),
+            (CONDITIONS, 1) => self.is_conditional = word(value, 0)? & 1 != 0,
             (HELLO, 1 | 2) => self.hello = Some((kind == 1, word(value, 0)?, word(value, 4)?)),
             (ATTRIBUTES, _) => {
                 let attributes = Attributes::read(kind, value)?;
@@ -611,12 +920,55 @@ impl Message {
 }
 
 fn is_known(class: u8) -> bool {
-    matches!(class, SESSION | HOP | TIME..=CONFIRM | LABEL | LABEL_REQUEST..=HELLO)
+    matches!(class, SESSION | HOP | TIME..=CONFIRM | LABEL | LABEL_REQUEST..=MESSAGE_LIST)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rfc4090_bypasses_are_described() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let wanted = FastReroute {
+            setup: 5,
+            hold: 4,
+            hops: 9,
+            bandwidth: 1e6,
+            affinities: [1, 2, 4],
+        };
+        let note = BypassNote {
+            tunnel: 700,
+            from: ip("10.9.0.1"),
+            to: ip("10.9.0.3"),
+            group: 3,
+            id: Id {
+                epoch: 5,
+                number: 6,
+            },
+        };
+        let objects = [note.object(), wanted.object()];
+        assert_eq!(FastReroute::find(&objects), Some(wanted));
+        assert_eq!(FastReroute::find(&objects[..1]), None);
+        assert_eq!(BypassNote::read(&objects[0]), Some(note));
+        assert_eq!(BypassNote::read(&objects[1]), None);
+        // Another router with only one address, and the label in front of its own one
+        let last = [
+            STEP_IPV4, 8, 10, 0, 1, 3, 32, 0, STEP_LABEL, 8, 1, 1, 0, 0, 0, 77,
+        ];
+        let all = record(ip("10.0.0.2"), ip("10.9.0.2"), HAS_BYPASS, Some(9), &last);
+        let routers = recorded_routers(&all);
+        assert_eq!(routers.len(), 2);
+        let first = Recorded {
+            link: Some(ip("10.0.0.2")),
+            node: Some(ip("10.9.0.2")),
+            label: Some(9),
+            flags: HAS_BYPASS,
+        };
+        assert_eq!(routers[0], first);
+        assert_eq!(routers[1].address(), Some(ip("10.0.1.3")));
+        assert_eq!(routers[1].label, Some(77));
+    }
 
     #[test]
     fn rfc3209_messages_survive_the_wire() {
@@ -658,7 +1010,7 @@ mod tests {
                 traffic: Some(Traffic::new(1.25e6, 1500)),
                 sender,
                 label: None,
-                record: Some(record(ip("10.0.0.1"), None, &[])),
+                record: Some(record(ip("10.0.0.1"), ip("10.9.0.1"), 0, None, &[])),
             }],
             others: vec![vec![0, 8, 200, 1, 1, 2, 3, 4]],
             ..Message::new(Kind::Path)
@@ -672,7 +1024,7 @@ mod tests {
                     traffic: Some(Traffic::new(5.0, 1500)),
                     sender: Sender { lsp, ..sender },
                     label: Some(100 + u32::from(lsp)),
-                    record: Some(record(ip("10.0.0.2"), Some(9), &[])),
+                    record: Some(record(ip("10.0.0.2"), ip("10.9.0.2"), 1, Some(9), &[])),
                 })
                 .into(),
             ..Message::new(Kind::Resv)
@@ -690,6 +1042,39 @@ mod tests {
             ..Message::new(Kind::Hello)
         };
         assert_eq!(Message::read(&hello.write()), Ok(hello));
+
+        let id = |number| Id {
+            epoch: 0xab_cdef,
+            number,
+        };
+        let summary = Message {
+            reduces: true,
+            id: Some((id(9), true)),
+            acks: vec![(id(1), true), (id(2), false)],
+            repeated: vec![
+                id(3),
+                id(4),
+                Id {
+                    epoch: 1,
+                    number: 5,
+                },
+            ],
+            ..Message::new(Kind::Summary)
+        };
+        assert_eq!(Message::read(&summary.write()), Ok(summary.clone()));
+        let tear = Message {
+            session: Some(session),
+            is_conditional: true,
+            capabilities: Some(RARE_REFRESH),
+            ..Message::new(Kind::PathTear)
+        };
+        assert_eq!(Message::read(&tear.write()), Ok(tear.clone()));
+        let both = [summary.write(), tear.write()];
+        assert_eq!(unbundle(&bundle(&both)), both);
+        assert_eq!(unbundle(&both[0]), [&both[0]]);
+        assert!(unbundle(&bundle(&both)[..30]).is_empty());
+        assert!(id(1).is_older_than(id(2)) && !id(2).is_older_than(id(2)));
+        assert!(id(u32::MAX).is_older_than(id(3)));
 
         let bytes = path.write();
         for len in 0..bytes.len() {

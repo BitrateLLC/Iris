@@ -715,6 +715,32 @@ mod tests {
             .unwrap();
         assert_eq!(blocked.dest, RouteDest::Unreachable);
 
+        // A labeled one is a tunnel, which is only for what goes into tunnels.
+        let mut labeled = Nexthop::via("10.0.0.2".parse().unwrap());
+        labeled.labels = vec![100];
+        labeled.interface = Some("eth0".into());
+        let mut attrs = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Unicast(vec![labeled]));
+        attrs.igp_metric = Some(0);
+        attrs.ext_attrs.insert(
+            iris_types::ExtAttrKey::BgpLabel,
+            iris_types::ExtAttrValue::U32(100),
+        );
+        ch.update(RouteEntry::new(
+            NetAddr::from_str("192.0.2.4/32").unwrap(),
+            RouteSourceId::new("ibgp2", 0),
+            interner.intern(attrs),
+        ))
+        .await
+        .unwrap();
+        let target = "192.0.2.4".parse().unwrap();
+        let host = table.resolve_nexthop(target).await.unwrap();
+        assert_eq!(host.dest, RouteDest::Unreachable);
+        let host = table.resolve_tunnel(target).await.unwrap();
+        assert!(
+            matches!(&host.dest, RouteDest::Unicast(hops) if hops[0].labels == [100] && hops[0].gateway == Some("10.0.0.2".parse().unwrap())),
+            "{host:?}"
+        );
+
         // REV-17: P2P peer /32 direct route (no attrs.from) must resolve as valid nexthop
         let p2p_attrs = RouteAttrs::new(
             240,

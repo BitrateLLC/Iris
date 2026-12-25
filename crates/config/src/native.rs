@@ -18,7 +18,7 @@ use iris_filter::{DslError, DslFilter, FilterAction};
 use iris_rib::{ChannelLimit, LimitAction};
 use iris_sys::{KRT_DEFAULT_METRIC, RT_TABLE_MAIN};
 use iris_types::csid::SidStructure;
-use iris_types::te::AlgorithmDefinition;
+use iris_types::te::Algorithms;
 use iris_types::{
     AddrFamily, AdvertisedPrefix, AdvertisedRoute, AdvertisementConfig, AigpMode, BfdTimers,
     BgpRole, BgpsecConfig, DampingConfig, DelayCost, FlowActions, FlowField, FlowPart, FlowPrefix,
@@ -587,8 +587,10 @@ fn radv(name: String, mut b: Block<'_>) -> Result<RadvProtoConfig> {
 }
 
 /// The families of a session besides plain routes
-fn overlay_families(b: &mut Block<'_>) -> Result<Vec<OverlayFamily>> {
+/// Also returns whether to become the next hop of the routes into VPNs.
+fn overlay_families(b: &mut Block<'_>) -> Result<(Vec<OverlayFamily>, bool)> {
     let mut all = Vec::new();
+    let mut next_hop_self = false;
     if b.flag("route-targets", false)? {
         all.push(OverlayFamily::RouteTargets);
     }
@@ -599,6 +601,10 @@ fn overlay_families(b: &mut Block<'_>) -> Result<Vec<OverlayFamily>> {
         b.get(key, |a| {
             let mut found = Vec::new();
             while a.peek().is_some() {
+                if key == "vpn" && a.eat("next-hop-self") {
+                    next_hop_self = true;
+                    break;
+                }
                 found.push(match a.word("`ipv4` or `ipv6`")? {
                     "ipv4" => v4,
                     "ipv6" => v6,
@@ -619,7 +625,7 @@ fn overlay_families(b: &mut Block<'_>) -> Result<Vec<OverlayFamily>> {
     }
     all.sort();
     all.dedup();
-    Ok(all)
+    Ok((all, next_hop_self))
 }
 
 fn flowspec(name: String, mut b: Block<'_>) -> Result<FlowspecProtoConfig> {
@@ -1351,7 +1357,8 @@ impl Builder {
         };
         let extended_messages = b.flag("extended-messages", false)?;
         let link_state = b.flag("link-state", false)?;
-        let overlays = overlay_families(&mut b)?;
+        let (overlays, vpn_next_hop_self) = overlay_families(&mut b)?;
+        let segment_routing = te::segment_routing(&mut b, &Vec::new())?;
         let flow_spec = b.get("flowspec", |a| {
             Ok(if a.eat("unchecked") {
                 FlowSpecMode::Unchecked
@@ -1467,6 +1474,8 @@ impl Builder {
             link_state,
             flow_spec: flow_spec.unwrap_or_default(),
             overlays,
+            vpn_next_hop_self,
+            segment_routing,
             confederation,
             confederation_member,
             aigp,
@@ -1554,11 +1563,11 @@ impl Builder {
                 self.sid_uses.push((a.stmt.loc.clone(), address, family));
                 // `finish` puts in what the segment does.
                 let action = SidAction::End;
-                let next = None;
                 Ok(Sid {
                     address,
                     action,
-                    next,
+                    next: None,
+                    psp: false,
                 })
             })?,
             next_hop_self: next_hop_scope(&mut b, "next-hop-self")?,
@@ -1622,13 +1631,7 @@ impl Builder {
             }
             Ok(address)
         })?;
-        let segment_routing = match b.take("segment-routing")? {
-            Some(a) => {
-                let block = a.block(format!("{} segment-routing", b.what))?;
-                Some(ospf_sr(block, &algorithms)?)
-            }
-            None => None,
-        };
+        let segment_routing = te::segment_routing(&mut b, &algorithms)?;
         let link_state = match b.take("link-state")? {
             Some(mut a) => {
                 let instance = if a.eat("instance") {
@@ -1830,6 +1833,25 @@ impl Builder {
             });
             a.done()?;
         }
+        let mut static_aspas: Vec<(u32, Vec<u32>)> = Vec::new();
+        for mut a in b.take_all("aspa") {
+            let customer = a.num(ASN)?;
+            if !a.eat("providers") {
+                return Err(a.err("expected `aspa <customer> providers <asn> ...;`"));
+            }
+            let mut providers = Vec::new();
+            while a.peek().is_some() {
+                // AS 0 says that there is none.
+                providers.push(a.num(U32)?);
+            }
+            if providers.is_empty() || providers.contains(&customer) {
+                return Err(a.err("needs the providers of the AS, or `0` if it has none"));
+            }
+            if static_aspas.iter().any(|(known, _)| *known == customer) {
+                return Err(a.err(format!("AS {customer} already has providers")));
+            }
+            static_aspas.push((customer, providers));
+        }
         let mut router_keys = Vec::new();
         for mut a in b.take_all("router-key") {
             let asn = a.num(ASN)?;
@@ -1854,6 +1876,7 @@ impl Builder {
             ignore_max_length,
             roa_tables,
             static_roas,
+            static_aspas,
             router_keys,
         })
     }
@@ -2357,47 +2380,10 @@ fn spf_delay(b: &mut Block<'_>) -> Result<SpfDelay> {
     Ok(delay)
 }
 
-fn ospf_sr(
-    mut b: Block<'_>,
-    algorithms: &[(u8, Option<AlgorithmDefinition>)],
-) -> Result<OspfSrConfig> {
-    let block = b.get("global-block", |a| label_range(a))?;
-    let global_block = block.unwrap_or((16_000, 23_999));
-    let mut prefix_sids: Vec<(NetAddr, u32, u8, SrLastHop)> = Vec::new();
-    for mut a in b.take_all("prefix-sid") {
-        let prefix = a.prefix()?;
-        if !a.eat("index") {
-            return Err(a.err("expected `index <number>`"));
-        }
-        let index = a.num(0..=u64::from(global_block.1 - global_block.0))?;
-        let algorithm = te::algorithm(&mut a, algorithms)?;
-        let last_hop = if a.eat("no-php") {
-            SrLastHop::Keep
-        } else if a.eat("explicit-null") {
-            SrLastHop::ExplicitNull
-        } else {
-            SrLastHop::Pop
-        };
-        if prefix_sids
-            .iter()
-            .any(|s| (s.0, s.2) == (prefix, algorithm) || s.1 == index)
-        {
-            return Err(a.err("this prefix or index is already in use"));
-        }
-        a.done()?;
-        prefix_sids.push((prefix, index, algorithm, last_hop));
-    }
-    b.finish()?;
-    Ok(OspfSrConfig {
-        global_block,
-        prefix_sids,
-    })
-}
-
 fn ospf_area(
     id: Ipv4Addr,
     version: u8,
-    algorithms: &[(u8, Option<AlgorithmDefinition>)],
+    algorithms: &Algorithms,
     mut b: Block<'_>,
 ) -> Result<OspfAreaConfig> {
     let stub = b.flag("stub-area", false)?;
@@ -2443,21 +2429,13 @@ fn ospf_area(
         a.done()?;
         networks.push((prefix, cost));
     }
-    let mut locators: Vec<(Ipv6Net, u8)> = Vec::new();
-    for mut a in b.take_all("locator") {
-        let IpNet::V6(prefix) = a.prefix()?.into() else {
-            return Err(a.err("a locator is an IPv6 prefix"));
-        };
-        if version != 3 {
-            return Err(a.err("SRv6 needs OSPF version 3"));
-        }
-        if prefix.prefix_len() == 0 || locators.iter().any(|(net, _)| *net == prefix) {
-            return Err(a.err(format!("{prefix} cannot be a locator, or already is one")));
-        }
-        let algorithm = te::algorithm(&mut a, algorithms)?;
-        a.done()?;
-        locators.push((prefix, algorithm));
+    let mut stmts = b.stmts.iter();
+    if version != 3
+        && let Some(stmt) = stmts.find(|s| s.key() == "locator")
+    {
+        return Err(stmt.loc.err("SRv6 needs OSPF version 3"));
     }
+    let locators = te::locators(&mut b, algorithms)?;
     let mut interfaces = Vec::new();
     for mut a in b.take_all("interface") {
         let name = a.word("an interface name")?.to_string();
@@ -2689,7 +2667,12 @@ fn srv6(mut b: Block<'_>) -> Result<Srv6Config> {
             "end-dt46" => SidAction::EndDt46(table(&mut a)?),
             other => return Err(a.invalid(other, WANT)),
         };
+        let psp = a.eat("psp");
+        if psp && action != SidAction::End {
+            return Err(a.err("Linux only knows `psp` for `end`"));
+        }
         let next = match a.eat("next-csid") {
+            true if psp => return Err(a.err("`psp` does not go together with `next-csid`")),
             true => Some(sid_structure(&mut a)?),
             false => None,
         };
@@ -2697,6 +2680,7 @@ fn srv6(mut b: Block<'_>) -> Result<Srv6Config> {
             address,
             action,
             next,
+            psp,
         };
         if let Some(structure) = next {
             if !matches!(sid.action, SidAction::End | SidAction::EndX(_)) {

@@ -25,10 +25,11 @@ pub struct Ssh {
 }
 
 pub type Reader = Box<dyn AsyncRead + Send + Unpin>;
+pub type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 pub struct Connection {
     pub reader: Reader,
-    pub writer: Box<dyn AsyncWrite + Send + Unpin>,
+    pub writer: Writer,
     /// Ends with the connection.
     pub _program: Option<Child>,
 }

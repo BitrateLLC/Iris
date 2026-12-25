@@ -94,11 +94,10 @@ ipnet = { version = "2", features = ["serde"] }
 socket2 = "0.6"
 
 # Linux Netlink (used under target_os = "linux")
-rtnetlink = "0.14"
-netlink-packet-core = "0.7"
-netlink-packet-route = "0.19"
-netlink-packet-utils = "0.5"
-netlink-sys = "0.8"
+rtnetlink = "0.24"
+netlink-packet-core = "0.9"
+netlink-packet-route = "0.34"
+netlink-sys = "0.9"
 
 # Serialization & config
 serde = { version = "1", features = ["derive", "rc"] }

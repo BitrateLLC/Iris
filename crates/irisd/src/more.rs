@@ -5,17 +5,21 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use iris_config::more::{
-    IsisMetricStyle, IsisSettings, MoreKind, MoreProtoConfig, PimSettings, PolicySegments, RiftKey,
-    RiftLevel, RiftSettings, RipSplitHorizon, RsvpSettings,
+    EvpnElection, IsisMetricStyle, IsisSettings, MoreKind, MoreProtoConfig, PcepLsp, PcepLspKind,
+    PimSettings, PolicyBinding, PolicySegments, RiftKey, RiftLevel, RiftSettings, RipSplitHorizon,
+    RsvpSettings,
 };
-use iris_core::{Candidate, ChannelSettings, PolicyKey, Protocol, SegmentList, Segments};
-use iris_evpn::{EvpnConfig, EvpnProtocol, NetworkConfig};
+use iris_core::{
+    Binding, Candidate, ChannelSettings, Computation, Constraints, PolicyKey, Protocol,
+    SegmentKind, SegmentList, Segments,
+};
+use iris_evpn::{Election, EvpnConfig, EvpnProtocol, NetworkConfig, SegmentConfig};
 use iris_isis::{
     InterfaceConfig, IsisConfig, IsisProtocol, Levels, MetricStyle, Settings as IsisEngine,
 };
 use iris_l3vpn::{L3vpnConfig, L3vpnProtocol};
 use iris_nhrp::{NhrpConfig, NhrpProtocol, Settings as NhrpEngine};
-use iris_pcep::{PcepConfig, PcepProtocol};
+use iris_pcep::{PcepConfig, PcepProtocol, Setup, Wanted};
 use iris_pim::{
     InterfaceSettings as PimInterface, MsdpSettings, PeerSettings, PimConfig, PimProtocol,
     QuerierSettings, Settings as PimEngine,
@@ -24,7 +28,7 @@ use iris_rift::{
     InterfaceConfig as RiftInterface, Key, RiftConfig, RiftProtocol, Role, Settings as RiftEngine,
 };
 use iris_rip::{InterfaceSettings, RipConfig, RipProtocol, SplitHorizon};
-use iris_rsvp::{RsvpConfig, RsvpProtocol, Settings, Step, TunnelConfig};
+use iris_rsvp::{ProtectionConfig, RsvpConfig, RsvpProtocol, Settings, Step, TunnelConfig};
 use iris_srpolicy::{PathConfig, SrPolicyConfig, SrPolicyProtocol};
 use iris_types::AddrFamily;
 
@@ -57,6 +61,9 @@ pub fn build(
             servers: c.servers.clone(),
             clients: c.clients.clone(),
             keepalive: c.keepalive,
+            router_id,
+            accept_initiated: c.accept_initiated,
+            wanted: c.lsps.iter().map(pcep_lsp).collect(),
         })),
         MoreKind::Nhrp(c) => {
             let channel = channels.remove(0);
@@ -154,10 +161,23 @@ pub fn build(
                     candidate: Candidate {
                         name: Some(name),
                         preference: p.preference,
-                        binding: p.binding,
+                        binding: match p.binding {
+                            None => Binding::Any,
+                            Some(PolicyBinding::Label(label)) => Binding::Label(label),
+                            Some(PolicyBinding::Sid(sid)) => Binding::Sid(sid),
+                        },
                         binding_only: p.binding_only,
                         drop_if_invalid: p.drop_if_invalid,
                         lists: lists.collect(),
+                        computed: p.computed.as_ref().map(|c| Computation {
+                            kind: match c.srv6 {
+                                true => SegmentKind::Sids,
+                                false => SegmentKind::Labels,
+                            },
+                            exclude: c.groups.exclude.clone(),
+                            include_any: c.groups.include_any.clone(),
+                            include_all: c.groups.include_all.clone(),
+                        }),
                     },
                     headends: p.headends.clone(),
                 }
@@ -175,8 +195,21 @@ pub fn build(
                     import_targets: n.import_targets.clone(),
                     export_targets: n.export_targets.clone(),
                     vlan: n.vlan,
+                    mpls: n.mpls.clone(),
                 };
                 (*vni, network)
+            });
+            let segments = c.segments.iter().map(|(interface, s)| {
+                let segment = SegmentConfig {
+                    esi: s.esi,
+                    single_active: s.single_active,
+                    election: match s.election {
+                        EvpnElection::Modulo => Election::Modulo,
+                        EvpnElection::HighestWeight => Election::HighestWeight,
+                        EvpnElection::Preference(p) => Election::Preference(p),
+                    },
+                };
+                (interface.clone(), segment)
             });
             Box::new(EvpnProtocol::new(EvpnConfig {
                 name,
@@ -185,6 +218,9 @@ pub fn build(
                 asn: c.asn,
                 networks: networks.collect(),
                 advertise_gateway: c.advertise_gateway,
+                proxy: c.proxy,
+                without_tunnels: c.without_tunnels,
+                segments: segments.collect(),
             }))
         }
     }
@@ -285,6 +321,11 @@ fn isis(c: &IsisSettings, channels: &[ChannelSettings], router_id: Ipv4Addr) -> 
         lsp_size: c.lsp_size,
         leak: c.leak.iter().map(|net| (*net).into()).collect(),
         traffic_engineering: c.traffic_engineering,
+        router_id,
+        segment_routing: c.segment_routing.clone(),
+        algorithms: c.algorithms.clone(),
+        locators: c.locators.clone(),
+        fast_reroute: c.fast_reroute,
         spf_delay: c.spf_delay,
     }
 }
@@ -335,6 +376,32 @@ fn bandwidth(megabits: u64) -> f32 {
     megabits as f32 * 125_000.0
 }
 
+fn pcep_lsp(lsp: &PcepLsp) -> Wanted {
+    Wanted {
+        name: lsp.name.clone(),
+        client: lsp.client,
+        from: lsp.from,
+        to: lsp.to,
+        setup: match lsp.kind {
+            PcepLspKind::Rsvp => Setup::Rsvp,
+            PcepLspKind::Labels => Setup::Labels,
+            PcepLspKind::Srv6 => Setup::Srv6,
+        },
+        wanted: Constraints {
+            bandwidth: bandwidth(lsp.bandwidth),
+            priority: lsp.setup,
+            exclude: lsp.groups.exclude.clone(),
+            include_any: lsp.groups.include_any.clone(),
+            include_all: lsp.groups.include_all.clone(),
+            avoid: Vec::new(),
+        },
+        hold: lsp.hold,
+        via: lsp.via.clone(),
+        color: lsp.color,
+        preference: lsp.preference,
+    }
+}
+
 fn rsvp(c: &RsvpSettings, router_id: Ipv4Addr) -> Settings {
     let tunnels = c.tunnels.iter().map(|t| TunnelConfig {
         name: t.name.clone(),
@@ -355,6 +422,10 @@ fn rsvp(c: &RsvpSettings, router_id: Ipv4Addr) -> Settings {
         exclude: t.exclude.clone(),
         include_any: t.include_any.clone(),
         include_all: t.include_all.clone(),
+        protection: t.protection.map(|p| ProtectionConfig {
+            node: p.node,
+            bandwidth: p.bandwidth,
+        }),
         routes: t.routes.clone(),
     });
     let interfaces = c.interfaces.iter();
@@ -365,6 +436,8 @@ fn rsvp(c: &RsvpSettings, router_id: Ipv4Addr) -> Settings {
             .collect(),
         refresh: Duration::from_secs(c.refresh.into()),
         hello: c.hello.map(|s| Duration::from_secs(s.into())),
+        reduce: c.refresh_reduction,
+        node_hello: Duration::from_secs(c.node_hello.into()),
         tunnels: tunnels.collect(),
     }
 }

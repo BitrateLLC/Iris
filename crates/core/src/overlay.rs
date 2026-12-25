@@ -35,7 +35,8 @@ pub struct OverlayRoute {
 
 /// Whether a community is a route target (RFC 4360 4)
 pub fn is_route_target(community: u64) -> bool {
-    matches!(community >> 48, 0x0002 | 0x0102 | 0x0202)
+    // The last one is for the routers on a shared link (RFC 7432 7.6).
+    matches!(community >> 48, 0x0002 | 0x0102 | 0x0202 | 0x0602)
 }
 
 impl OverlayRoute {
@@ -79,6 +80,13 @@ impl OverlayRoute {
     pub fn is_vxlan(&self) -> bool {
         let mut tunnels = self.communities().filter(|c| c >> 48 == 0x030c).peekable();
         tunnels.peek().is_none() || tunnels.any(|c| c == VXLAN)
+    }
+
+    /// Whether it leads through MPLS, as routes that say nothing do (RFC 8365 5.1.3)
+    pub fn is_mpls(&self) -> bool {
+        const MPLS: u64 = 0x030c_0000_0000_000a;
+        let mut tunnels = self.communities().filter(|c| c >> 48 == 0x030c).peekable();
+        tunnels.peek().is_none() || tunnels.any(|c| c == MPLS)
     }
 
     /// Where packets for its VRF go inside of the tunnel (RFC 9135 8.1)

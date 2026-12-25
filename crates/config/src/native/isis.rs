@@ -171,9 +171,18 @@ pub(super) fn isis(b: &mut Block<'_>) -> Result<IsisSettings> {
     let traffic_engineering = b.get("traffic-engineering", |a| {
         a.parse("an IPv4 address of this router")
     })?;
+    let algorithms = te::algorithms(b)?;
     let has_te = interfaces.iter().any(|i| !i.te.is_empty());
-    if has_te && traffic_engineering.is_none() {
-        return Err(b.err("`te` needs `traffic-engineering <address>;`"));
+    if has_te && traffic_engineering.is_none() && algorithms.is_empty() {
+        return Err(b.err("`te` needs `traffic-engineering <address>;` or a `flex-algorithm`"));
+    }
+    let segment_routing = te::segment_routing(b, &algorithms)?;
+    let locators = te::locators(b, &algorithms)?;
+    if !algorithms.is_empty() && segment_routing.is_none() && locators.is_empty() {
+        return Err(b.err("`flex-algorithm` needs `segment-routing` or a `locator`"));
+    }
+    if segment_routing.is_some() && metric_style == Some(IsisMetricStyle::Narrow) {
+        return Err(b.err("`segment-routing` needs wide metrics"));
     }
     Ok(IsisSettings {
         areas,
@@ -201,6 +210,10 @@ pub(super) fn isis(b: &mut Block<'_>) -> Result<IsisSettings> {
         lsp_size: b.get("lsp-size", |a| a.num(512..=8972))?.unwrap_or(1492),
         leak,
         traffic_engineering,
+        segment_routing,
+        algorithms,
+        locators,
+        fast_reroute: b.flag("fast-reroute", false)?,
         spf_delay: spf_delay(b)?,
     })
 }

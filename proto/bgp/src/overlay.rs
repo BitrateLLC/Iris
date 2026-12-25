@@ -6,10 +6,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use iris_core::{OverlayRoute, OverlayTable, OverlayWatch, own_target};
+use iris_core::{Lease, OverlayRoute, OverlayTable, OverlayWatch, own_target};
 use iris_types::{OverlayFamily, OverlayInfo, OverlayKey, RouteAttrs, RouteEntry, RouteSourceId};
 use tokio::time::{Instant, sleep_until};
 
+use crate::kept::{Stay, last_resort};
 use crate::packet::{BgpMessage, PathAttribute, RR_SUBTYPE_BORR, RR_SUBTYPE_EORR, UpdateMessage};
 
 /// How many bytes of routes go into one message.
@@ -23,6 +24,8 @@ pub(crate) struct Announcement {
     pub next_hop: IpAddr,
     pub info: OverlayInfo,
     pub attributes: Vec<PathAttribute>,
+    /// Keeps the label in `info` for as long as the neighbor may use it.
+    pub lease: Option<Arc<Lease>>,
 }
 
 /// What a neighbor has said about routes of one family
@@ -38,7 +41,8 @@ pub(crate) struct Received {
 /// What a session makes of a route, or `None` if the neighbor must not get it
 pub(crate) type Announce<'a> = &'a dyn Fn(&OverlayKey, &OverlayRoute) -> Option<Announcement>;
 
-/// The part of a session for these families. What the neighbor said is gone together with it.
+/// The part of a session for these families. What the neighbor said is gone together with it,
+/// except for what is [kept](Self::keep).
 pub(crate) struct OverlaySession {
     table: OverlayTable,
     watch: OverlayWatch,
@@ -57,8 +61,79 @@ pub(crate) struct OverlaySession {
     wait_until: Option<Instant>,
     /// There is something to compare although no route has changed.
     is_due: bool,
-    /// During an enhanced refresh: what the neighbor has not repeated yet
+    /// During an enhanced refresh, or after a restart: what the neighbor has not repeated yet
     stale: BTreeMap<OverlayFamily, BTreeSet<OverlayKey>>,
+    /// Those that are from before the session
+    restarted: BTreeMap<OverlayFamily, Stay>,
+    /// Routes of this router may still be missing, so that nobody is told that these were all.
+    is_recovering: bool,
+}
+
+/// The routes of a neighbor that is gone for now
+pub(crate) struct KeptRoutes {
+    table: OverlayTable,
+    protocol: String,
+    families: BTreeMap<OverlayFamily, Stay>,
+}
+
+fn keys_of(table: &OverlayTable, family: OverlayFamily, protocol: &str) -> BTreeSet<OverlayKey> {
+    let is_theirs = |key: &OverlayKey| {
+        let routes = table.get(key);
+        let mut names = routes.iter().map(|r| &r.route.source.proto_name);
+        names.any(|n| **n == *protocol)
+    };
+    let known = table.keys(|key| key.family() == family);
+    known.into_iter().filter(is_theirs).collect()
+}
+
+impl KeptRoutes {
+    /// When there is something to do
+    pub fn deadline(&self) -> Option<Instant> {
+        self.families.values().map(|stay| stay.until).min()
+    }
+
+    /// Removes the routes whose time is over, or makes them a last resort.
+    pub fn check(&mut self) {
+        let now = Instant::now();
+        for (family, stay) in std::mem::take(&mut self.families) {
+            if stay.until > now {
+                self.families.insert(family, stay);
+            } else if let Some(next) = stay.next() {
+                self.make_last_resort(family);
+                self.families.insert(family, next);
+            } else {
+                self.table.release_family(family, &self.protocol);
+            }
+        }
+    }
+
+    fn make_last_resort(&self, family: OverlayFamily) {
+        for key in keys_of(&self.table, family, &self.protocol) {
+            let routes = self.table.get(&key);
+            let mut theirs = routes.iter();
+            let Some(old) = theirs.find(|r| *r.route.source.proto_name == *self.protocol) else {
+                continue;
+            };
+            match last_resort(&old.route) {
+                Some(route) => {
+                    let route = OverlayRoute {
+                        route,
+                        ..(**old).clone()
+                    };
+                    self.table.update(key, route);
+                }
+                None => self.table.withdraw(&key, &self.protocol),
+            }
+        }
+    }
+}
+
+impl Drop for KeptRoutes {
+    fn drop(&mut self) {
+        for family in self.families.keys() {
+            self.table.release_family(*family, &self.protocol);
+        }
+    }
 }
 
 fn withdrawal(family: OverlayFamily, routes: Vec<OverlayKey>) -> BgpMessage {
@@ -80,6 +155,7 @@ impl OverlaySession {
         protocol: &str,
         local_as: u32,
         families: BTreeSet<OverlayFamily>,
+        is_recovering: bool,
     ) -> Self {
         let says = families.contains(&OverlayFamily::RouteTargets);
         let ends = families.iter();
@@ -96,6 +172,68 @@ impl OverlaySession {
             wait_until: says.then(|| Instant::now() + MEMBERSHIP_WAIT),
             is_due: false,
             stale: BTreeMap::new(),
+            restarted: BTreeMap::new(),
+            is_recovering,
+        }
+    }
+
+    /// Ends the session, but not the routes of the families that `stay` has something for.
+    pub fn keep(
+        mut self,
+        stay: impl Fn(OverlayFamily) -> Option<Stay>,
+    ) -> KeptRoutes {
+        let mut kept = KeptRoutes {
+            table: self.table.clone(),
+            protocol: self.protocol.clone(),
+            families: BTreeMap::new(),
+        };
+        for family in self.families.clone() {
+            let Some(stay) = stay(family) else {
+                continue;
+            };
+            // What is from before the last restart has had its time, unless it was a last
+            // resort. Then, all of it is one now.
+            let old = self.restarted.remove(&family);
+            let last = old.filter(|old| old.is_long_lived && stay.then.is_some());
+            if last.is_some() {
+                kept.make_last_resort(family);
+            } else if old.is_some() {
+                self.sweep(family);
+            }
+            kept.families.insert(family, last.unwrap_or(stay));
+            self.families.remove(&family);
+        }
+        kept
+    }
+
+    /// Goes on with the routes from before the session, as long as the neighbor still forwards
+    /// packets for them. The others are gone.
+    pub fn resume(
+        &mut self,
+        mut kept: KeptRoutes,
+        is_good: impl Fn(OverlayFamily, Stay) -> bool,
+        limit: Instant,
+    ) {
+        for (family, stay) in std::mem::take(&mut kept.families) {
+            if self.takes(family) && is_good(family, stay) {
+                let keys = keys_of(&self.table, family, &self.protocol);
+                self.stale.insert(family, keys);
+                self.restarted.insert(family, stay.while_syncing(limit));
+            } else {
+                self.table.release_family(family, &self.protocol);
+            }
+        }
+    }
+
+    /// The other protocols of this router have their routes back.
+    pub fn recovered(&mut self) {
+        self.is_recovering = false;
+    }
+
+    fn sweep(&mut self, family: OverlayFamily) {
+        self.restarted.remove(&family);
+        for key in self.stale.remove(&family).into_iter().flatten() {
+            self.forget(&key);
         }
     }
 
@@ -208,7 +346,15 @@ impl OverlaySession {
             return;
         }
         let end = self.wait_until;
+        let sweep_at = self.restarted.values().map(|stay| stay.until).min();
         tokio::select! {
+            () = sleep_until(sweep_at.unwrap_or_else(Instant::now)), if sweep_at.is_some() => {
+                let now = Instant::now();
+                let over = self.restarted.iter().filter(|(_, stay)| stay.until <= now);
+                for family in over.map(|(family, _)| *family).collect::<Vec<_>>() {
+                    self.sweep(family);
+                }
+            }
             () = self.watch.changed() => {}
             () = sleep_until(end.unwrap_or_else(Instant::now)), if end.is_some() => {
                 self.memberships_known();
@@ -233,6 +379,9 @@ impl OverlaySession {
         if family == OverlayFamily::RouteTargets {
             self.memberships_known();
         }
+        if self.restarted.contains_key(&family) {
+            self.sweep(family);
+        }
     }
 
     /// Starts to send everything again. Returns the message that has to come first.
@@ -256,25 +405,17 @@ impl OverlaySession {
     /// The neighbor starts or ends to send everything again (RFC 7313).
     pub fn refreshed(&mut self, family: OverlayFamily, subtype: u8) {
         if subtype == RR_SUBTYPE_BORR && self.takes(family) {
-            let name = &self.protocol;
-            let is_theirs = |key: &OverlayKey| {
-                let routes = self.table.get(key);
-                let mut names = routes.iter().map(|r| &r.route.source.proto_name);
-                names.any(|n| **n == **name)
-            };
-            let known = self.table.keys(|key| key.family() == family);
-            let known = known.into_iter().filter(is_theirs).collect();
+            let known = keys_of(&self.table, family, &self.protocol);
             self.stale.insert(family, known);
         } else if subtype == RR_SUBTYPE_EORR {
-            for key in self.stale.remove(&family).into_iter().flatten() {
-                self.forget(&key);
-            }
+            self.sweep(family);
         }
     }
 
     pub fn next_message(&mut self) -> Option<BgpMessage> {
         let Some((key, announcement)) = self.queue.pop_first() else {
-            let is_waiting = self.wait_until.is_some();
+            // The routes to this router may depend on which targets it wants.
+            let is_waiting = self.wait_until.is_some() || self.is_recovering;
             let can_go = |f: OverlayFamily| !is_waiting || f == OverlayFamily::RouteTargets;
             let next = self.finally.iter().position(|(f, _)| can_go(*f))?;
             return Some(self.finally.remove(next).1);
@@ -394,6 +535,8 @@ impl OverlaySession {
 
 impl Drop for OverlaySession {
     fn drop(&mut self) {
-        self.table.release_all(&self.protocol);
+        for family in &self.families {
+            self.table.release_family(*family, &self.protocol);
+        }
     }
 }

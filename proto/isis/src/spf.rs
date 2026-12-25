@@ -2,11 +2,13 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+
+use iris_types::te::SidRange;
 
 use crate::database::Database;
 use crate::packet::{
-    BASE, FLAG_ATTACHED, FLAG_OVERLOAD, IPV4, Link, Mac, Node, Reachable, SubTlv,
+    BASE, FLAG_ATTACHED, FLAG_OVERLOAD, IPV4, Link, Locator, Mac, Node, Reachable, SubTlv,
     TOPOLOGY_ATTACHED, TOPOLOGY_MASK, TOPOLOGY_OVERLOAD, Tlv, UNUSABLE,
 };
 
@@ -21,7 +23,11 @@ pub struct Said {
     pub topologies: Vec<u16>,
     pub hostname: Option<String>,
     pub router_id: Option<Ipv4Addr>,
+    pub addresses_v6: Vec<Ipv6Addr>,
     pub capabilities: Vec<(Ipv4Addr, Vec<SubTlv>)>,
+    pub locators: Vec<(u16, Locator)>,
+    pub ranges: Vec<SidRange>,
+    pub risks: Vec<Risks>,
     flags: u8,
 }
 
@@ -44,11 +50,26 @@ impl Said {
         }
     }
 
+    /// A router has one link to a network, but what there is to say about it may not fit into one
+    /// TLV.
+    fn add_link(&mut self, topology: u16, link: &Link) {
+        let is_same = |(t, l): &&mut (u16, Link)| {
+            (*t, l.to, l.metric) == (topology, link.to, link.metric) && l.to.circuit != 0
+        };
+        match self.links.iter_mut().find(is_same) {
+            Some((_, known)) => known.subs.extend(link.subs.iter().cloned()),
+            None => self.links.push((topology, link.clone())),
+        }
+    }
+
     pub fn is_in(&self, topology: u16) -> bool {
         let mut own = self.topologies.iter();
         own.any(|t| *t & TOPOLOGY_MASK == topology) || topology == BASE
     }
 }
+
+/// Of a link to a node: the applications that they are for, its addresses, and the groups
+pub type Risks = (Node, Vec<u8>, Vec<SubTlv>, Vec<u32>);
 
 pub type Network = BTreeMap<Node, Said>;
 
@@ -69,8 +90,9 @@ pub fn read(db: &Database) -> Network {
         for tlv in &stored.lsp.tlvs {
             match tlv {
                 Tlv::Links(topology, all) => {
-                    said.links
-                        .extend(all.iter().map(|l| (*topology, l.clone())));
+                    for link in all {
+                        said.add_link(*topology, link);
+                    }
                 }
                 Tlv::Reachable(topology, all) => {
                     let all = all.iter().map(|r| (*topology, r.clone()));
@@ -79,9 +101,19 @@ pub fn read(db: &Database) -> Network {
                 Tlv::Areas(all) => said.areas.extend(all.iter().cloned()),
                 Tlv::Protocols(all) => said.protocols.extend(all),
                 Tlv::Topologies(all) => said.topologies.extend(all),
+                Tlv::AddressesV6(all) => said.addresses_v6.extend(all),
                 Tlv::Hostname(name) => said.hostname = Some(name.clone()),
                 Tlv::RouterId(id) => said.router_id = Some(*id),
                 Tlv::Capability(id, subs) => said.capabilities.push((*id, subs.clone())),
+                Tlv::Locators(topology, all) => {
+                    let all = all.iter().map(|l| (*topology, l.clone()));
+                    said.locators.extend(all);
+                }
+                Tlv::Binding(range) => said.ranges.push(range.clone()),
+                Tlv::Risks(to, applications, subs, risks) => {
+                    let new = (*to, applications.clone(), subs.clone(), risks.clone());
+                    said.risks.push(new);
+                }
                 _ => {}
             }
         }
@@ -140,6 +172,39 @@ fn add(out: &mut BTreeMap<Node, Path>, queue: &mut Queue, to: Node, new: Path) {
     }
 }
 
+/// Whether a node has a link to another one in a topology, which networks know nothing about
+fn has_link(network: &Network, topology: u16, from: Node, to: Node) -> bool {
+    let topology = if from.circuit == 0 { topology } else { BASE };
+    let said = network.get(&from);
+    said.is_some_and(|said| {
+        let mut links = said.links.iter();
+        links.any(|(t, l)| *t == topology && l.to == to)
+    })
+}
+
+/// The links that paths can use, as in [`paths`]
+pub fn edges(
+    network: &Network,
+    topology: u16,
+    cost: impl Fn(Node, &Link) -> Option<u32>,
+) -> BTreeMap<Node, Vec<(Node, u32)>> {
+    let mut out = BTreeMap::new();
+    for (from, said) in network {
+        let is_router = from.circuit == 0;
+        if is_router && (said.is_overloaded(topology) || !said.is_in(topology)) {
+            continue;
+        }
+        let topology_here = if is_router { topology } else { BASE };
+        let links = said.links.iter().filter(|(t, link)| {
+            let is_usable = *t == topology_here && link.metric != UNUSABLE;
+            is_usable && has_link(network, topology, link.to, *from)
+        });
+        let links = links.filter_map(|(_, link)| Some((link.to, cost(*from, link)?)));
+        out.insert(*from, links.collect());
+    }
+    out
+}
+
 /// The paths from `own` to all nodes. `cost` says what a link costs, or that it is not to be used.
 pub fn paths(
     network: &Network,
@@ -149,13 +214,7 @@ pub fn paths(
     cost: impl Fn(Node, &Link) -> Option<u32>,
 ) -> BTreeMap<Node, Path> {
     let topology_of = |node: Node| if node.circuit == 0 { topology } else { BASE };
-    let has_link = |from: Node, to: Node| {
-        let said = network.get(&from);
-        said.is_some_and(|said| {
-            let mut links = said.links.iter();
-            links.any(|(t, l)| *t == topology_of(from) && l.to == to)
-        })
-    };
+    let has_link = |from: Node, to: Node| has_link(network, topology, from, to);
     let mut out: BTreeMap<Node, Path> = BTreeMap::new();
     out.insert(own, Path::default());
     let mut queue = Queue::new();

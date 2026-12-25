@@ -16,6 +16,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::debug;
 
+use crate::kept::{Stay, last_resort};
 use crate::packet::{
     AFI_IPV4, AFI_IPV6, BgpMessage, PathAttribute, RR_SUBTYPE_BORR, RR_SUBTYPE_EORR,
     SAFI_FLOW_SPEC, UpdateMessage,
@@ -33,7 +34,8 @@ struct Unicast {
     changes: broadcast::Receiver<TableChangeEvent>,
 }
 
-/// The part of a session for rules. What the neighbor said is gone together with it.
+/// The part of a session for rules. What the neighbor said is gone together with it,
+/// except for what is [kept](Self::keep).
 pub(crate) struct FlowSession {
     table: FlowTable,
     protocol: String,
@@ -54,6 +56,72 @@ pub(crate) struct FlowSession {
     queue: VecDeque<(FlowRule, Option<Vec<PathAttribute>>)>,
     /// For when the queue is empty
     finally: Vec<BgpMessage>,
+    /// For IPv4 and IPv6: the rules from before the session that the neighbor has not repeated
+    restarted: [Option<(Stay, BTreeSet<FlowRule>)>; 2],
+    is_recovering: bool,
+}
+
+/// The rules of a neighbor that is gone for now
+pub(crate) struct KeptRules {
+    table: FlowTable,
+    protocol: String,
+    learned: BTreeMap<FlowRule, RouteEntry>,
+    /// For IPv4 and IPv6
+    families: [Option<Stay>; 2],
+}
+
+impl KeptRules {
+    /// When there is something to do
+    pub fn deadline(&self) -> Option<Instant> {
+        self.families.iter().flatten().map(|stay| stay.until).min()
+    }
+
+    fn release(&mut self, v6: bool) {
+        self.families[usize::from(v6)] = None;
+        for (rule, _) in self.learned.extract_if(.., |rule, _| rule.is_v6() == v6) {
+            self.table.withdraw(&rule, &self.protocol);
+        }
+    }
+
+    /// Removes the rules whose time is over, or makes them a last resort.
+    pub fn check(&mut self) {
+        let now = Instant::now();
+        for v6 in [false, true] {
+            let family = &mut self.families[usize::from(v6)];
+            let Some(stay) = family.filter(|stay| stay.until <= now) else {
+                continue;
+            };
+            *family = stay.next();
+            match family {
+                Some(_) => self.make_last_resort(v6),
+                None => self.release(v6),
+            }
+        }
+    }
+
+    fn make_last_resort(&mut self, v6: bool) {
+        self.learned.retain(|rule, route| {
+            if rule.is_v6() != v6 {
+                return true;
+            }
+            let Some(new) = last_resort(route) else {
+                self.table.withdraw(rule, &self.protocol);
+                return false;
+            };
+            *route = new.clone();
+            let is_feasible = self.table.is_feasible(rule, &self.protocol);
+            self.table.update(rule.clone(), new, is_feasible);
+            true
+        });
+    }
+}
+
+impl Drop for KeptRules {
+    fn drop(&mut self) {
+        for rule in self.learned.keys() {
+            self.table.withdraw(rule, &self.protocol);
+        }
+    }
 }
 
 /// What there is to do for a [`FlowSession`]
@@ -104,6 +172,7 @@ impl FlowSession {
         protocol: &str,
         checked: bool,
         tables: [Option<RoutingTableHandle>; 2],
+        is_recovering: bool,
     ) -> Self {
         let families = [tables[0].is_some(), tables[1].is_some()];
         let ends = [false, true]
@@ -126,6 +195,74 @@ impl FlowSession {
             check_at: None,
             sent: BTreeMap::new(),
             queue: VecDeque::new(),
+            restarted: [None, None],
+            is_recovering,
+        }
+    }
+
+    /// Ends the session, but not the rules of the families that `stay` has something for.
+    pub fn keep(mut self, stay: impl Fn(bool) -> Option<Stay>) -> KeptRules {
+        let mut kept = KeptRules {
+            table: self.table.clone(),
+            protocol: self.protocol.clone(),
+            learned: BTreeMap::new(),
+            families: [None, None],
+        };
+        for v6 in [false, true] {
+            let Some(stay) = stay(v6).filter(|_| self.takes(v6)) else {
+                continue;
+            };
+            // As in `OverlaySession::keep`
+            let old = self.restarted[usize::from(v6)].as_ref().map(|(stay, _)| *stay);
+            let last = old.filter(|old| old.is_long_lived && stay.then.is_some());
+            if last.is_none() && old.is_some() {
+                self.sweep(v6);
+            }
+            let theirs = self.learned.extract_if(.., |rule, _| rule.is_v6() == v6);
+            kept.learned.extend(theirs);
+            kept.families[usize::from(v6)] = Some(last.unwrap_or(stay));
+            if last.is_some() {
+                kept.make_last_resort(v6);
+            }
+        }
+        kept
+    }
+
+    /// Goes on with the rules from before the session, except for those that are not good.
+    pub fn resume(
+        &mut self,
+        mut kept: KeptRules,
+        is_good: impl Fn(bool, Stay) -> bool,
+        limit: Instant,
+    ) {
+        for v6 in [false, true] {
+            let stay = kept.families[usize::from(v6)];
+            let Some(stay) = stay.filter(|stay| self.takes(v6) && is_good(v6, *stay)) else {
+                kept.release(v6);
+                continue;
+            };
+            let theirs = kept.learned.extract_if(.., |rule, _| rule.is_v6() == v6);
+            let theirs: BTreeMap<_, _> = theirs.collect();
+            let rules = theirs.keys().cloned().collect();
+            self.restarted[usize::from(v6)] = Some((stay.while_syncing(limit), rules));
+            self.learned.extend(theirs);
+        }
+    }
+
+    /// The other protocols of this router have their routes back.
+    pub fn recovered(&mut self) {
+        self.is_recovering = false;
+    }
+
+    /// The neighbor has sent all rules of a family.
+    pub fn end_of_rib(&mut self, v6: bool) {
+        self.sweep(v6);
+    }
+
+    fn sweep(&mut self, v6: bool) {
+        let rules = self.restarted[usize::from(v6)].take();
+        for rule in rules.into_iter().flat_map(|(_, rules)| rules) {
+            self.forget(&rule);
         }
     }
 
@@ -155,7 +292,18 @@ impl FlowSession {
         loop {
             let [v4, v6] = &mut self.unicast;
             let check_at = self.check_at;
+            let sweep_at = self.restarted.iter().flatten().map(|(stay, _)| stay.until).min();
             let event = tokio::select! {
+                () = sleep_until(sweep_at.unwrap_or_else(Instant::now)), if sweep_at.is_some() => {
+                    let is_over = |v6: &bool| {
+                        let family = self.restarted[usize::from(*v6)].as_ref();
+                        family.is_some_and(|(stay, _)| Some(stay.until) <= sweep_at)
+                    };
+                    for v6 in [false, true].into_iter().filter(is_over).collect::<Vec<_>>() {
+                        self.sweep(v6);
+                    }
+                    continue;
+                }
                 changed = self.changes.changed() => match changed {
                     Ok(()) => return FlowEvent::Changed,
                     Err(_) => std::future::pending().await,
@@ -195,7 +343,8 @@ impl FlowSession {
 
     pub fn next_message(&mut self) -> Option<BgpMessage> {
         let Some((rule, attributes)) = self.queue.pop_front() else {
-            return (!self.finally.is_empty()).then(|| self.finally.remove(0));
+            let can_end = !self.is_recovering && !self.finally.is_empty();
+            return can_end.then(|| self.finally.remove(0));
         };
         let v6 = rule.is_v6();
         let Some(attributes) = attributes else {
@@ -238,6 +387,9 @@ impl FlowSession {
         for rule in announced {
             if !self.takes(rule.is_v6()) {
                 continue;
+            }
+            if let Some((_, stale)) = &mut self.restarted[usize::from(rule.is_v6())] {
+                stale.remove(&rule);
             }
             let Some(attrs) = attrs.clone() else {
                 self.forget(&rule);
@@ -325,7 +477,9 @@ impl FlowSession {
 
 impl Drop for FlowSession {
     fn drop(&mut self) {
-        self.table.release_all(&self.protocol);
+        for rule in self.learned.keys() {
+            self.table.withdraw(rule, &self.protocol);
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -11,26 +11,30 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use iris_types::{
     AddrFamily, FlowRule, InterfaceInfo, NetAddr, Nexthop, RouteDest, Sid, SidAction,
 };
-use netlink_packet_route::address::{AddressAttribute, AddressHeaderFlag};
-use netlink_packet_route::link::{InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlag, LinkInfo};
-use netlink_packet_route::route::{
-    MplsLabel, RouteAddress, RouteAttribute, RouteFlag, RouteHeader, RouteLwEnCapType, RouteLwTunnelEncap,
-    RouteMessage, RouteMplsIpTunnel, RouteNextHop, RouteNextHopFlag, RouteProtocol, RouteScope,
-    RouteType, RouteVia,
+use netlink_packet_route::address::{AddressAttribute, AddressHeaderFlags};
+use netlink_packet_route::link::{
+    InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlags, LinkInfo, MacVlanMode,
 };
-use netlink_packet_core::NetlinkPayload;
+use netlink_packet_route::route::{
+    MplsLabel, RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteLwEnCapType, RouteLwTunnelEncap,
+    RouteMessage, RouteMplsIpTunnel, RouteNextHop, RouteNextHopFlags, RouteProtocol, RouteScope,
+    RouteSeg6IpTunnel, RouteType, RouteVia, Seg6Header, Seg6Mode,
+};
+use netlink_packet_core::{DefaultNla, NetlinkPayload};
 use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
-use netlink_packet_utils::nla::{DefaultNla, Nla};
 use netlink_sys::{AsyncSocket, SocketAddr as NetlinkSocketAddr};
 use rtnetlink::constants::{
     RTMGRP_IPV4_IFADDR, RTMGRP_IPV4_ROUTE, RTMGRP_IPV6_IFADDR, RTMGRP_IPV6_ROUTE, RTMGRP_LINK,
     RTMGRP_NEIGH,
 };
-use rtnetlink::{Handle, IpVersion, new_connection};
+use rtnetlink::{Handle, IpVersion, LinkMacVlan, LinkUnspec, new_connection};
 use tracing::{debug, info, warn};
 
-use crate::bridge::{self, Ethernet, FdbEntry, NeighborEntry};
+use crate::bridge::{
+    self, BridgeFilter, Ethernet, FdbEntry, LabelPorts, MdbEntry, NeighborEntry,
+};
+use crate::rtnl;
 use crate::stand_ins::StandIns;
 use crate::{
     FlowFilter, KernelBackend, KernelRoute, MARKS, MplsRoute, RTPROT_IRIS, Steering, SysError, VirtualLink,
@@ -47,6 +51,7 @@ pub struct LinuxNetlinkBackend {
     links_lock: tokio::sync::Mutex<()>,
     ifindex_cache: RwLock<HashMap<String, u32>>,
     stand_ins: StandIns,
+    label_filters: Arc<Mutex<rtnl::LabelFilters>>,
 }
 
 fn is_transient_netlink_err(err: &str) -> bool {
@@ -73,6 +78,7 @@ impl LinuxNetlinkBackend {
             links_lock: tokio::sync::Mutex::new(()),
             ifindex_cache: RwLock::new(HashMap::new()),
             stand_ins: StandIns::new(connect()?),
+            label_filters: Arc::default(),
         })
     }
 
@@ -83,7 +89,7 @@ impl LinuxNetlinkBackend {
             .links
             .link()
             .get()
-            .match_name(name.to_string())
+            .match_name(name)
             .execute();
         if let Some(link) = links
             .try_next()
@@ -138,8 +144,8 @@ impl LinuxNetlinkBackend {
             .map_err(|e| SysError::Netlink(e.to_string()))?
         {
             let index = link.header.index;
-            let up = link.header.flags.contains(&LinkFlag::Up);
-            let carrier = link.header.flags.contains(&LinkFlag::LowerUp);
+            let up = link.header.flags.contains(LinkFlags::Up);
+            let carrier = link.header.flags.contains(LinkFlags::LowerUp);
             let mut name = format!("if{index}");
             let mut mtu = 1500;
             let mut mac = None;
@@ -181,8 +187,8 @@ impl LinuxNetlinkBackend {
                     addrs: Vec::new(),
                     peer_addrs: Vec::new(),
                     own_addrs: Vec::new(),
-                    point_to_point: link.header.flags.contains(&LinkFlag::Pointopoint),
-                    loopback: link.header.flags.contains(&LinkFlag::Loopback),
+                    point_to_point: link.header.flags.contains(LinkFlags::Pointopoint),
+                    loopback: link.header.flags.contains(LinkFlags::Loopback),
                     mac,
                     vrf: None,
                     vrf_table,
@@ -252,13 +258,13 @@ impl LinuxNetlinkBackend {
         table_id: u32,
     ) -> Result<Vec<KernelRoute>, SysError> {
         let ifnames = self.ifindex_name_map_locked().await?;
-        let ip_ver = match family {
-            AddrFamily::Ipv4 => IpVersion::V4,
-            AddrFamily::Ipv6 => IpVersion::V6,
+        let wanted = match family {
+            AddrFamily::Ipv4 => AddressFamily::Inet,
+            AddrFamily::Ipv6 => AddressFamily::Inet6,
         };
 
         let mut routes = Vec::new();
-        let mut stream = self.handle.route().get(ip_ver).execute();
+        let mut stream = self.handle.route().get(every_route(wanted)).execute();
         while let Some(msg) = stream
             .try_next()
             .await
@@ -308,7 +314,7 @@ impl LinuxNetlinkBackend {
                     }
                 }
                 if hop.onlink {
-                    msg.header.flags.push(RouteFlag::Onlink);
+                    msg.header.flags |= RouteFlags::Onlink;
                 }
                 push_hop(&mut msg.attributes, hop, family)?;
                 if let Some(interface) = &hop.interface {
@@ -323,7 +329,7 @@ impl LinuxNetlinkBackend {
                     let mut to = RouteNextHop::default();
                     to.hops = hop.weight.saturating_sub(1);
                     if hop.onlink {
-                        to.flags.push(RouteNextHopFlag::Onlink);
+                        to.flags |= RouteNextHopFlags::Onlink;
                     }
                     if let Some(interface) = &hop.interface {
                         to.interface_index = self.resolve_ifindex(interface).await?;
@@ -348,15 +354,10 @@ impl LinuxNetlinkBackend {
         raise_sysctl(&link.parent, "arp_announce", 2);
 
         // In bridge mode, the parent still gets packets that come from the same virtual MAC.
-        let mut req = self.links.link().add().macvlan(
-            link.name.clone(),
-            link.parent_index,
-            MACVLAN_MODE_BRIDGE,
-        );
-        let msg = req.message_mut();
-        msg.header.flags.clear(); // Not up yet
-        msg.attributes.push(LinkAttribute::Address(link.mac.to_vec()));
-        req.execute().await.map_err(failed)?;
+        let new = LinkMacVlan::new(&link.name, link.parent_index, MacVlanMode::Bridge)
+            .address(link.mac.to_vec())
+            .build(); // Not up yet
+        self.links.link().add(new).execute().await.map_err(failed)?;
 
         for (family, key, value) in [
             ("ipv4", "arp_ignore", 1),
@@ -373,8 +374,7 @@ impl LinuxNetlinkBackend {
         let index = self.resolve_ifindex(&link.name).await?;
         self.links
             .link()
-            .set(index)
-            .up()
+            .change(LinkUnspec::new_with_index(index).up().build())
             .execute()
             .await
             .map_err(failed)?;
@@ -386,7 +386,7 @@ impl LinuxNetlinkBackend {
             let mut req = self.links.address().add(index, ip, prefix_len);
             if ip.is_ipv6() {
                 // The address may be in use by the router that is being replaced.
-                req.message_mut().header.flags.push(AddressHeaderFlag::Nodad);
+                req.message_mut().header.flags |= AddressHeaderFlags::Nodad;
             }
             req.execute().await.map_err(failed)?;
         }
@@ -498,7 +498,7 @@ impl KernelBackend for LinuxNetlinkBackend {
             "installing route via netlink"
         );
 
-        let mut req = self.handle.route().add().replace();
+        let mut req = self.handle.route().add(new_route()).replace();
         let msg = req.message_mut();
         msg.header.protocol = RouteProtocol::from(route.protocol);
         msg.attributes.push(RouteAttribute::Table(route.table_id));
@@ -566,9 +566,8 @@ impl KernelBackend for LinuxNetlinkBackend {
     async fn list_mpls_routes(&self) -> Result<Vec<MplsRoute>, SysError> {
         let _guard = self.dump_lock.lock().await;
         let ifnames = self.ifindex_name_map_locked().await?;
-        let mut req = self.handle.route().get(IpVersion::V4);
-        req.message_mut().header.address_family = AddressFamily::Mpls;
-        let mut stream = req.execute();
+        let every = every_route(AddressFamily::Mpls);
+        let mut stream = self.handle.route().get(every).execute();
         let mut routes = Vec::new();
         let failed = |e: rtnetlink::Error| SysError::Netlink(e.to_string());
         while let Some(msg) = stream.try_next().await.map_err(failed)? {
@@ -579,7 +578,7 @@ impl KernelBackend for LinuxNetlinkBackend {
 
     async fn replace_mpls_route(&self, route: &MplsRoute) -> Result<(), SysError> {
         debug!(label = route.label, hops = ?route.hops, "installing label route via netlink");
-        let mut req = self.handle.route().add().replace();
+        let mut req = self.handle.route().add(new_route()).replace();
         let msg = req.message_mut();
         msg.header.protocol = RouteProtocol::from(RTPROT_IRIS);
         push_label(msg, route.label);
@@ -631,8 +630,8 @@ impl KernelBackend for LinuxNetlinkBackend {
             NeighbourAddress, NeighbourAttribute, NeighbourState,
         };
         let _guard = self.dump_lock.lock().await;
-        let version = if ip.is_ipv4() { IpVersion::V4 } else { IpVersion::V6 };
-        let mut stream = self.handle.neighbours().get().set_family(version).execute();
+        let family = if ip.is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
+        let mut stream = self.handle.neighbours().get().set_address_family(family).execute();
         let failed = |e: rtnetlink::Error| SysError::Netlink(e.to_string());
         let mut found = None;
         while let Some(msg) = stream.try_next().await.map_err(failed)? {
@@ -647,7 +646,7 @@ impl KernelBackend for LinuxNetlinkBackend {
                 && msg.attributes.iter().any(is_it)
             {
                 found = msg.attributes.iter().find_map(|a| match a {
-                    NeighbourAttribute::LinkLocalAddress(mac) => mac.as_slice().try_into().ok(),
+                    NeighbourAttribute::LinkLayerAddress(mac) => mac.as_slice().try_into().ok(),
                     _ => None,
                 });
             }
@@ -668,9 +667,39 @@ impl KernelBackend for LinuxNetlinkBackend {
         bridge::netlink::set_neighbor(&self.handle, entry, is_there).await
     }
 
+    async fn forget_router_groups(&self) -> Result<(), SysError> {
+        let _guard = self.dump_lock.lock().await;
+        bridge::netlink::forget_router_groups(&self.handle).await
+    }
+
+    async fn set_multicast(&self, entry: &MdbEntry, is_there: bool) -> Result<(), SysError> {
+        let entry = entry.clone();
+        blocking("multicast", move || rtnl::set_mdb(&entry, is_there)).await
+    }
+
+    async fn set_router_port(&self, port: u32, gets_all: Option<bool>) -> Result<(), SysError> {
+        blocking("bridge port", move || rtnl::set_router_port(port, gets_all)).await
+    }
+
+    async fn filter_bridges(&self, owner: &str, new: &BridgeFilter) -> Result<(), SysError> {
+        let (owner, new) = (owner.to_string(), new.clone());
+        let filter = move || crate::nft::filter_bridges(&owner, &new);
+        let done = tokio::task::spawn_blocking(filter).await;
+        done.map_err(|e| SysError::Netlink(e.to_string()))?
+    }
+
+    async fn set_label_ports(&self, new: &LabelPorts) -> Result<(), SysError> {
+        let (new, filters) = (new.clone(), self.label_filters.clone());
+        let set = move || {
+            let filters = filters.lock();
+            filters.unwrap_or_else(PoisonError::into_inner).set(&new)
+        };
+        blocking("tc", set).await
+    }
+
     async fn list_sids(&self) -> Result<Vec<Ipv6Net>, SysError> {
         let _guard = self.dump_lock.lock().await;
-        let mut stream = self.handle.route().get(IpVersion::V6).execute();
+        let mut stream = self.handle.route().get(every_route(AddressFamily::Inet6)).execute();
         let mut sids = Vec::new();
         let failed = |e: rtnetlink::Error| SysError::Netlink(e.to_string());
         while let Some(msg) = stream.try_next().await.map_err(failed)? {
@@ -688,7 +717,7 @@ impl KernelBackend for LinuxNetlinkBackend {
 
     async fn replace_sid(&self, sid: &Sid, device: &str) -> Result<(), SysError> {
         debug!(%sid, device, "installing SRv6 segment via netlink");
-        let mut req = self.handle.route().add().replace();
+        let mut req = self.handle.route().add(new_route()).replace();
         let msg = req.message_mut();
         msg.header.protocol = RouteProtocol::from(RTPROT_IRIS);
         push_prefix(msg, NetAddr::from(IpNet::from(sid.prefix())));
@@ -759,7 +788,7 @@ impl KernelBackend for LinuxNetlinkBackend {
             |e: rtnetlink::Error| SysError::Netlink(format!("cannot delete {name}: {e}"));
         let found = {
             let _guard = self.links_lock.lock().await;
-            let mut links = self.links.link().get().match_name(name.into()).execute();
+            let mut links = self.links.link().get().match_name(name).execute();
             links.try_next().await
         };
         let index = match found {
@@ -778,13 +807,70 @@ impl KernelBackend for LinuxNetlinkBackend {
         self.subscribe_groups(RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR, false)
     }
 
+    async fn send_frame(&self, port: u32, frame: &[u8]) -> Result<(), SysError> {
+        use crate::link::PacketSocket;
+        let sent = PacketSocket::open(port, PacketSocket::FRAMES, 0, &[]);
+        let sent = sent.and_then(|socket| socket.send(frame));
+        sent.map_err(|e| SysError::Netlink(format!("cannot send a frame: {e}")))
+    }
+
     fn subscribe_neighbor_events(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
-        self.subscribe_groups(RTMGRP_NEIGH | RTMGRP_LINK, false)
+        let events = self.subscribe_groups(RTMGRP_NEIGH | RTMGRP_LINK, false)?;
+        // The library does not know messages about multicast.
+        let streams = rtnl::multicast_changes().inspect_err(|e| warn!("multicast changes: {e}"));
+        Some(match streams {
+            Ok(streams) => either(events, streams),
+            Err(_) => events,
+        })
     }
 
     fn subscribe_route_events(&self) -> Option<tokio::sync::mpsc::Receiver<()>> {
         self.subscribe_groups(RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE, true)
     }
+}
+
+/// The events of both
+fn either(
+    mut a: tokio::sync::mpsc::Receiver<()>,
+    mut b: tokio::sync::mpsc::Receiver<()>,
+) -> tokio::sync::mpsc::Receiver<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                Some(()) = a.recv() => {}
+                Some(()) = b.recv() => {}
+                else => break,
+            }
+            let _ = tx.try_send(());
+        }
+    });
+    rx
+}
+
+/// Does something with a socket of its own.
+async fn blocking(
+    what: &str,
+    work: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) -> Result<(), SysError> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|e| SysError::Netlink(e.to_string()))?
+        .map_err(|e| SysError::Netlink(format!("{what}: {e}")))
+}
+
+/// What to ask the kernel for to get all routes of a family, from all tables
+fn every_route(family: AddressFamily) -> RouteMessage {
+    let mut msg = RouteMessage::default();
+    msg.header.address_family = family;
+    msg
+}
+
+fn new_route() -> RouteMessage {
+    let mut msg = RouteMessage::default();
+    msg.header.table = RouteHeader::RT_TABLE_MAIN;
+    msg.header.kind = RouteType::Unicast;
+    msg
 }
 
 fn push_prefix(msg: &mut RouteMessage, prefix: NetAddr) {
@@ -860,8 +946,18 @@ fn push_hop(
             (RouteLwEnCapType::Mpls, RouteLwTunnelEncap::Mpls(labels))
         }
         ([], segments) => {
-            let segments = DefaultNla::new(SEG6_IPTUNNEL_SRH, seg6_encap(segments));
-            (RouteLwEnCapType::Seg6, RouteLwTunnelEncap::Other(segments))
+            let mut header = Seg6Header::default();
+            header.mode = match hop.inserted {
+                true => Seg6Mode::Inline,
+                false => Seg6Mode::Encap,
+            };
+            header.segments = segments.to_vec();
+            if hop.inserted {
+                // The kernel writes the destination of the packet here.
+                header.segments.push(Ipv6Addr::UNSPECIFIED);
+            }
+            let header = RouteSeg6IpTunnel::Seg6(header);
+            (RouteLwEnCapType::Seg6, RouteLwTunnelEncap::Seg6(header))
         }
         _ => {
             return Err(SysError::UnsupportedDest(
@@ -874,23 +970,10 @@ fn push_hop(
     Ok(())
 }
 
-const SEG6_IPTUNNEL_SRH: u16 = 1;
-const SEG6_IPTUN_MODE_ENCAP: u32 = 1;
-
-/// `struct seg6_iptunnel_encap`: the mode, then the segment routing header (RFC 8754).
-fn seg6_encap(segments: &[Ipv6Addr]) -> Vec<u8> {
-    let last = segments.len() as u8 - 1;
-    let mut out = SEG6_IPTUN_MODE_ENCAP.to_ne_bytes().to_vec();
-    out.extend([0, segments.len() as u8 * 2, 4, last, last, 0, 0, 0]);
-    for segment in segments.iter().rev() {
-        out.extend(segment.octets());
-    }
-    out
-}
-
 /// The attributes of `seg6local`, which are the instruction for a segment.
 fn seg6_local(sid: &Sid) -> Result<Vec<RouteLwTunnelEncap>, SysError> {
     const ACTION: u16 = 1;
+    const SRH: u16 = 2;
     const TABLE: u16 = 3;
     const NH4: u16 = 4;
     const NH6: u16 = 5;
@@ -910,25 +993,39 @@ fn seg6_local(sid: &Sid) -> Result<Vec<RouteLwTunnelEncap>, SysError> {
         SidAction::EndDt6(t) => (7, Some((TABLE, table(t)))),
         SidAction::EndDt4(t) => (8, Some((VRFTABLE, table(t)))),
         SidAction::EndDt46(t) => (16, Some((VRFTABLE, table(t)))),
+        SidAction::EndB6(segments) => (10, Some((SRH, routing_header(segments)))),
     };
-    let flavors = sid.next.map(|structure| {
-        // The operation as a bit, and the lengths of the block and of what follows
+    let nested = |parts: &[(u16, &[u8])]| {
         let mut out = Vec::new();
-        for (kind, value) in [
-            (1_u16, &(1_u32 << 4).to_ne_bytes()[..]),
-            (2, &[structure.block]),
-            (3, &[structure.own()]),
-        ] {
+        for (kind, value) in parts {
             out.extend((value.len() as u16 + 4).to_ne_bytes());
             out.extend(kind.to_ne_bytes());
-            out.extend(value);
+            out.extend(*value);
             out.resize(out.len().next_multiple_of(4), 0);
         }
         (FLAVORS | NLA_F_NESTED, out)
-    });
+    };
+    // The operation as a bit, and the lengths of the block and of what follows
+    let flavors = match sid.next {
+        Some(structure) => Some(nested(&[
+            (1, &(1_u32 << 4).to_ne_bytes()),
+            (2, &[structure.block]),
+            (3, &[structure.own()]),
+        ])),
+        None if sid.psp => Some(nested(&[(1, &(1_u32 << 1).to_ne_bytes())])),
+        None => None,
+    };
     let all = [Some((ACTION, number.to_ne_bytes().to_vec())), argument, flavors];
     let all = all.into_iter().flatten();
     Ok(all.map(|(k, v)| RouteLwTunnelEncap::Other(DefaultNla::new(k, v))).collect())
+}
+
+/// A segment routing header with these segments, all still to be visited (RFC 8754 2)
+fn routing_header(segments: &[Ipv6Addr]) -> Vec<u8> {
+    let last = segments.len().saturating_sub(1) as u8;
+    let mut out = vec![0, segments.len() as u8 * 2, 4, last, last, 0, 0, 0];
+    out.extend(segments.iter().rev().flat_map(Ipv6Addr::octets));
+    out
 }
 
 /// Whether a route is an SRv6 segment of this host, and leads nowhere.
@@ -940,8 +1037,6 @@ fn is_sid(msg: &RouteMessage) -> bool {
 /// Reads one next hop, without its interface.
 fn parse_hop(attributes: &[RouteAttribute]) -> Nexthop {
     let mut hop = Nexthop::default();
-    let mut kind = RouteLwEnCapType::None;
-    let mut encap: &[RouteLwTunnelEncap] = &[];
     for attribute in attributes {
         match attribute {
             RouteAttribute::Gateway(RouteAddress::Inet(gw))
@@ -951,23 +1046,22 @@ fn parse_hop(attributes: &[RouteAttribute]) -> Nexthop {
             RouteAttribute::NewDestination(labels) => {
                 hop.labels = labels.iter().map(|l| l.label).collect();
             }
-            RouteAttribute::EncapType(k) => kind = *k,
-            RouteAttribute::Encap(e) => encap = e,
-            _ => {}
-        }
-    }
-    // Both kinds of tunnel have what matters in their first attribute.
-    if let Some(attribute) = encap.iter().find(|a| a.kind() == 1) {
-        let mut value = vec![0; attribute.value_len()];
-        attribute.emit_value(&mut value);
-        match kind {
-            RouteLwEnCapType::Mpls => {
-                let labels = value.as_chunks().0.iter();
-                hop.labels = labels.map(|l| u32::from_be_bytes(*l) >> 12).collect();
-            }
-            RouteLwEnCapType::Seg6 => {
-                let segments = value.get(12..).unwrap_or_default().as_chunks::<16>().0;
-                hop.segments = segments.iter().rev().map(|s| (*s).into()).collect();
+            RouteAttribute::Encap(encap) => {
+                for part in encap {
+                    match part {
+                        RouteLwTunnelEncap::Mpls(RouteMplsIpTunnel::Destination(labels)) => {
+                            hop.labels = labels.iter().map(|l| l.label).collect();
+                        }
+                        RouteLwTunnelEncap::Seg6(RouteSeg6IpTunnel::Seg6(header)) => {
+                            hop.segments = header.segments.clone();
+                            hop.inserted = header.mode == Seg6Mode::Inline;
+                            if hop.inserted {
+                                hop.segments.pop_if(|last| last.is_unspecified());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -985,7 +1079,7 @@ fn parse_hops(msg: &RouteMessage, ifnames: &HashMap<u32, String>) -> Vec<Nexthop
                 let hops = hops.iter().map(|h| Nexthop {
                     interface: ifnames.get(&h.interface_index).cloned(),
                     weight: h.hops.saturating_add(1),
-                    onlink: h.flags.contains(&RouteNextHopFlag::Onlink),
+                    onlink: h.flags.contains(RouteNextHopFlags::Onlink),
                     ..parse_hop(&h.attributes)
                 });
                 return hops.collect();
@@ -995,7 +1089,7 @@ fn parse_hops(msg: &RouteMessage, ifnames: &HashMap<u32, String>) -> Vec<Nexthop
     }
     vec![Nexthop {
         interface: index.and_then(|i| ifnames.get(&i).cloned()),
-        onlink: msg.header.flags.contains(&RouteFlag::Onlink),
+        onlink: msg.header.flags.contains(RouteFlags::Onlink),
         ..parse_hop(&msg.attributes)
     }]
 }
@@ -1016,7 +1110,6 @@ fn parse_mpls_route(msg: &RouteMessage, ifnames: &HashMap<u32, String>) -> Optio
 }
 
 const NLA_F_NESTED: u16 = 0x8000;
-const MACVLAN_MODE_BRIDGE: u32 = 4;
 const ENODEV: i32 = 19;
 
 /// Before those of VRFs (1000)
@@ -1164,4 +1257,32 @@ fn parse_route_message(
         metric,
         pref_src,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segments_of_routes() {
+        for inserted in [true, false] {
+            let hop = Nexthop {
+                segments: vec!["fc00:3::1".parse().unwrap(), "fc00:4::1".parse().unwrap()],
+                inserted,
+                ..Nexthop::default()
+            };
+            let mut attributes = Vec::new();
+            push_hop(&mut attributes, &hop, AddressFamily::Inet6).unwrap();
+            let sent = attributes.iter().find_map(|a| match a {
+                RouteAttribute::Encap(encap) => encap.first(),
+                _ => None,
+            });
+            let Some(RouteLwTunnelEncap::Seg6(RouteSeg6IpTunnel::Seg6(header))) = sent else {
+                panic!("no segments: {attributes:?}");
+            };
+            // With `inline`, the kernel needs a place for the destination of the packet.
+            assert_eq!(header.segments.len(), if inserted { 3 } else { 2 });
+            assert_eq!(parse_hop(&attributes), hop);
+        }
+    }
 }

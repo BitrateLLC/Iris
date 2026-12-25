@@ -186,6 +186,7 @@ async fn rfc9136_vpns_over_vxlan() {
         index,
         name: name.into(),
         up: true,
+        has_carrier: true,
         mac: Some([2, 0, 0, 0, 0, index as u8]),
         controller,
         kind,
@@ -194,6 +195,7 @@ async fn rfc9136_vpns_over_vxlan() {
         vni: 900,
         local: "10.0.0.1".parse().ok(),
         learns: false,
+        port: 4789,
     };
     let d = IrisDaemon::new("10.0.0.1".parse().unwrap(), kernel.clone());
     let main = d.create_table("master4", AddrFamily::Ipv4).await.unwrap();

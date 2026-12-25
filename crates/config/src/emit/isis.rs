@@ -62,6 +62,10 @@ pub(super) fn isis(w: &mut Writer, c: &IsisSettings) {
     w.opt("lsp-size", c.lsp_size, 1492);
     te::list(w, "leak", &c.leak);
     w.some("traffic-engineering", c.traffic_engineering);
+    w.flag("fast-reroute", c.fast_reroute);
+    te::algorithms(w, &c.algorithms);
+    te::segment_routing(w, c.segment_routing.as_ref());
+    te::locators(w, &c.locators);
     spf_delay(w, c.spf_delay);
     for i in &c.interfaces {
         w.block(&format!("interface {}", word(&i.pattern)), |w| {

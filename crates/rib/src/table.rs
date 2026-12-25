@@ -24,7 +24,7 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tracing::{debug, trace, warn};
 
 use crate::best_path::{is_ecmp_equal, sort_prefix_routes};
-use crate::hostcache::{HostCache, HostEntry};
+use crate::hostcache::{HostCache, HostEntry, resolve_tunnel};
 use crate::intern::AttrInterner;
 use crate::trie::PrefixTrie;
 
@@ -97,7 +97,8 @@ pub struct ChannelConfig {
     pub tunnels: bool,
 }
 
-/// The MPLS labels that lead over some next hops of a route: its gateway, and what to push.
+/// The MPLS labels that lead over some next hops of a route: its gateway, and what to push. That
+/// is nothing if the tunnel ends at the gateway.
 pub type Tunnel = Vec<(Nexthop, Vec<u32>)>;
 
 /// Which labels lead to which destinations, as learned by LDP. Only those who forward packets
@@ -111,15 +112,21 @@ impl Tunnels {
         if !hop.segments.is_empty() {
             return;
         }
-        let Some(tunnel) = self.0.get(prefix) else {
-            return;
-        };
+        if let Some(labels) = self.labels(prefix, hop) {
+            hop.labels.clone_from(labels);
+        }
+    }
+
+    fn labels(&self, prefix: &NetAddr, hop: &Nexthop) -> Option<&Vec<u32>> {
         let same = |(h, _): &&(Nexthop, Vec<u32>)| {
             h.gateway == hop.gateway && h.interface == hop.interface && h.labels == hop.labels
         };
-        if let Some((_, labels)) = tunnel.iter().find(same) {
-            hop.labels.clone_from(labels);
-        }
+        self.0.get(prefix)?.iter().find(same).map(|(_, labels)| labels)
+    }
+
+    /// Whether the gateway itself is the end of the tunnel, so that no label is needed
+    pub(crate) fn ends_at(&self, prefix: &NetAddr, hop: &Nexthop) -> bool {
+        self.labels(prefix, hop).is_some_and(Vec::is_empty)
     }
 
     fn applied(&self, mut route: RouteEntry, interner: &AttrInterner) -> RouteEntry {
@@ -570,6 +577,19 @@ impl RoutingTableHandle {
             .map_err(|_| RibError::TableClosed(self.name.clone()))
     }
 
+    /// The way to another router for what goes there in a tunnel, which may begin with the label
+    /// of a BGP route. The label 3 stands for a tunnel that ends at the next router.
+    pub async fn resolve_tunnel(&self, target: IpAddr) -> Result<HostEntry, RibError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(TableCmd::ResolveTunnel { target, reply_tx })
+            .await
+            .map_err(|_| RibError::TableClosed(self.name.clone()))?;
+        reply_rx
+            .await
+            .map_err(|_| RibError::TableClosed(self.name.clone()))
+    }
+
     /// Sets the labels for the next hops to `prefix`; an empty list removes them.
     pub async fn set_tunnel(&self, prefix: NetAddr, tunnel: Tunnel) -> Result<(), RibError> {
         self.cmd_tx
@@ -670,6 +690,10 @@ enum TableCmd {
     LookupLpm {
         ip: IpAddr,
         reply_tx: oneshot::Sender<Option<RouteEntry>>,
+    },
+    ResolveTunnel {
+        target: IpAddr,
+        reply_tx: oneshot::Sender<HostEntry>,
     },
     ResolveNexthop {
         target: IpAddr,
@@ -938,6 +962,14 @@ impl RoutingTableActor {
                 }
                 TableCmd::LookupLpm { ip, reply_tx } => {
                     let _ = reply_tx.send(self.handle_lpm(ip));
+                }
+                TableCmd::ResolveTunnel { target, reply_tx } => {
+                    let _ = reply_tx.send(resolve_tunnel(
+                        target,
+                        &self.trie,
+                        |list| best_valid_route(list),
+                        &self.tunnels,
+                    ));
                 }
                 TableCmd::ResolveNexthop { target, reply_tx } => {
                     // RIB-2: Enforce address-family match so IPv6 targets never match IPv4 default routes
@@ -1974,8 +2006,12 @@ mod tests {
         assert_eq!(next(&mut kernel).await, [vec![], vec![100]]);
         let host = table.resolve_nexthop("192.0.2.1".parse().unwrap()).await.unwrap();
         assert!(matches!(&host.dest, RouteDest::Unicast(hops) if hops[1].labels == [100]));
-        table.set_tunnel(prefix, Vec::new()).await.unwrap();
+        let tunnel = vec![(via("10.0.0.2"), vec![])];
+        table.set_tunnel(prefix, tunnel).await.unwrap();
         assert_eq!(next(&mut kernel).await, [[0; 0], [0; 0]]);
+        let host = table.resolve_tunnel("192.0.2.1".parse().unwrap()).await.unwrap();
+        assert!(matches!(&host.dest, RouteDest::Unicast(hops) if hops[1].labels == [3]));
+        table.set_tunnel(prefix, Vec::new()).await.unwrap();
 
         assert_eq!(next(&mut other).await, [[0; 0], [0; 0]]);
         let mut more = Vec::new();

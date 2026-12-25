@@ -39,8 +39,7 @@ use iris_rpki::{RpkiConfig, RpkiProtocol};
 use iris_static::{StaticProtocol, StaticRouteSpec};
 use iris_sys::memory::MemoryKernelBackend;
 use iris_sys::{KernelBackend, MplsRoute};
-use iris_types::te::AlgorithmDefinition;
-use iris_types::{BgpsecConfig, DampingConfig, NetAddr, RouterKeyRecord, Vrf};
+use iris_types::{AspaRecord, BgpsecConfig, DampingConfig, NetAddr, RouterKeyRecord, Vrf};
 use iris_vrrp::{VrrpConfig, VrrpProtocol};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
@@ -933,16 +932,6 @@ fn ospf_area(area: &OspfAreaConfig) -> iris_ospf::AreaConfig {
     }
 }
 
-fn algorithms(all: &[(u8, Option<AlgorithmDefinition>)]) -> Vec<iris_ospf::AlgorithmConfig> {
-    let all = all
-        .iter()
-        .map(|(number, definition)| iris_ospf::AlgorithmConfig {
-            number: *number,
-            definition: definition.clone(),
-        });
-    all.collect()
-}
-
 fn ospf_settings(o: &OspfProtoConfig) -> iris_ospf::Settings {
     iris_ospf::Settings {
         version: match (o.version, o.family) {
@@ -955,30 +944,9 @@ fn ospf_settings(o: &OspfProtoConfig) -> iris_ospf::Settings {
         stub_router: o.stub_router,
         fast_reroute: o.fast_reroute,
         exports: o.export_filter.is_some(),
-        algorithms: algorithms(&o.algorithms),
+        algorithms: o.algorithms.clone(),
         traffic_engineering: o.traffic_engineering,
-        segment_routing: o.segment_routing.as_ref().map(|sr| {
-            let sids = sr.prefix_sids.iter();
-            iris_ospf::SegmentRouting {
-                global_block: sr.global_block.0..=sr.global_block.1,
-                prefix_sids: sids
-                    .map(
-                        |&(prefix, index, algorithm, last_hop)| iris_ospf::PrefixSid {
-                            algorithm,
-                            prefix: prefix.into(),
-                            index,
-                            last_hop: match last_hop {
-                                iris_config::SrLastHop::Pop => iris_ospf::LastHop::Pop,
-                                iris_config::SrLastHop::Keep => iris_ospf::LastHop::Keep,
-                                iris_config::SrLastHop::ExplicitNull => {
-                                    iris_ospf::LastHop::ExplicitNull
-                                }
-                            },
-                        },
-                    )
-                    .collect(),
-            }
-        }),
+        segment_routing: o.segment_routing.clone(),
     }
 }
 
@@ -1154,6 +1122,8 @@ async fn build_protocol_anywhere(
                 peer_range: b.peer_range.as_deref().map(NetAddr::from_str).transpose()?,
                 labeled: b.labeled,
                 secondary_labeled: b.secondary_labeled,
+                segment_routing: b.segment_routing.clone(),
+                vpn_next_hop_self: b.vpn_next_hop_self,
                 srv6: b.srv6,
                 srv6_sid: b.srv6_sid.clone(),
                 secondary_srv6_sid: b.secondary_srv6_sid.clone(),
@@ -1264,6 +1234,13 @@ async fn build_protocol_anywhere(
                 let (id, key) = read_key(file, router_key::read_public)?;
                 static_keys.push(RouterKeyRecord { asn: *asn, id, key });
             }
+            let static_aspas = r
+                .static_aspas
+                .iter()
+                .map(|(customer, providers)| AspaRecord {
+                    customer: *customer,
+                    providers: providers.iter().copied().collect(),
+                });
             let ssh = r.ssh.as_ref().map(|ssh| iris_rpki::Ssh {
                 user: ssh.user.clone(),
                 private_key: ssh.private_key.clone().into(),
@@ -1288,6 +1265,7 @@ async fn build_protocol_anywhere(
                 ignore_max_length: r.ignore_max_length,
                 roa_tables: r.roa_tables.clone(),
                 static_roas,
+                static_aspas: static_aspas.collect(),
                 static_keys,
             })))
         }

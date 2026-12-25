@@ -104,6 +104,12 @@ impl FlowTable {
         }
     }
 
+    pub fn is_feasible(&self, rule: &FlowRule, protocol: &str) -> bool {
+        let rules = self.lock();
+        let mut list = rules.get(rule).into_iter().flatten();
+        list.any(|c| c.is_feasible && c.route.source.proto_name == protocol)
+    }
+
     /// Changes whether a rule may be used.
     pub fn set_feasible(&self, rule: &FlowRule, protocol: &str, is_feasible: bool) {
         let route = {

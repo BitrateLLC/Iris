@@ -8,8 +8,9 @@ use iris_rib::{RoutingTableHandle, TableChangeEvent};
 use iris_types::{Nexthop, RouteDest};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::time::Instant;
 
-use crate::ProtocolContext;
+use crate::{IMPLICIT_NULL, ProtocolContext, TableRegistry};
 
 /// How long to wait for more changes
 const SETTLE: Duration = Duration::from_millis(100);
@@ -31,8 +32,8 @@ struct Unicast {
 }
 
 impl Unicast {
-    async fn open(ctx: &ProtocolContext, name: &str) -> Option<Self> {
-        let table = ctx.tables.get(name).await?;
+    async fn open(tables: &TableRegistry, name: &str) -> Option<Self> {
+        let table = tables.get(name).await?;
         Some(Self {
             changes: table.subscribe_changes(),
             table,
@@ -44,8 +45,8 @@ pub struct NextHops {
     /// For IPv4 and IPv6
     tables: [Option<Unicast>; 2],
     known: BTreeMap<IpAddr, Option<Way>>,
-    /// Something has changed since the last time that somebody looked.
-    is_stale: bool,
+    /// When to look at them again, because something has changed
+    due: Option<Instant>,
 }
 
 async fn next_change(unicast: &mut Option<Unicast>) {
@@ -60,9 +61,13 @@ async fn next_change(unicast: &mut Option<Unicast>) {
 impl NextHops {
     /// Looks them up in the main tables.
     pub async fn open(ctx: &ProtocolContext) -> Self {
+        Self::of_main(&ctx.tables).await
+    }
+
+    pub(crate) async fn of_main(registry: &TableRegistry) -> Self {
         let mut tables = [None, None];
         for (i, name) in ["master4", "master6"].into_iter().enumerate() {
-            tables[i] = Unicast::open(ctx, name).await;
+            tables[i] = Unicast::open(registry, name).await;
         }
         Self::new(tables)
     }
@@ -70,7 +75,7 @@ impl NextHops {
     /// Looks them up in a table, which only has routes for one IP version.
     pub async fn of_table(ctx: &ProtocolContext, name: &str, is_v6: bool) -> Self {
         let mut tables = [None, None];
-        tables[usize::from(is_v6)] = Unicast::open(ctx, name).await;
+        tables[usize::from(is_v6)] = Unicast::open(&ctx.tables, name).await;
         Self::new(tables)
     }
 
@@ -78,13 +83,13 @@ impl NextHops {
         Self {
             tables,
             known: BTreeMap::new(),
-            is_stale: false,
+            due: None,
         }
     }
 
     async fn look_up(&self, router: IpAddr) -> Option<Way> {
         let table = &self.tables[usize::from(router.is_ipv6())].as_ref()?.table;
-        let found = table.resolve_nexthop(router).await.ok()?;
+        let found = table.resolve_tunnel(router).await.ok()?;
         let RouteDest::Unicast(mut hops) = found.dest else {
             return None;
         };
@@ -94,6 +99,7 @@ impl NextHops {
             hop.onlink = hop.gateway.is_some() && hop.interface.is_some();
             let is_direct = hop.gateway.is_none_or(|gateway| gateway == router);
             is_tunnel &= is_direct || !hop.labels.is_empty();
+            hop.labels.retain(|l| *l != IMPLICIT_NULL);
         }
         (!hops.is_empty()).then(|| Way {
             hops,
@@ -113,16 +119,19 @@ impl NextHops {
 
     /// Waits until some way may have changed.
     pub async fn changed(&mut self) {
-        if !self.is_stale {
+        let due = if let Some(due) = self.due {
+            due
+        } else {
             let [v4, v6] = &mut self.tables;
             tokio::select! {
                 () = next_change(v4) => {}
                 () = next_change(v6) => {}
             }
-            // The caller may give up during the pause.
-            self.is_stale = true;
-        }
-        tokio::time::sleep(SETTLE).await;
+            // The caller may give up during the pause and come back. The pause must not begin
+            // again then, or it never ends for somebody who is busy.
+            *self.due.insert(Instant::now() + SETTLE)
+        };
+        tokio::time::sleep_until(due).await;
         for unicast in self.tables.iter_mut().flatten() {
             while !matches!(
                 unicast.changes.try_recv(),
@@ -133,7 +142,7 @@ impl NextHops {
 
     /// Looks at all ways again and returns the routers whose way has changed.
     pub async fn refresh(&mut self) -> BTreeSet<IpAddr> {
-        self.is_stale = false;
+        self.due = None;
         let mut changed = BTreeSet::new();
         for (router, old) in std::mem::take(&mut self.known) {
             let new = self.look_up(router).await;
@@ -148,5 +157,37 @@ impl NextHops {
     /// Forgets those that nobody needs any more.
     pub fn retain(&mut self, is_needed: impl Fn(IpAddr) -> bool) {
         self.known.retain(|router, _| is_needed(*router));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use iris_types::AddrFamily;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn changes_are_seen_by_those_who_are_busy() {
+        let table = iris_rib::spawn_routing_table("t", AddrFamily::Ipv4, Arc::default());
+        let changes = table.subscribe_changes();
+        let unicast = Unicast {
+            table: table.clone(),
+            changes,
+        };
+        let mut next_hops = NextHops::new([Some(unicast), None]);
+        let hop = Nexthop::via("10.0.0.2".parse().unwrap());
+        let tunnel = vec![(hop, vec![100])];
+        let prefix = "192.0.2.1/32".parse().unwrap();
+        table.set_tunnel(prefix, tunnel).await.unwrap();
+        // Something else happens all the time, more often than the pause is long.
+        for _ in 0..50 {
+            tokio::select! {
+                () = next_hops.changed() => return,
+                () = tokio::time::sleep(SETTLE / 5) => {}
+            }
+        }
+        panic!("the change is never seen");
     }
 }

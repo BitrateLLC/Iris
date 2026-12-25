@@ -35,7 +35,7 @@ bgp up {
     rr-cluster-id 1.2.3.4; enforce-first-as; allow-local-as 2; graceful-restart off;
     graceful-restart-time 60; graceful-shutdown; honor-graceful-shutdown; honor-blackhole; bfd; rpki-reload;
     damping { suppress 5000; reuse 700; half-life 10m; max-suppress-time 40m; monitor-only; }
-    extended-next-hop; password "s3 \"cret"; extended-messages; link-state; flowspec unchecked; aigp originate; prefer-older; srv6;
+    extended-next-hop; vpn ipv6 next-hop-self; segment-routing { global-block 900000-900999; prefix-sid 2001:db8::9/128 index 9 no-php; } password "s3 \"cret"; extended-messages; link-state; flowspec unchecked; aigp originate; prefer-older; srv6;
     allow-as-sets; previous-as 65009; send-hold-time 5m; label "a=b"; label "c \" d";
     ipv4 {
         srv6-sid fc00::46; preference 120; next-hop-self; next-hop-keep; igp-table cust4; add-paths both;
@@ -869,9 +869,11 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
     let text = "router-id 10.0.0.1;\n\nl3vpn red {\n    vrf red;\n    rd 65001:1;\n    \
                 target 65001:1;\n    vxlan vx10;\n    ipv4 {\n        table red4;\n        \
                     export all;\n    }\n}\n\nevpn e {\n    as 65001;\n    interface vx*;\n    \
-                advertise-gateway;\n    vni 100 {\n        rd 10.0.0.1:7;\n        \
+                advertise-gateway;\n    multicast-proxy;\n    without-tunnels;\n    vni 100 {\n        rd 10.0.0.1:7;\n        \
                 import-target 65001:1 65001:2;\n        export-target 65001:1;\n        \
-                vlan 10;\n    }\n}\n";
+                vlan 10;\n    }\n    network 200 {\n        mpls m200;\n    }\n    \
+                segment bond0 {\n        esi 03:44:38:39:ff:ff:01:00:00:01;\n        \
+                single-active;\n        election preference 7;\n    }\n}\n";
     let text = text.replacen("\n\n", "\n\ntable red4 ipv4;\n\n", 1);
     assert_eq!(IrisConfig::from_text(&text).unwrap().to_text(), text);
     for (inside, problem) in [
@@ -879,6 +881,12 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
         ("vni 7;", "for vni 7"),
         ("as 1; vni 7; vni 7;", "already there"),
         ("as 1; vrf red;", "belongs to no VRF"),
+        ("as 1; network 7;", "needs `mpls"),
+        (
+            "as 1; segment a { esi 00:00:00:00:00:00:00:00:00:00; }",
+            "needs `esi",
+        ),
+        ("as 1; segment a { esi 1:2; }", "ten hexadecimal"),
         ("as 1; ipv4;", "does not exchange"),
     ] {
         let error = IrisConfig::from_text(&format!("router-id 10.0.0.1; evpn e {{ {inside} }}"));
@@ -893,7 +901,10 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
                 next-csid block 32 node 16 weight 2;\n            segments fc00:0:1:1:: \
                 fc00:0:1:2:: replace-csid block 48 node 0 function 16;\n        \
                 }\n        path other {\n            preference 50;\n            \
-                segments 16003;\n        }\n    }\n}\n";
+                segments 16003;\n        }\n    }\n    policy east {\n        \
+                color 101;\n        endpoint 10.0.0.9;\n        path {\n            \
+                pce srv6;\n            exclude 1 2;\n            include-any 3;\n        \
+                }\n    }\n}\n";
     assert_eq!(IrisConfig::from_text(text).unwrap().to_text(), text);
     for (inside, problem) in [
         (
@@ -907,7 +918,7 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
         ("policy a { color 1; endpoint ::; }", "needs a `path`"),
         (
             "policy a { color 1; endpoint ::; path; }",
-            "needs `segments",
+            "needs either `segments",
         ),
         (
             "policy a { color 1; endpoint ::; path { segments 16 ::1; } }",
@@ -957,10 +968,11 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
     }
 
     let text = "router-id 10.0.0.1;\n\nrsvp r {\n    address 10.9.0.1;\n    refresh 10;\n    \
-                hello 5;\n    interface eth0 {\n        bandwidth 800;\n    }\n    \
+                hello 5;\n    refresh-reduction off;\n    node-hello 3;\n    interface eth0 {\n        bandwidth 800;\n    }\n    \
                 interface wg*;\n    tunnel west {\n        to 10.9.0.4;\n        \
                 bandwidth 100;\n        priority 6 3;\n        \
                 path 10.0.0.2 loose 10.9.0.3;\n        exclude 1 31;\n        \
+                fast-reroute node bandwidth;\n        \
                 route 10.20.0.0/16;\n    }\n    tunnel other {\n        \
                 to 10.9.0.5;\n        pce;\n    }\n    ipv4 {\n        preference 90;\n    }\n}\n";
     assert_eq!(IrisConfig::from_text(text).unwrap().to_text(), text);
@@ -978,6 +990,10 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
         (
             "interface a; tunnel a { to 1.1.1.1; pce; path 2.2.2.2; } ipv4;",
             "not both",
+        ),
+        (
+            "interface a; tunnel a { to 1.1.1.1; fast-reroute link; } ipv4;",
+            "`node` and `bandwidth`",
         ),
         ("interface a; ipv6;", "only deals with IPv4"),
     ] {
@@ -1112,11 +1128,29 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
 
     let text = "router-id 10.0.0.1;\n\npcep p {\n    address 10.9.0.1;\n    keepalive 10;\n    \
                 server 10.9.0.9 {\n        password \"a b\";\n    }\n    server fc00::9;\n    \
-                client 10.9.0.0/16;\n}\n";
+                client 10.9.0.0/16;\n    accept-initiated;\n    initiate a {\n        \
+                client 10.9.0.1;\n        from 10.0.0.1;\n        to 10.0.0.4;\n        \
+                bandwidth 100;\n        priority 3 2;\n        exclude 1;\n        \
+                via 10.0.0.2 10.0.0.3;\n    }\n    initiate b {\n        client 10.9.0.1;\n        \
+                to fc00::4;\n        kind srv6;\n        color 7;\n        \
+                preference 200;\n    }\n}\n";
     assert_eq!(IrisConfig::from_text(text).unwrap().to_text(), text);
     for (inside, problem) in [
         ("", "needs a `server"),
         ("server ::1; server ::1;", "twice"),
+        ("client ::1/128; accept-initiated;", "is for the LSPs"),
+        (
+            "client ::1/128; initiate a { to 1.1.1.1; }",
+            "needs `client",
+        ),
+        (
+            "client ::1/128; initiate a { client ::1; to 1.1.1.1; color 1; }",
+            "are for `kind",
+        ),
+        (
+            "client ::1/128; initiate a { client ::1; to ::2; }",
+            "only has LSPs",
+        ),
         ("server ::1; ipv4;", "does not exchange"),
         ("server ::1; vrf red;", "cannot be in a VRF"),
     ] {

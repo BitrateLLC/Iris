@@ -7,6 +7,7 @@ mod adj_rib_in;
 mod damping;
 pub mod fsm;
 mod flow;
+mod kept;
 mod overlay;
 mod link_state;
 mod listener;
@@ -44,6 +45,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpSocket, TcpStream};
     use tokio::time::timeout;
 
+    mod domain;
     mod policy;
     mod secure;
     mod watching;
@@ -129,6 +131,8 @@ mod tests {
             peer_range: None,
             labeled: false,
             secondary_labeled: false,
+            segment_routing: None,
+            vpn_next_hop_self: false,
             srv6: false,
             srv6_sid: None,
             secondary_srv6_sid: None,
@@ -2076,6 +2080,7 @@ mod tests {
             address: address.parse().unwrap(),
             action: iris_types::SidAction::EndDt4(10),
             next: None,
+            psp: false,
         };
         let with = |cfg: BgpPeerConfig, own: Option<&str>| BgpPeerConfig {
             srv6: true,

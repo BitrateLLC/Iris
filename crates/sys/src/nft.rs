@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use iris_types::{FlowActions, FlowField, FlowPart, FlowPrefix, FlowRule, FlowTest};
 use netlink_sys::{Socket, SocketAddr};
 
+use crate::bridge::BridgeFilter;
 use crate::{FlowFilter, SysError};
 use crate::tcp_auth::set_option;
 
@@ -572,9 +573,13 @@ impl Batch {
     }
 
     fn rule_in(&mut self, table: &str, chain: &str, expressions: &Expressions) {
+        self.rule_for(INET, table, chain, expressions);
+    }
+
+    fn rule_for(&mut self, family: u8, table: &str, chain: &str, expressions: &Expressions) {
         let attrs = Attrs::default().text(1, table).text(2, chain);
         let attrs = attrs.nested(4, &expressions.attrs);
-        self.message(NEW_RULE, CREATE | APPEND, INET, 0, &attrs);
+        self.message(NEW_RULE, CREATE | APPEND, family, 0, &attrs);
     }
 }
 
@@ -670,6 +675,92 @@ fn commit(batch: &Batch) -> Result<(), SysError> {
 const META_IN: u32 = 4;
 const META_OUT: u32 = 5;
 const FORWARD: u32 = 2;
+
+const BRIDGE: u8 = 7;
+const LINK: u32 = 0;
+const INPUT: u32 = 1;
+/// Before what the administrator may have
+const BEFORE_OTHERS: i32 = -250;
+
+/// The rules for bridges, as those of one table for packets from other routers and one for frames
+fn bridge_rules(filter: &BridgeFilter) -> [Vec<Expressions>; 2] {
+    let packets = filter.marks.iter().map(|((router, port), mark)| {
+        let mut rule = Expressions::default();
+        let (family, offset, source) = match router {
+            IpAddr::V4(ip) => (IPV4, 12, ip.octets().to_vec()),
+            IpAddr::V6(ip) => (IPV6, 8, ip.octets().to_vec()),
+        };
+        rule.load_meta(META_FAMILY);
+        rule.compare(true, &[family]);
+        rule.load_meta(META_PROTOCOL);
+        rule.compare(true, &[UDP as u8]);
+        rule.load(NETWORK, offset, source.len() as u32);
+        rule.compare(true, &source);
+        rule.load(TRANSPORT, 2, 2);
+        rule.compare(true, &port.to_be_bytes());
+        rule.set_mark(*mark);
+        rule
+    });
+    let to_many = |rule: &mut Expressions| {
+        rule.load(LINK, 0, 1);
+        rule.mask(&[1]);
+        rule.compare(true, &[1]);
+    };
+    let blocked = filter.blocked.iter().map(|(from, to, is_all)| {
+        let mut rule = Expressions::default();
+        for (key, port) in [(META_IN, from), (META_OUT, to)] {
+            rule.load_meta(key);
+            rule.compare(true, &port.to_ne_bytes());
+        }
+        if !is_all {
+            to_many(&mut rule);
+        }
+        rule.verdict(DROP, None);
+        rule
+    });
+    let marked = filter.marked.iter().map(|(mark, port)| {
+        let mut rule = Expressions::default();
+        for (key, value) in [(META_MARK, mark), (META_OUT, port)] {
+            rule.load_meta(key);
+            rule.compare(true, &value.to_ne_bytes());
+        }
+        to_many(&mut rule);
+        rule.verdict(DROP, None);
+        rule
+    });
+    [packets.collect(), blocked.chain(marked).collect()]
+}
+
+/// Replaces what a protocol wants to be filtered in bridges. Nothing is left if it is empty.
+pub fn filter_bridges(owner: &str, filter: &BridgeFilter) -> Result<(), SysError> {
+    let name = format!("iris-{owner}");
+    let mut batch = Batch::default();
+    let table = Attrs::default().text(1, &name);
+    batch.message(BATCH_BEGIN, 0, 0, 10, &Attrs::default());
+    let tables = [(INET, INPUT), (BRIDGE, FORWARD)].into_iter();
+    for ((family, at), rules) in tables.zip(bridge_rules(filter)) {
+        batch.message(NEW_TABLE, CREATE, family, 0, &table);
+        batch.message(DELETE_TABLE, 0, family, 0, &table);
+        if rules.is_empty() {
+            continue;
+        }
+        batch.message(NEW_TABLE, CREATE, family, 0, &table);
+        let hook = Attrs::default().number(1, at);
+        let hook = hook.bytes(2, &BEFORE_OTHERS.to_be_bytes());
+        let chain = Attrs::default().text(1, &name).text(3, START);
+        let chain = chain.nested(4, &hook).text(7, "filter");
+        batch.message(NEW_CHAIN, CREATE, family, 0, &chain);
+        for rule in &rules {
+            batch.rule_for(family, &name, START, rule);
+        }
+    }
+    // The answer to the last one comes after all errors.
+    let last = Attrs::default().text(1, &format!("{name}-end"));
+    batch.message(NEW_TABLE, CREATE, INET, 0, &last);
+    batch.message(DELETE_TABLE, ACK, INET, 0, &last);
+    batch.message(BATCH_END, 0, 0, 10, &Attrs::default());
+    commit(&batch)
+}
 
 /// Logs of packets, `NFNL_SUBSYS_ULOG`
 const LOG_PACKET: u16 = 0x400;

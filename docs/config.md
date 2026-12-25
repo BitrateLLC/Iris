@@ -82,6 +82,7 @@ bgp upstream {
     # flowspec;                          # exchange rules for packets, see "Flow specifications"
     # vpn;                               # exchange routes of VPNs, see "VPNs"
     # evpn;                              # the same for Ethernet networks
+    # segment-routing { global-block 16000-23999; prefix-sid 10.0.0.1/32 index 1; }   # see "MPLS"
     # sr-policy;                         # exchange SR policies, see "Traffic engineering"
     # bgpsec;                            # exchange signed paths, see "RPKI, MRT and BMP"
     rs-client;
@@ -172,7 +173,7 @@ With `extended-next-hop`, IPv4 routes can have IPv6 next hops. If `igp-table` is
 
 `tcp-ao` is the successor of `password`, with the algorithms `aes-128-cmac`, `hmac-sha1`, `hmac-sha256`, `hmac-sha384` and `hmac-sha512`. It needs Linux 6.7 or later with `CONFIG_TCP_AO`; many distributions leave that out. `receive-id N` after the password is for neighbors that send another key number than they expect. To replace a key, give the new one as a second line on both sides, then move it to the first place on both, then remove the old one. When Iris connects, it always signs with the first key. A change of keys restarts the session.
 
-`long-lived-graceful-restart` takes `on`, `aware` (only help the neighbor) or `off`, the default, and needs `graceful-restart`. When a neighbor does not return within its restart time, its routes stay for the time it asked for, but any other route is better, and they are only passed on to neighbors that support this too. Routes with the community `NO_LLGR` (`65535:7`) are dropped.
+`long-lived-graceful-restart` takes `on`, `aware` (only help the neighbor) or `off`, the default, and needs `graceful-restart`. With `on`, Iris also asks the neighbor to keep its routes for `long-lived-stale-time`. This works for all kinds of routes in the session, those of VPNs included. When a neighbor does not return within its restart time, its routes stay for the time it asked for, but any other route is better, and they are only passed on to neighbors that support this too. Routes with the community `NO_LLGR` (`65535:7`) are dropped.
 
 In a confederation, `local as` is the member AS and `confederation` the AS of the whole. All routers of the confederation need `confederation`; set `confederation-member` towards neighbors in other member ASes. Routes from those count as internal, and LOCAL_PREF and MED are passed on to them.
 
@@ -277,7 +278,7 @@ A link can also carry a second adjacency for another area (RFC 5185), so that tr
 - With LDP, a packet can go to a router further away that has a safe path (remote LFA, RFC 7490). Set `targeted;` in the `ldp` block of all routers, so that they accept sessions for this.
 - Otherwise, only a neighbor that has a safe path of its own can help (LFA, RFC 5286).
 
-`irisctl show protocols` says how many routes have a backup. Routes with several next hops use the remaining ones. There are no backup paths through SRv6, and none in the backbone if there are virtual links. While the other routers calculate new routes, short loops are still possible (RFC 8333 is missing).
+`irisctl show protocols` says how many routes have a backup. Routes with several next hops use the remaining ones. With SRv6 segments in version 3, IPv6 packets take the same paths as with labels; the routers need an `end` segment for that, best with `psp`, and `end-x` segments for their links. Flexible algorithms have backup paths of their own. There are none in the backbone if there are virtual links. While the other routers calculate new routes, short loops are still possible (RFC 8333 is missing).
 
 An instance with interfaces in several areas, one of them area 0, is a border router and tells each area about the networks of the others. Every area must touch area 0 or have a virtual link to it, see below. All routers of an area must agree on its type:
 
@@ -373,7 +374,24 @@ isis core {
 | `spf-delay { … }` | As for OSPF |
 | `level`, `priority`, `padding off`, `authentication` | In an `interface` block. `authentication` there is only for hellos. |
 
-A router in both levels tells level 1 that it leads to everywhere else, and tells level 2 the networks of level 1. Filters can read and set `isis_metric`, `isis_level` and `isis_tag`. Iris helps neighbors that restart (RFC 5306), but its own restart interrupts the routes. BFD needs IPv4 addresses on the link.
+A router in both levels tells level 1 that it leads to everywhere else, and tells level 2 the networks of level 1. Filters can read and set `isis_metric`, `isis_level` and `isis_tag`. BFD needs IPv4 addresses on the link.
+
+Segment routing (RFC 8667, RFC 9352), flexible algorithms and fast reroute work as in OSPF, but the options are directly in the `isis` block:
+
+```
+isis core {
+    area 49.0001;
+    fast-reroute;                        # have a backup path ready for every route
+    segment-routing { prefix-sid 10.0.0.1/32 index 1; }   # an address of this router; the index must be unique
+    locator fc00:1::/48;                 # for SRv6; the segments are those of the `srv6` block
+    interface eth* { network-type ptp; }
+    interface lo { passive; }
+    ipv4;
+    ipv6;
+}
+```
+
+`flex-algorithm` is as in [Traffic engineering](#traffic-engineering). With SRv6 alone, only IPv6 has backup paths through other routers. When a neighbor restarts (RFC 5306, RFC 8706), Iris keeps its routes, and neighbors do the same during [`irisctl graceful-restart`](#restarting-iris).
 
 ## RIFT
 
@@ -652,6 +670,8 @@ Packets to 10.0.0.1 then have label 16001. External routes have no labels of the
 
 **Labeled BGP** (RFC 8277): `labeled;` in an `ipv4` or `ipv6` block exchanges routes with labels instead of plain ones. The neighbor needs the same setting. Interfaces towards such neighbors must be listed in `mpls { interfaces ...; }`. Each route has one label, and IPv6 routes need an IPv6 next hop (no 6PE).
 
+With `segment-routing { global-block 16000-23999; prefix-sid 10.0.0.1/32 index 1; }` in the `bgp` block, labeled routes also carry the index of their label (RFC 8669), so that a prefix has the same label on all routers. OSPF, IS-IS and BGP can use the same block of labels.
+
 If the kernel refuses a label route with several next hops, as Linux 6.19 does, Iris uses only the first of them.
 
 ## Traffic engineering
@@ -677,7 +697,7 @@ ospf core {
 }
 ```
 
-**Flexible algorithms** (RFC 9350) are further sets of shortest paths, for example the ones with the least delay. They need `segment-routing` or SRv6 in OSPF:
+**Flexible algorithms** (RFC 9350) are further sets of shortest paths, for example the ones with the least delay. They need `segment-routing` or SRv6 in OSPF or IS-IS:
 
 ```
 ospf core {
@@ -697,7 +717,7 @@ ospf core {
 }
 ```
 
-With OSPF version 3, `locator fc00:1::/48 algorithm 128;` does the same for SRv6. There are no backup paths for these algorithms, and they do not cross virtual links.
+With OSPF version 3, `locator fc00:1::/48 algorithm 128;` does the same for SRv6. These algorithms do not cross virtual links.
 
 **SR policies** (RFC 9256) send routes with a certain color along a path of your choice:
 
@@ -711,7 +731,8 @@ sr-policy paths {
             segments 16003 16009 weight 1;   # or SRv6 segments: fc00:2::1 fc00:9::1
         }
         path spare { preference 50; segments 16009; }   # if the other one (100) does not work
-        # binding 900;                   # packets with this label take the policy, too
+        # binding 900;                   # packets with this label take the policy, too; or an SRv6
+        #                                # segment, such as fc00:1::900, if the path has such ones
         # drop-if-invalid;               # rather drop packets than send them another way
         # headend 10.0.0.2;              # for another router: BGP sends it there
     }
@@ -739,24 +760,54 @@ rsvp tunnels {
         priority 6 3;                    # to get bandwidth, and to keep it: 0 beats 7
         path 10.0.0.2 loose 10.0.0.5;    # through these; computed by itself if left out
         exclude 1;                       # groups of links; also include-any and include-all
+        fast-reroute node bandwidth;     # also around the next router, and with enough bandwidth
         route 10.20.0.0/16;              # what goes through it, besides packets to its end
     }
     ipv4;
 }
 ```
 
-BGP routes whose next hop is the end of a tunnel take it, too. There is no fast reroute (RFC 4090); a tunnel moves once the failure is known. Tunnels only carry IPv4.
+BGP routes whose next hop is the end of a tunnel take it, too. Tunnels only carry IPv4.
+
+- With `fast-reroute;` (RFC 4090), every router on the way sets up a bypass around the next link, or with `node` around the next router if there is a way. When something fails, packets take the bypass at once, and the router at the start then looks for a better path. The routers find bypasses with what OSPF or IS-IS says about `traffic-engineering`. `bandwidth` prefers bypasses that have the bandwidth of the tunnel. One bypass serves many tunnels; a separate one for each (one-to-one backup) is not supported.
+- A failure is noticed when the interface goes down or `hello` gets no answers, so set `hello` to a low value.
+- Messages are numbered and repeated until they arrive, and after that hardly at all (RFC 2961, RFC 8370), if the neighbor supports that. `refresh-reduction off;` turns this off. `node-hello 9;` says how often to check for routers further away.
+- `irisctl show details <name>` lists tunnels, bypasses and neighbors.
 
 **PCEP** (RFC 5440) lets another router or server compute the paths, for tunnels with `pce;` instead of `path`:
 
 ```
-pcep paths {
+pcep servers {
     server 10.0.0.5 { password "secret"; }   # the first one that is there is asked
-    client 10.0.0.0/24 { password "secret"; }   # on the other side: for whom to compute paths
+    accept-initiated;                    # servers may create tunnels and policies here
+}
+sr-policy paths {
+    policy west {
+        color 100;
+        endpoint 10.0.0.9;
+        path { pce labels; exclude 1; }   # the server computes this path, too
+    }
 }
 ```
 
-A block can have either or both. Iris computes paths from what its OSPF or IS-IS knows. It only does what RFC 5440 itself says: servers cannot change paths on their own (RFC 8231).
+```
+pcep for-others {
+    client 10.0.0.0/24 { password "secret"; }   # on the server: for whom to compute paths
+    initiate north {                     # set this up at a client
+        client 10.0.0.1;
+        to 10.0.0.9;
+        kind labels;                     # or `rsvp`, `srv6`
+        color 7;
+        bandwidth 50;
+        via 10.0.0.3;
+    }
+}
+```
+
+- A block can have servers, clients or both. As a server, Iris computes paths from what its OSPF or IS-IS knows with `traffic-engineering`; paths of labels or SRv6 segments also need `segment-routing` or `locator` there.
+- Tunnels with `pce;` are handed over to the server (RFC 8231), which changes their path when the network changes. If it goes away, they stay as they are.
+- With `initiate`, a server sets up paths at its clients (RFC 8281): RSVP-TE tunnels, or SR policies (RFC 8664, RFC 9603), which have a `color` and may have a `preference`. `exclude`, `include-any`, `include-all` and `priority` are as for RSVP-TE. The client needs `accept-initiated;` and an `rsvp` or `sr-policy` block.
+- `path { pce labels; }` and `path { pce srv6; }` need a server that supports RFC 8231. This works with `pathd` of FRR 10.3 as the client of Iris.
 
 ## SRv6
 
@@ -765,7 +816,7 @@ Packets to an address of the list `sid` do what it says (RFC 8986). Routes with 
 ```
 srv6 {
     interfaces eth0;                     # accept packets with a segment routing header here
-    sid fc00:1::1 end;                   # continue to the next segment
+    sid fc00:1::1 end;                   # continue to the next segment; `end psp` removes the header early
     sid fc00:1::2 end-x via 2001:db8::2 interface eth0;   # the same, but through this neighbor
     sid fc00:1::3 end-dx4 via 10.0.0.2;  # unpack an IPv4 packet and send it there; `end-dx6` for IPv6
     sid fc00:1::4 end-dt4 table 10;      # unpack and look it up in the table of a VRF
@@ -774,7 +825,7 @@ srv6 {
 }
 ```
 
-- Other routers need routes to these addresses. `locator` in OSPF version 3 announces them, see below; with other protocols, export a `static` route.
+- Other routers need routes to these addresses. `locator` in OSPF version 3 and IS-IS announces them, see below; with other protocols, export a `static` route.
 - `end-dt4` and `end-dt46` need a VRF device with that table (`ip link add ... type vrf table 10`), which Iris does not create.
 - Link-local addresses cannot be used after `via` here.
 - `sid fc00:0:1:: end next-csid block 32 node 16;` makes a segment that others can compress (RFC 9800), also with `end-x`. Linux needs whole bytes for both numbers.
@@ -812,7 +863,7 @@ bgp other-end {
 
 - A `locator` is a prefix that contains addresses of the `sid` list. OSPF announces it as an ordinary network as well, so routers without SRv6 also pass the packets on. Packets to unused addresses in it are dropped.
 - `end-x`, `end-dx4` and `end-dx6` segments are announced with the link to their neighbor. If there are several neighbors on the link, Iris recognizes the right one only by an address that it announces as a `/128`.
-- OSPF does not use the segments of others by itself: Iris computes no paths through them. `irisctl show link-state` lists them if the `ospf` block has `link-state;`.
+- OSPF and IS-IS use the segments of others for backup paths and flexible algorithms. `irisctl show link-state` lists them if the `ospf` block has `link-state;`.
 - With `srv6;`, packets for a BGP route go to its segment in one more IPv6 header. The routing table needs a route to that segment, for example from OSPF, and the kernel needs it in its main table. Without one, the BGP route is unreachable.
 - `srv6-sid` names an entry of the `sid` list that unpacks this address family: `end-dt4`, `end-dx4`, `end-dt6`, `end-dx6` or `end-dt46`. It goes along with the routes that have this router as their next hop. It cannot be combined with `labeled`.
 - A route reflector passes segments on. Set `srv6;` only for neighbors in your own network: whoever knows a segment can send packets into the VRF behind it, so filter packets to these addresses at the borders.
@@ -845,7 +896,16 @@ bgp pe2 {
 - The routes of others come into the table with the source `bgp`. `irisctl show bgp` lists all of them, also those that no VRF wants. FRR 10.3 only uses IPv6 routes of a VPN if the session runs over IPv6.
 - Packets need a labeled way to the other router: from LDP, segment routing, RSVP or an SR policy, or because it is directly connected. `without-tunnels;` in the `l3vpn` block does without, if you know that all routers on the way pass labels on.
 - With `srv6-sid fc00:1::46;`, packets go to that segment instead of having a label (RFC 9252). It has to be in `srv6 { ... }`, such as `end-dt46 table 10`, and the `bgp` block needs `srv6;`.
-- Between several ASes, VRFs can be connected back to back, each side as a customer of the other. A router that passes VPN routes on to another AS while changing their labels (option B) is not supported.
+- Between several ASes, there are three ways. VRFs can be connected back to back, each side as a customer of the other (option A). A router at the border can pass VPN routes on with labels of its own (option B): set `vpn next-hop-self;` as below, and list the interface in `mpls { interfaces ...; }`. Or the borders only exchange routes with labels for the routers themselves (`labeled;`), and these exchange the VPN routes directly with `multihop` (option C).
+
+```
+bgp other-as {                           # to the other AS
+    local 192.0.2.1 as 65001;
+    neighbor 192.0.2.2 as 65002;
+    vpn next-hop-self;
+    ipv4 { import none; export none; }
+}
+```
 
 **EVPN** (RFC 7432, RFC 8365) connects Ethernet networks through VXLAN. BGP says where each host is, so nothing has to be flooded to find out. Create the devices yourself:
 
@@ -869,7 +929,37 @@ bgp leaf2 {
 - Iris uses all VXLAN devices with a `local` address that are in a bridge; `interface vx*;` limits that. A block `vni 10 { rd …; target …; vlan 10; }` sets something else for a network. It needs `vlan` if the bridge has several VLANs, with one VXLAN device for each.
 - `advertise-gateway;` also tells others the addresses that this router itself has in the networks. Do not use it if all routers have the same ones.
 - To route between networks, or IP prefixes through EVPN (RFC 9135, RFC 9136), give the VRF a VXLAN device of its own, in a bridge that belongs to the VRF, and name it in the `l3vpn` block: `vxlan vx1000;` instead of a label. Then `evpn;` in the `bgp` block is enough.
-- Not supported: hosts with links to two routers (multihoming), EVPN over MPLS, and one VXLAN device for several networks.
+- `multicast-proxy;` sends multicast only to routers whose hosts have asked for it with IGMP or MLD (RFC 9251). Packets of this kind need Linux 6.4 or later for VXLAN, and a bridge with `mcast_querier 1`.
+- One VXLAN device for several networks is not supported.
+
+**A host with links to several routers** (multihoming): the host sees one bundle of links, the routers a bridge port each, which they name with the same number.
+
+```
+evpn lan {
+    as 65001;
+    multicast-proxy;                     # only where hosts want it
+    segment bond0 {                      # the link to the host
+        esi 03:44:38:39:ff:ff:01:00:00:01;   # the same on all routers of the link
+        # single-active;                 # only one router uses the link at a time
+        # election preference 100;       # or `modulo` (default), `highest-weight`
+    }
+}
+```
+
+The routers agree on which of them sends packets for everybody to the host (RFC 8584); `election` says how. With `single-active`, the links must not be a bundle (LACP) for the host. After a router comes back, up to three seconds can pass until that is settled. A packet to an unknown host may arrive twice on such a link. FRR on Linux does not hold back such packets when it is not elected, so do not mix it with Iris on one link.
+
+**EVPN over MPLS** needs no VXLAN device, but a pair of virtual interfaces for each network, one of them in the bridge. Packets need a labeled way to the other routers, as for L3VPN; `without-tunnels;` works here, too.
+
+```bash
+ip link add ev100 type veth peer name ev100-br
+ip link set ev100-br up
+ip link set ev100 master br100 up
+```
+
+```
+mpls { interfaces eth0; }
+evpn lan { as 65001; network 100 { mpls ev100; } }
+```
 
 ## Flow specifications
 
@@ -979,11 +1069,12 @@ rpki validator {
     refresh 10m;                         # these three are the defaults; the server may change them,
     retry 30;                            # unless `keep` follows, as in `refresh 10m keep;`
     expire 2h;                           # drop the ROAs after so long without news
-    # min-version 1;                     # of the protocol, 0 or 1
-    # max-version 0;
+    # min-version 1;                     # of the protocol, 0 to 2
+    # max-version 1;                     # 2 by default
     # ignore-max-length;                 # also accept more specific routes than the ROAs allow
     # roa-table dn42;                    # for filters that only want these ROAs, see below; repeatable
     roa 203.0.113.0/24 max 24 as 65001;  # static entry
+    aspa 65001 providers 65010 65020;    # the providers of an AS, or `0` if it has none; see below
     # ssh {                              # connect through SSH; the default port is 22 then
     #     user rpki;
     #     private-key "/etc/iris/rpki";
@@ -1009,6 +1100,14 @@ bmp monitor {
 ```
 
 In filters, `roa_check()` checks a route against the ROAs of all `rpki` blocks and returns `ROA_VALID`, `ROA_INVALID` or `ROA_UNKNOWN`. `roa_check(dn42)` only looks at the blocks with `roa-table dn42;`, and `roa_check(dn42, net, 65001)` checks another prefix or AS. When ROAs change, Iris runs the filters that use them again; for BGP, that takes `rpki-reload`. The neighbors are not asked for their routes (RFC 9324).
+
+**ASPA** (from drafts that may still change) finds route leaks: an AS says who its providers are, and a path that does not fit cannot be right. Servers with version 2 of the protocol send this, and `irisctl show aspa` lists it. In filters, `aspa_check()` returns `ASPA_VALID`, `ASPA_INVALID` or `ASPA_UNKNOWN`:
+
+```
+filter from-neighbor { if aspa_check() = ASPA_INVALID then reject; accept; }
+```
+
+What is possible in a path depends on the `role` of the session. Without one, the neighbor is taken for a provider, the least strict case. `aspa_check_upstream()` checks a path as from a customer or peer, `aspa_check_downstream()` as from a provider. As with ROAs, `rpki-reload` checks the routes again after changes.
 
 For `ssh`, Iris runs the program `ssh`, which has to be installed. The private key must not have a passphrase. The key of the server has to be in the `known-hosts` file, or without that option in `~/.ssh/known_hosts` of the user that runs Iris; otherwise, Iris does not connect.
 
@@ -1055,11 +1154,11 @@ Going back does not touch the file: correct it before Iris reads it the next tim
 
 `irisctl graceful-restart` replaces the running process with the installed version of `irisd`, for example after an upgrade, while packets keep flowing. It first checks the configuration file and does nothing if that has errors.
 
-The kernel routes stay in place. BGP neighbors with graceful restart (RFC 4724) and OSPF neighbors (RFC 3623, RFC 5187) are asked to keep their routes as well. The new process waits until the neighbors have sent their routes again, for at most 4 minutes, and only then changes the kernel's routes and announces its own.
+The kernel routes stay in place. BGP neighbors with graceful restart (RFC 4724), OSPF neighbors (RFC 3623, RFC 5187) and IS-IS neighbors (RFC 5306) are asked to keep their routes as well. The new process waits until the neighbors have sent their routes again, for at most 4 minutes, and only then changes the kernel's routes and announces its own.
 
 - BGP needs `graceful-restart on;`, which is the default, and a neighbor that supports it. Other neighbors drop their routes until the session is back.
 - With BFD, a neighbor may notice the interruption and drop the routes anyway.
-- Routes with MPLS labels are interrupted, as the labels are assigned anew.
+- MPLS labels stay the same. Only RSVP-TE tunnels are interrupted, as they are set up anew.
 - `systemctl restart iris` is an ordinary restart: it removes the routes.
 
 ## Converting from BIRD

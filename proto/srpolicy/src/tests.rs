@@ -22,10 +22,11 @@ fn path(discriminator: u32, preference: u32, lists: &[(u32, &[u32])]) -> PathCon
         candidate: Candidate {
             name: None,
             preference,
-            binding: 900,
+            binding: Binding::Label(900),
             binding_only: false,
             drop_if_invalid: false,
             lists: lists.collect(),
+            computed: None,
         },
         headends: Vec::new(),
     }

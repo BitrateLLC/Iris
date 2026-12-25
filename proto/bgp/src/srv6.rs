@@ -1,17 +1,20 @@
 //! SRv6 segments for the routes of a session (RFC 9252): the packets are wrapped and sent to the
 //! segment, which says what the router over there does with them.
 //!
-//! They are in the BGP Prefix-SID attribute (RFC 8669), a list of TLVs. Those about MPLS labels
-//! are only passed on.
+//! They are in the BGP Prefix-SID attribute (RFC 8669), a list of TLVs. For labeled routes, it says
+//! which label of their global block all routers should use for a prefix.
 
 use std::net::Ipv6Addr;
 
+use iris_types::te::SegmentRouting;
 use iris_types::{ExtAttrKey, ExtAttrValue, RouteEntry, Sid};
 
 use crate::packet::{ATTR_FLAG_OPTIONAL, ATTR_FLAG_TRANSITIVE, PathAttribute};
 
 pub(crate) const ATTR_PREFIX_SID: u8 = 40;
 
+const LABEL_INDEX: u8 = 1;
+const ORIGINATOR_SRGB: u8 = 3;
 const L3_SERVICE: u8 = 5;
 const L2_SERVICE: u8 = 6;
 const SID_INFORMATION: u8 = 1;
@@ -68,6 +71,40 @@ impl Service {
             Some(None) => Self::Invalid("no usable SRv6 segment"),
         }
     }
+}
+
+/// The place of a prefix in the global blocks of the routers, or `None` if the attribute is not
+/// one for labeled routes (RFC 8669 6)
+pub(crate) fn read_index(mut attribute: &[u8]) -> Option<u32> {
+    let mut index = None;
+    while !attribute.is_empty() {
+        let (kind, value, _) = next(&mut attribute)?;
+        match (kind, value.len()) {
+            (LABEL_INDEX, 7) => {
+                let found = u32::from_be_bytes(*value.last_chunk()?);
+                index = index.or(Some(found));
+            }
+            (ORIGINATOR_SRGB, len) if len > 2 && len % 6 == 2 => {}
+            (LABEL_INDEX | ORIGINATOR_SRGB, _) => return None,
+            _ => {}
+        }
+    }
+    index
+}
+
+pub(crate) fn received_index(route: &RouteEntry) -> Option<u32> {
+    read_index(&received(route)?.2)
+}
+
+/// The attribute for a prefix that starts here
+pub(crate) fn with_index(index: u32, sr: &SegmentRouting) -> PathAttribute {
+    let mut data = vec![LABEL_INDEX, 0, 7, 0, 0, 0];
+    data.extend(index.to_be_bytes());
+    let (first, last) = (*sr.global_block.start(), *sr.global_block.end());
+    data.extend([ORIGINATOR_SRGB, 0, 8, 0, 0]);
+    data.extend(&first.to_be_bytes()[1..]);
+    data.extend(&(last - first + 1).to_be_bytes()[1..]);
+    attribute(ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE, data)
 }
 
 /// Finds the first usable segment, or returns `None` for a malformed TLV.
@@ -171,6 +208,23 @@ fn attribute(flags: u8, data: Vec<u8>) -> PathAttribute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labeled_routes_have_an_index() {
+        let sr = SegmentRouting {
+            global_block: 16_000..=16_999,
+            prefix_sids: Vec::new(),
+        };
+        let PathAttribute::Unknown { data, .. } = with_index(70_000, &sr) else {
+            panic!("another attribute");
+        };
+        assert_eq!(data[10..], [3, 0, 8, 0, 0, 0, 62, 128, 0, 3, 232]);
+        assert_eq!(read_index(&data), Some(70_000));
+        assert_eq!(read_index(&data[..data.len() - 1]), None);
+        assert_eq!(read_index(&data[10..]), None);
+        let twice = [&data[..], &[9, 0, 1, 7], &[1, 0, 7, 0, 0, 0, 0, 0, 0, 1]].concat();
+        assert_eq!(read_index(&twice), Some(70_000));
+    }
 
     #[test]
     fn the_first_usable_segment_counts() {

@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ipnet::Ipv4Net;
-use iris_core::{LabelTable, PathStep, TeEnd, TeLink, TeNetwork};
+use iris_core::{
+    Constraints, LabelTable, PathStep, TeEnd, TeLink, TeNetwork, TunnelOrder, TunnelOrders,
+};
 use iris_types::{InterfaceInfo, NetAddr};
 
-use crate::engine::{Engine, Settings, TunnelConfig};
+use crate::engine::{Engine, Output, ProtectionConfig, Settings, TunnelConfig};
 use crate::packet::Step;
 
 const STEP: Duration = Duration::from_millis(100);
@@ -20,6 +22,12 @@ struct Sim {
     /// The ends, and whether it is up
     links: Vec<([usize; 2], bool)>,
     now: Instant,
+    /// Whether the routing tables have the ways to all routers, and what the engines know of them
+    is_routed: bool,
+    ways: Vec<BTreeMap<Ipv4Addr, Option<(u32, Ipv4Addr)>>>,
+    /// How many packets there were, and one of how many is lost
+    count: usize,
+    loss: usize,
 }
 
 fn own(node: usize) -> Ipv4Addr {
@@ -42,7 +50,20 @@ fn tunnel(to: usize, bandwidth: f32) -> TunnelConfig {
         exclude: [].into(),
         include_any: [].into(),
         include_all: [].into(),
+        protection: None,
         routes: Vec::new(),
+    }
+}
+
+fn settings(node: usize, tunnels: Vec<TunnelConfig>) -> Settings {
+    Settings {
+        address: own(node),
+        interfaces: vec![("e*".into(), Some(100.0))],
+        refresh: Duration::from_secs(30),
+        hello: Some(Duration::from_secs(1)),
+        reduce: true,
+        node_hello: Duration::from_secs(9),
+        tunnels,
     }
 }
 
@@ -57,17 +78,21 @@ fn strict(address: Ipv4Addr) -> Step {
 impl Sim {
     /// Every link has a bandwidth of 100.
     fn new(nodes: usize, links: &[[usize; 2]], tunnels: &[(usize, TunnelConfig)]) -> Self {
+        Self::with(nodes, links, tunnels, |_| {})
+    }
+
+    fn with(
+        nodes: usize,
+        links: &[[usize; 2]],
+        tunnels: &[(usize, TunnelConfig)],
+        change: impl Fn(&mut Settings),
+    ) -> Self {
         let now = Instant::now();
         let labels: Vec<_> = (0..nodes).map(|_| LabelTable::default()).collect();
         let engines = labels.iter().enumerate().map(|(node, labels)| {
             let own_tunnels = tunnels.iter().filter(|(at, _)| *at == node);
-            let settings = Settings {
-                address: own(node),
-                interfaces: vec![("e*".into(), Some(100.0))],
-                refresh: Duration::from_secs(30),
-                hello: Some(Duration::from_secs(1)),
-                tunnels: own_tunnels.map(|(_, t)| t.clone()).collect(),
-            };
+            let mut settings = settings(node, own_tunnels.map(|(_, t)| t.clone()).collect());
+            change(&mut settings);
             Engine::new(settings, "rsvp", labels.clone(), now)
         });
         let mut sim = Self {
@@ -75,6 +100,10 @@ impl Sim {
             labels,
             links: links.iter().map(|ends| (*ends, true)).collect(),
             now,
+            is_routed: false,
+            ways: vec![BTreeMap::new(); nodes],
+            count: 0,
+            loss: usize::MAX,
         };
         sim.connect();
         sim
@@ -127,6 +156,7 @@ impl Sim {
                 own: Some(own(node)),
                 routers: routers.clone(),
                 links: links.clone(),
+                ..TeNetwork::default()
             };
             engine.set_networks(vec![Arc::new(network)], self.now);
         }
@@ -149,22 +179,122 @@ impl Sim {
                     self.engines[node].tick(self.now);
                 }
                 self.engines[node].poll(self.now);
+                if self.is_routed {
+                    let wanted = self.engines[node].wanted_ways().iter();
+                    let ways = wanted.map(|to| (*to, self.way(node, *to)));
+                    let ways: BTreeMap<_, _> = ways.collect();
+                    if ways != self.ways[node] {
+                        self.ways[node].clone_from(&ways);
+                        self.engines[node].set_ways(ways, self.now);
+                    }
+                }
                 for output in self.engines[node].take_outputs() {
-                    let link = output.packet.interface as usize - 10;
-                    let (ends, up) = self.links[link];
-                    let other = if ends[0] == node { ends[1] } else { ends[0] };
-                    assert_eq!(output.neighbor, on_link(link, other));
-                    if up {
-                        let packet = iris_sys::raw::Packet::from_ipv4(
-                            output.packet.interface,
-                            &output.packet.with_header(46),
-                        );
-                        assert_eq!(packet.as_ref(), Some(&output.packet));
-                        self.engines[other].receive(&output.packet, self.now);
+                    self.count += 1;
+                    let number = self.count.wrapping_mul(0x9e37_79b1) >> 9;
+                    if !number.is_multiple_of(self.loss) {
+                        self.deliver(node, output);
                     }
                 }
             }
         }
+    }
+
+    fn other(&self, link: usize, node: usize) -> Option<usize> {
+        let (ends, up) = self.links[link];
+        let other = if ends[0] == node { ends[1] } else { ends[0] };
+        up.then_some(other)
+    }
+
+    /// The interface and the next router on the shortest way
+    fn way(&self, from: usize, to: Ipv4Addr) -> Option<(u32, Ipv4Addr)> {
+        let mut costs = vec![u32::MAX; self.engines.len()];
+        let end = (0..costs.len()).find(|node| {
+            let on_links = (0..self.links.len()).any(|link| on_link(link, *node) == to);
+            own(*node) == to || on_links
+        })?;
+        costs[end] = 0;
+        for _ in 0..costs.len() {
+            for (link, (ends, _)) in self.links.iter().enumerate().filter(|(_, (_, up))| *up) {
+                for [a, b] in [*ends, [ends[1], ends[0]]] {
+                    costs[a] = costs[a].min(costs[b].saturating_add(link as u32 + 1));
+                }
+            }
+        }
+        let all = self.links.iter().enumerate();
+        let near = all.filter(|(_, (ends, up))| *up && ends.contains(&from));
+        let near = near.map(|(link, _)| (link, self.other(link, from).expect("it is up")));
+        let best = near.min_by_key(|(link, node)| costs[*node].saturating_add(*link as u32 + 1));
+        let (link, node) = best.filter(|(_, node)| costs[*node] != u32::MAX)?;
+        Some((10 + link as u32, on_link(link, node)))
+    }
+
+    /// Brings a packet to whoever takes it.
+    fn deliver(&mut self, mut node: usize, output: Output) {
+        let mut hop = (output.packet.interface, output.neighbor);
+        let mut labels = output.labels;
+        let mut packet = output.packet;
+        for _ in 0..20 {
+            let link = hop.0 as usize - 10;
+            let Some(next) = self.other(link, node) else {
+                return;
+            };
+            assert_eq!(hop.1, on_link(link, next));
+            node = next;
+            if !labels.is_empty() {
+                let label = labels.remove(0);
+                let known = self.labels[node].list();
+                let entry = known.into_iter().find(|e| e.label == label);
+                let Some(to) = entry.and_then(|e| e.hops).map(|hops| hops[0].clone()) else {
+                    return;
+                };
+                labels.splice(..0, to.labels.iter().copied());
+                let interface = to.interface.unwrap()[1..].parse::<u32>().unwrap() + 10;
+                let Some(std::net::IpAddr::V4(gateway)) = to.gateway else {
+                    return;
+                };
+                hop = (interface, gateway);
+                continue;
+            }
+            packet.interface = hop.0;
+            let std::net::IpAddr::V4(to) = packet.destination else {
+                return;
+            };
+            let is_ours = |link| on_link(link, node) == to;
+            if packet.alert || own(node) == to || (0..self.links.len()).any(is_ours) {
+                let received = iris_sys::raw::Packet::from_ipv4(hop.0, &packet.with_header(46));
+                assert_eq!(received.as_ref(), Some(&packet));
+                self.engines[node].receive(&packet, self.now);
+                return;
+            }
+            let Some(way) = self.way(node, to) else {
+                return;
+            };
+            hop = way;
+        }
+        panic!("a packet goes around in circles");
+    }
+
+    /// Runs until something is true, and returns how long it took.
+    fn wait(&mut self, limit: f32, is_done: impl Fn(&Self) -> bool) -> f32 {
+        let begin = self.now;
+        while !is_done(self) {
+            let passed = (self.now - begin).as_secs_f32();
+            assert!(passed < limit, "nothing happens in {limit} s");
+            self.run(0.5);
+        }
+        (self.now - begin).as_secs_f32()
+    }
+
+    /// How many LSPs of the tunnel that is configured lead to or through a router
+    fn lsps(&self, node: usize) -> usize {
+        let all = self.detail(node, 1);
+        all.iter()
+            .filter(|row| row[0].contains("tunnel 1 "))
+            .count()
+    }
+
+    fn detail(&self, node: usize, section: usize) -> Vec<Vec<String>> {
+        self.engines[node].details().swap_remove(section).rows
     }
 
     /// Answers a question for a path.
@@ -183,17 +313,18 @@ impl Sim {
         let route = self.engines[from].routes();
         let route = route.iter().find(|r| r.prefix.addr() == own(to))?;
         let (mut hop, mut at, mut out) = (route.hop.clone(), from, vec![]);
+        let mut labels = Vec::new();
         loop {
             let name = hop.interface.as_ref().unwrap();
-            let (ends, up) = self.links[name[1..].parse::<usize>().unwrap()];
-            assert!(up && ends.contains(&at));
-            at = if ends[0] == at { ends[1] } else { ends[0] };
+            at = self.other(name[1..].parse().unwrap(), at)?;
             out.push(at);
-            let Some(label) = hop.labels.first() else {
+            labels.splice(..0, hop.labels.iter().copied());
+            if labels.is_empty() {
                 return Some(out);
-            };
+            }
+            let label = labels.remove(0);
             let all = self.labels[at].list();
-            hop = all.into_iter().find(|e| e.label == *label)?.hops?[0].clone();
+            hop = all.into_iter().find(|e| e.label == label)?.hops?[0].clone();
         }
     }
 
@@ -323,21 +454,24 @@ fn rfc3209_neighbors_that_restart() {
     assert_eq!(sim.trace(0, 3), Some(vec![1, 3]));
     let before = sim.labels[1].list()[0].label;
     // A new process does not know the LSP. The others notice with the next hello.
-    let settings = Settings {
-        address: own(1),
-        interfaces: vec![("e*".into(), Some(100.0))],
-        refresh: Duration::from_secs(30),
-        hello: Some(Duration::from_secs(1)),
-        tunnels: Vec::new(),
-    };
     sim.labels[1].release_all("rsvp");
-    sim.engines[1] = Engine::new(settings, "rsvp", sim.labels[1].clone(), sim.now);
+    sim.engines[1] = Engine::new(
+        settings(1, Vec::new()),
+        "rsvp",
+        sim.labels[1].clone(),
+        sim.now,
+    );
     sim.connect();
     sim.run(3.0);
     sim.describe();
     sim.run(5.0);
     assert!(sim.trace(0, 3).is_some());
     assert_ne!(sim.labels[1].list().first().map(|l| l.label), Some(before));
+    // That was all: they do not go on telling each other about restarts.
+    let lsp = |sim: &Sim| sim.engines[0].states()["t"].number;
+    let known = lsp(&sim);
+    sim.run(10.0);
+    assert_eq!(lsp(&sim), known);
 }
 
 #[test]
@@ -360,4 +494,259 @@ fn rfc5440_paths_from_somebody_else() {
     }
     assert_eq!(sim.trace(0, 3), Some(vec![1, 3]));
     assert_eq!(sim.engines[2].lsp_count(), 0);
+}
+
+#[test]
+fn rfc8231_servers_control_tunnels() {
+    let mut mine = tunnel(3, 60.0);
+    mine.ask = true;
+    let mut sim = Sim::new(4, &SQUARE, &[(0, mine)]);
+    sim.describe();
+    sim.run(1.0);
+    let order = |to: usize, path: &[Ipv4Addr], bandwidth| {
+        let steps = path.iter().map(|address| PathStep {
+            address: (*address).into(),
+            loose: false,
+        });
+        TunnelOrder {
+            to: own(to).into(),
+            path: steps.collect(),
+            wanted: Constraints {
+                bandwidth,
+                priority: 7,
+                ..Constraints::default()
+            },
+            hold: 7,
+        }
+    };
+    let over = |link: usize, middle: usize| [on_link(link, middle), on_link(link + 1, 3)];
+    let mut orders = TunnelOrders::default();
+    let state = |sim: &Sim, name: &str| sim.engines[0].states().remove(name);
+    assert!(state(&sim, "t").is_some_and(|s| s.is_delegated && !s.is_up));
+    let first = order(3, &over(2, 2), 60.0);
+    orders.changed.insert("t".into(), first.clone());
+    sim.engines[0].set_orders(&orders, sim.now);
+    sim.run(3.0);
+    assert_eq!(sim.trace(0, 3), Some(vec![2, 3]));
+    let now = state(&sim, "t").unwrap();
+    assert_eq!((now.is_up, &now.path), (true, &first.path));
+    // It moves, and another one takes its place.
+    orders
+        .changed
+        .insert("t".into(), order(3, &over(0, 1), 70.0));
+    let new = order(3, &over(2, 2), 80.0);
+    orders.created.insert("new".into(), new);
+    sim.engines[0].set_orders(&orders, sim.now);
+    for _ in 0..80 {
+        sim.run(0.1);
+        assert!(sim.trace(0, 3).is_some());
+    }
+    assert_eq!((sim.free(0, 0), sim.free(0, 2)), (30.0, 20.0));
+    assert!(state(&sim, "new").is_some_and(|s| s.is_up && !s.is_delegated));
+    // No path: there must not be an LSP.
+    orders.changed.insert("t".into(), order(3, &[], 70.0));
+    orders.created.clear();
+    sim.engines[0].set_orders(&orders, sim.now);
+    sim.run(3.0);
+    for engine in &sim.engines {
+        assert_eq!(engine.lsp_count(), 0);
+    }
+    assert!(state(&sim, "new").is_none());
+    // Without the server, it asks for a path as before.
+    sim.engines[0].take_questions();
+    sim.engines[0].set_orders(&TunnelOrders::default(), sim.now);
+    assert_eq!(sim.engines[0].take_questions().len(), 1);
+}
+
+#[test]
+fn rfc2961_messages_arrive_and_are_not_repeated() {
+    let line = [[0, 1], [1, 2]];
+    let mut counts = Vec::new();
+    for reduce in [false, true] {
+        let mut sim = Sim::with(3, &line, &[(0, tunnel(2, 1.0))], |settings| {
+            settings.reduce = reduce;
+            settings.hello = None;
+        });
+        sim.is_routed = true;
+        sim.describe();
+        sim.run(60.0);
+        assert_eq!(sim.trace(0, 2), Some(vec![1, 2]));
+        // Much longer than what would be enough to forget it
+        sim.count = 0;
+        sim.run(3600.0);
+        assert_eq!(sim.trace(0, 2), Some(vec![1, 2]));
+        assert_eq!(sim.engines[2].lsp_count(), 1);
+        counts.push(sim.count);
+    }
+    // RFC 8370: only hellos, and four messages for each refresh
+    assert!(counts[0] > 400 && counts[1] < 1700, "{counts:?}");
+
+    // Every third packet is lost, which does not take long to notice.
+    let mut sim = Sim::new(3, &line, &[(0, tunnel(2, 1.0))]);
+    (sim.is_routed, sim.loss) = (true, 3);
+    sim.describe();
+    let time = sim.wait(10.0, |sim| sim.trace(0, 2).is_some());
+    assert!(time <= 6.0, "{time}");
+    sim.engines[0].stop();
+    sim.run(8.0);
+    assert_eq!(sim.engines[2].lsp_count(), 0);
+}
+
+/// 0 - 1 - 2 - 3 is the best way, 0 - 4 - 2 a way around 1, and 2 - 5 - 3 one around the last
+/// link.
+const LADDER: [[usize; 2]; 7] = [[0, 1], [1, 2], [2, 3], [0, 4], [4, 2], [2, 5], [5, 3]];
+
+fn protected(node: bool, bandwidth: bool) -> TunnelConfig {
+    TunnelConfig {
+        protection: Some(ProtectionConfig { node, bandwidth }),
+        ..tunnel(3, 60.0)
+    }
+}
+
+fn ladder(tunnel: TunnelConfig, change: impl Fn(&mut Settings)) -> Sim {
+    let mut sim = Sim::with(6, &LADDER, &[(0, tunnel)], change);
+    sim.is_routed = true;
+    sim.describe();
+    // Until everybody knows everybody
+    sim.run(40.0);
+    assert_eq!(sim.trace(0, 3), Some(vec![1, 2, 3]));
+    assert_eq!(sim.detail(0, 0)[0][4], "ready");
+    sim
+}
+
+/// A link fails, and packets get through at once.
+fn fail(sim: &mut Sim, link: usize, path: &[usize]) {
+    sim.links[link].1 = false;
+    sim.connect();
+    assert_eq!(sim.trace(0, 3).as_deref(), Some(path));
+}
+
+#[test]
+fn rfc4090_bypasses_around_links() {
+    for reduce in [true, false] {
+        let mut sim = ladder(protected(false, false), |s| s.reduce = reduce);
+        // 1 sends everything back, and around itself to 2.
+        fail(&mut sim, 1, &[1, 0, 4, 2, 3]);
+        sim.run(1.0);
+        assert_eq!(sim.trace(0, 3), Some(vec![1, 0, 4, 2, 3]));
+        assert_eq!(sim.detail(0, 0)[0][4], "in use");
+        // The beginning finds a better way, without an interruption, even if nobody says
+        // anything about the link.
+        if reduce {
+            sim.describe();
+        }
+        for _ in 0..80 {
+            sim.run(0.1);
+            assert!(sim.trace(0, 3).is_some());
+        }
+        assert_eq!(sim.trace(0, 3), Some(vec![4, 2, 3]));
+        sim.engines[0].stop();
+        sim.run(20.0);
+        assert_eq!(sim.lsps(3), 0);
+    }
+}
+
+#[test]
+fn rfc4090_bypasses_around_routers() {
+    for reduce in [true, false] {
+        let mut sim = ladder(protected(true, false), |s| s.reduce = reduce);
+        let bypasses = sim.detail(0, 2);
+        assert_eq!(bypasses[0][0], own(2).to_string(), "{bypasses:?}");
+        // 1 fails.
+        sim.links[1].1 = false;
+        fail(&mut sim, 0, &[4, 2, 3]);
+        for _ in 0..60 {
+            sim.run(10.0);
+            assert_eq!(sim.trace(0, 3), Some(vec![4, 2, 3]));
+        }
+        // RFC 9705: 1 does not wait for messages that do not come.
+        assert_eq!(sim.lsps(1), 0);
+        // The end is there once, and so is the router in front of it.
+        assert_eq!(sim.lsps(3), 1);
+        sim.describe();
+        sim.run(10.0);
+        assert_eq!(sim.trace(0, 3), Some(vec![4, 2, 3]));
+        assert_eq!(sim.detail(0, 0)[0][4], "ready");
+    }
+}
+
+#[test]
+fn rfc4090_fixed_paths_come_back() {
+    let mut fixed = protected(false, true);
+    fixed.path = [(0, 1), (1, 2), (2, 3)]
+        .map(|(link, node)| strict(on_link(link, node)))
+        .into();
+    let mut sim = ladder(fixed, |_| {});
+    // The bypass has the bandwidth, too.
+    assert_eq!((sim.free(0, 3), sim.free(4, 4)), (40.0, 40.0));
+    assert_eq!(sim.free(2, 5), 40.0);
+    fail(&mut sim, 0, &[4, 2, 1, 2, 3]);
+    sim.describe();
+    // Nobody forgets it while there is nothing better.
+    for _ in 0..60 {
+        sim.run(10.0);
+        assert_eq!(sim.trace(0, 3), Some(vec![4, 2, 1, 2, 3]));
+    }
+    // The link is there again.
+    sim.links[0].1 = true;
+    sim.connect();
+    sim.describe();
+    sim.wait(90.0, |sim| sim.trace(0, 3) == Some(vec![1, 2, 3]));
+    sim.run(10.0);
+    assert_eq!(sim.lsps(3), 1);
+    assert_eq!(sim.detail(0, 0)[0][4], "ready");
+}
+
+#[test]
+fn rfc4090_links_that_come_back_soon() {
+    let mut sim = ladder(protected(false, false), |_| {});
+    fail(&mut sim, 1, &[1, 0, 4, 2, 3]);
+    sim.run(1.0);
+    sim.links[1].1 = true;
+    sim.connect();
+    sim.run(10.0);
+    assert_eq!(sim.trace(0, 3), Some(vec![1, 2, 3]));
+    assert_eq!(sim.detail(0, 0)[0][4], "ready");
+}
+
+#[test]
+fn rfc9705_nothing_stays_behind() {
+    // The tunnel ends before anybody could send anything through the bypass.
+    let mut sim = ladder(protected(true, false), |_| {});
+    sim.links[1].1 = false;
+    fail(&mut sim, 0, &[4, 2, 3]);
+    sim.engines[0].stop();
+    sim.run(5.0);
+    for node in [1, 3] {
+        assert_eq!(sim.lsps(node), 0, "{node}");
+    }
+    // Without a bypass, everybody behind the link forgets it.
+    let mut sim = ladder(protected(true, false), |_| {});
+    for link in [0, 3, 1] {
+        sim.links[link].1 = false;
+    }
+    sim.connect();
+    sim.run(60.0);
+    for node in [0, 1, 3, 4] {
+        assert_eq!(sim.lsps(node), 0, "{node}");
+    }
+}
+
+#[test]
+fn rfc9705_routers_that_are_left_out() {
+    // 1 has a bypass to 3 over 0 and 4, so that 2 is not on the path any more.
+    let links = [[0, 1], [1, 2], [2, 3], [0, 4], [2, 4], [3, 4]];
+    let mut sim = Sim::with(5, &links, &[(0, protected(true, false))], |_| {});
+    sim.is_routed = true;
+    sim.describe();
+    sim.run(40.0);
+    assert_eq!(sim.trace(0, 3), Some(vec![1, 2, 3]));
+    fail(&mut sim, 1, &[1, 0, 4, 3]);
+    sim.run(1.0);
+    assert_eq!(sim.trace(0, 3), Some(vec![1, 0, 4, 3]));
+    assert_eq!((sim.lsps(2), sim.lsps(3)), (0, 1));
+    sim.describe();
+    sim.run(60.0);
+    assert_eq!(sim.trace(0, 3), Some(vec![4, 3]));
+    assert_eq!((sim.lsps(1), sim.lsps(2), sim.lsps(3)), (0, 0, 1));
 }

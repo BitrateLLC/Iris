@@ -104,6 +104,7 @@ impl Tunnel {
                 mac: *mac,
                 vlan: None,
                 remote: Some(*router),
+                others: Vec::new(),
                 kind: EntryKind::Foreign,
             });
             let mapped = match router {

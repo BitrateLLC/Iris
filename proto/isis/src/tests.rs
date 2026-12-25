@@ -8,6 +8,8 @@ use iris_types::{InterfaceInfo, NetAddr, SpfDelay};
 use crate::engine::{Engine, Export, Group, InterfaceConfig, MetricStyle, Output, Settings};
 use crate::packet::Levels;
 
+mod segments;
+
 /// Routers that are connected by links and networks. Link 0 is interface 1 of everybody there.
 struct Sim {
     engines: Vec<Engine>,
@@ -63,6 +65,11 @@ fn settings(node: usize, area: u8, levels: Levels) -> Settings {
         lsp_size: 1492,
         leak: Vec::new(),
         traffic_engineering: None,
+        router_id: [10, 9, 0, node as u8 + 1].into(),
+        segment_routing: None,
+        algorithms: Vec::new(),
+        locators: Vec::new(),
+        fast_reroute: false,
         spf_delay: SpfDelay::default(),
     }
 }
@@ -77,6 +84,22 @@ fn own(node: usize, is_v6: bool) -> NetAddr {
         false => format!("10.9.{node}.0/24"),
     };
     text.parse().unwrap()
+}
+
+/// Nobody uses it unless the settings say so.
+fn loopback(node: usize) -> InterfaceInfo {
+    let v4 = format!("10.8.0.{}/32", node + 1).parse().unwrap();
+    let v6 = format!("2001:db8:8::{}/128", node + 1).parse().unwrap();
+    InterfaceInfo {
+        index: 100,
+        name: "lo".into(),
+        up: true,
+        carrier: true,
+        loopback: true,
+        mtu: 65536,
+        addrs: vec![NetAddr::V4(v4), NetAddr::V6(v6)],
+        ..InterfaceInfo::default()
+    }
 }
 
 impl Sim {
@@ -109,33 +132,38 @@ impl Sim {
 
     fn connect(&mut self) {
         for node in 0..self.engines.len() {
-            let own = self.links.iter().enumerate();
-            let own = own.filter(|(_, (ends, up))| *up && ends.contains(&node));
-            let interfaces = own.map(|(link, (ends, _))| InterfaceInfo {
-                index: link as u32 + 1,
-                name: format!("{}{link}", if ends.len() == 2 { 'e' } else { 'n' }),
-                up: true,
-                carrier: true,
-                mtu: 1500,
-                mac: Some(mac(node)),
-                addrs: [
-                    format!("10.0.{link}.{}/24", node + 1),
-                    format!("fe80::{link}:{}/64", node + 1),
-                ]
-                .iter()
-                .map(|text| {
-                    let net: ipnet::IpNet = text.parse().unwrap();
-                    match net {
-                        ipnet::IpNet::V4(net) => NetAddr::V4(net),
-                        ipnet::IpNet::V6(net) => NetAddr::V6(net),
-                    }
-                })
-                .collect(),
-                ..InterfaceInfo::default()
-            });
-            let interfaces: Vec<_> = interfaces.collect();
-            self.engines[node].set_interfaces(&interfaces, self.now);
+            self.connect_node(node, None);
         }
+    }
+
+    /// Only this node may know that a link is down.
+    fn connect_node(&mut self, node: usize, down: Option<usize>) {
+        let own = self.links.iter().enumerate();
+        let own = own.filter(|(n, (ends, up))| *up && ends.contains(&node) && down != Some(*n));
+        let interfaces = own.map(|(link, (ends, _))| InterfaceInfo {
+            index: link as u32 + 1,
+            name: format!("{}{link}", if ends.len() == 2 { 'e' } else { 'n' }),
+            up: true,
+            carrier: true,
+            mtu: 1500,
+            mac: Some(mac(node)),
+            addrs: [
+                format!("10.0.{link}.{}/24", node + 1),
+                format!("fe80::{link}:{}/64", node + 1),
+            ]
+            .iter()
+            .map(|text| {
+                let net: ipnet::IpNet = text.parse().unwrap();
+                match net {
+                    ipnet::IpNet::V4(net) => NetAddr::V4(net),
+                    ipnet::IpNet::V6(net) => NetAddr::V6(net),
+                }
+            })
+            .collect(),
+            ..InterfaceInfo::default()
+        });
+        let interfaces: Vec<_> = interfaces.chain([loopback(node)]).collect();
+        self.engines[node].set_interfaces(&interfaces, self.now);
     }
 
     fn run(&mut self, seconds: u64) {
@@ -353,4 +381,86 @@ fn rfc5305_attributes() {
     let mut back = back.filter(|l| l.local == Some(wanted[0]));
     let back = back.next().unwrap();
     assert_eq!((back.free, back.groups.len()), ([5.0; 8], 2));
+}
+
+#[test]
+fn rfc8706_nobody_notices_a_restart() {
+    // 2 speaks for the network; 0 - 1 - 2 - 3, and 1, 2 and 4 on the network
+    let links: [&[usize]; 4] = [&[0, 1], &[1, 2], &[2, 3], &[1, 2, 4]];
+    let high = |node: usize| {
+        let mut s = settings(node, 1, TWO);
+        s.interfaces[1].priority = if node == 2 { 100 } else { 64 };
+        s
+    };
+    let mut sim = Sim::new((0..5).map(high).collect(), &links);
+    sim.run(20);
+    let routes = |sim: &Sim| [0, 1, 3, 4].map(|n| sim.engines[n].routes().clone());
+    let before = (routes(&sim), sim.engines[2].routes().clone());
+    let generations = |sim: &Sim| [0, 1, 3, 4].map(|n| sim.engines[n].generation());
+    let calm = generations(&sim);
+    // The old process says that it will be back.
+    sim.engines[2].announce_restart();
+    sim.deliver();
+    sim.deliver();
+    assert!(sim.engines[2].is_restart_known());
+    // That takes longer than neighbors usually wait.
+    let others = [0, 1, 3, 4];
+    for _ in 0..200 {
+        sim.now += Duration::from_millis(100);
+        for node in others {
+            sim.engines[node].tick(sim.now);
+        }
+        sim.deliver();
+    }
+    let mut new = Engine::new(high(2), sim.now);
+    new.begin_restart(sim.now);
+    sim.engines[2] = new;
+    sim.connect_node(2, None);
+    sim.run(3);
+    assert!(sim.engines[2].has_rejoined());
+    assert_eq!(sim.engines[2].routes(), &before.1);
+    assert_eq!(generations(&sim), calm);
+    // The others are only told anything once everything else is back.
+    let sequence = |sim: &Sim| {
+        let level = sim.engines[0].levels[1].as_ref().unwrap();
+        let own = level
+            .db
+            .lsps
+            .iter()
+            .filter(|(id, _)| id.node.system[5] == 3);
+        own.map(|(_, s)| (s.lsp.entry.sequence, s.is_purged()))
+            .collect::<Vec<_>>()
+    };
+    let first = sequence(&sim);
+    assert_eq!(first.len(), 2);
+    sim.announce(2);
+    let now = sim.now;
+    sim.engines[2].finish_restart_at(now);
+    sim.run(12);
+    assert!(
+        sequence(&sim)
+            .iter()
+            .zip(&first)
+            .all(|(new, old)| new > old && !new.1)
+    );
+    assert_eq!((routes(&sim), sim.engines[2].routes().clone()), before);
+
+    // Without an announcement, the neighbors still wait as long as they do anyway.
+    let mut new = Engine::new(high(2), sim.now);
+    new.begin_restart(sim.now);
+    sim.engines[2] = new;
+    let calm = generations(&sim);
+    sim.connect_node(2, None);
+    sim.run(4);
+    assert!(sim.engines[2].has_rejoined());
+    assert_eq!(generations(&sim), calm);
+    // If somebody is gone, there is no point in waiting longer than the others do.
+    let mut new = Engine::new(high(2), sim.now);
+    new.begin_restart(sim.now);
+    sim.engines[2] = new;
+    sim.set_link(2, false);
+    sim.run(4);
+    assert!(!sim.engines[2].has_rejoined());
+    sim.run(8);
+    assert!(sim.engines[2].has_rejoined() && sim.engines[2].is_overloaded());
 }

@@ -17,6 +17,7 @@ mod flow;
 mod overlay;
 mod roa;
 mod router_keys;
+mod aspa;
 
 pub use advertisement::{
     AdvertisedPrefix, AdvertisedRoute, AdvertisementConfig, RouterPreference, is_domain_name,
@@ -26,7 +27,8 @@ pub use communities::{
     link_bandwidth_community,
 };
 pub use flow::{FlowActions, FlowField, FlowPart, FlowPrefix, FlowRule, FlowTest};
-pub use overlay::{Esi, Mac, OverlayFamily, OverlayInfo, OverlayKey, Rd};
+pub use overlay::{Esi, Mac, OverlayFamily, OverlayInfo, OverlayKey, Rd, Stream};
+pub use aspa::{AspaRecord, Direction};
 pub use roa::{RoaRecord, RoaStatus, RoaTable};
 pub use router_keys::{RouterKeyRecord, RouterKeys};
 
@@ -327,6 +329,10 @@ pub struct Nexthop {
     /// SRv6 segments to send the packet along, encapsulated in IPv6, in the order of travel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<Ipv6Addr>,
+    /// The segments go into the packet itself, before its own destination, instead of a new one
+    /// around it. That works for IPv6 if the last segment takes them out again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inserted: bool,
 }
 
 impl Default for Nexthop {
@@ -338,6 +344,7 @@ impl Default for Nexthop {
             onlink: false,
             labels: Vec::new(),
             segments: Vec::new(),
+            inserted: false,
         }
     }
 }
@@ -378,7 +385,8 @@ impl fmt::Display for Nexthop {
         }
         if !self.segments.is_empty() {
             let segments: Vec<_> = self.segments.iter().map(Ipv6Addr::to_string).collect();
-            write!(f, " segments {}", segments.join(","))?;
+            let kind = if self.inserted { "inserted" } else { "segments" };
+            write!(f, " {kind} {}", segments.join(","))?;
         }
         Ok(())
     }
@@ -400,6 +408,8 @@ pub enum SidAction {
     EndDt6(u32),
     /// With the table of this VRF, for both address families
     EndDt46(u32),
+    /// Wrap the packet once more, and send it along these segments.
+    EndB6(Vec<Ipv6Addr>),
 }
 
 impl SidAction {
@@ -413,13 +423,14 @@ impl SidAction {
             Self::EndDt6(_) => 18,
             Self::EndDt4(_) => 19,
             Self::EndDt46(_) => 20,
+            Self::EndB6(_) => 14,
         }
     }
 
     /// Whether it unwraps packets of this family.
     pub fn unwraps(&self, family: AddrFamily) -> bool {
         match self {
-            Self::End | Self::EndX(_) => false,
+            Self::End | Self::EndX(_) | Self::EndB6(_) => false,
             Self::EndDx4(_) | Self::EndDt4(_) => family == AddrFamily::Ipv4,
             Self::EndDx6(_) | Self::EndDt6(_) => family == AddrFamily::Ipv6,
             Self::EndDt46(_) => true,
@@ -437,6 +448,10 @@ impl fmt::Display for SidAction {
             Self::EndDt4(table) => write!(f, "end-dt4 table {table}"),
             Self::EndDt6(table) => write!(f, "end-dt6 table {table}"),
             Self::EndDt46(table) => write!(f, "end-dt46 table {table}"),
+            Self::EndB6(segments) => {
+                f.write_str("end-b6-encaps")?;
+                segments.iter().try_for_each(|sid| write!(f, " {sid}"))
+            }
         }
     }
 }
@@ -448,6 +463,9 @@ pub struct Sid {
     pub action: SidAction,
     /// For `End` and `EndX`: other segments can follow in the argument (RFC 9800 4.1).
     pub next: Option<csid::SidStructure>,
+    /// For `End`: takes the segments out of the packet if there are no others (RFC 8986 4.16.1).
+    #[serde(default)]
+    pub psp: bool,
 }
 
 impl Sid {
@@ -456,6 +474,7 @@ impl Sid {
         match (&self.action, self.next) {
             (SidAction::End, Some(_)) => csid::Flavor::END_WITH_NEXT,
             (SidAction::EndX(_), Some(_)) => csid::Flavor::END_X_WITH_NEXT,
+            (SidAction::End, None) if self.psp => csid::END_WITH_PSP,
             (action, _) => action.behavior(),
         }
     }
@@ -469,7 +488,8 @@ impl Sid {
 
 impl fmt::Display for Sid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.address, self.action)?;
+        let psp = if self.psp { " psp" } else { "" };
+        write!(f, "{} {}{psp}", self.address, self.action)?;
         self.next.map_or(Ok(()), |s| write!(f, " next-csid {s}"))
     }
 }
@@ -707,6 +727,8 @@ pub enum ExtAttrKey {
     BgpPeerRouterId,
     /// Negotiated BGP peer ASN (on iBGP equals local AS; used by MRT & BMP exporters).
     BgpPeerAs,
+    /// The number of our role towards the neighbor (RFC 9234), if there is one.
+    BgpOwnRole,
     BgpIsEbgp,
     /// Set for routes from another member AS of the own confederation (RFC 5065).
     BgpFromConfed,

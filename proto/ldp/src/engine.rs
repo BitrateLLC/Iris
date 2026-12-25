@@ -600,7 +600,7 @@ impl Engine {
                 is_known &= labels.is_some() || !hop.labels.is_empty();
                 if let Some(mut labels) = labels {
                     labels.retain(|l| *l != IMPLICIT_NULL);
-                    if labels != hop.labels {
+                    if labels != hop.labels || labels.is_empty() {
                         out.labels.clone_from(&labels);
                         tunnel.push((hop, labels));
                     }
@@ -810,7 +810,7 @@ mod tests {
         let (label, hops) = net.entry(B, FAR).unwrap();
         assert_eq!(hops, [hop("10.2.0.3")]);
         assert_eq!(net.tunnel(A, FAR), [vec![label]]);
-        assert!(net.tunnel(B, FAR).is_empty());
+        assert_eq!(net.tunnel(B, FAR), [Vec::<u32>::new()]);
         let (label, _) = net.entry(B, "192.0.2.1/32").unwrap();
         assert_eq!(net.tunnel(C, "192.0.2.1/32"), [vec![label]]);
 

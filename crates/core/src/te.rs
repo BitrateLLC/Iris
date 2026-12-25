@@ -10,8 +10,12 @@ use iris_types::te::Groups;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::TeSegments;
+
 /// For the priorities 0 to 7, in bytes per second
 pub type Bandwidths = [f32; 8];
+/// Of links that RSVP does not use. Segment routing can.
+pub const NOT_RESERVABLE: Bandwidths = [-1.0; 8];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum TeEnd {
@@ -40,6 +44,7 @@ pub struct TeNetwork {
     /// The addresses of the routers, which are always there
     pub routers: BTreeMap<Ipv4Addr, IpAddr>,
     pub links: Vec<TeLink>,
+    pub segments: TeSegments,
 }
 
 /// What a path has to be like
@@ -153,6 +158,7 @@ impl TeNetwork {
         router
             .map(|(id, _)| *id)
             .or_else(|| self.links.iter().find_map(on_link))
+            .or_else(|| self.segments.hosts.get(&address).copied())
     }
 
     /// The network as another router sees it
@@ -167,7 +173,13 @@ impl TeNetwork {
     /// The network without what somebody has reserved on a path
     pub fn without(&self, path: &[IpAddr], bandwidth: f32) -> Self {
         let mut out = self.clone();
-        for link in self.links_on(path).unwrap_or_default() {
+        // Some of the links may be gone.
+        let left = || {
+            let links = self.links.iter().enumerate();
+            let on_path = links.filter(|(_, l)| l.remote.is_some_and(|ip| path.contains(&ip)));
+            on_path.map(|(index, _)| index).collect()
+        };
+        for link in self.links_on(path).unwrap_or_else(left) {
             let free = &mut out.links[link].free;
             free.iter_mut().for_each(|f| *f += bandwidth);
         }
@@ -200,12 +212,19 @@ impl TeNetwork {
     }
 
     /// The router that has this address on a network
-    fn on_network(&self, network: TeEnd, address: IpAddr) -> Option<Ipv4Addr> {
+    pub(crate) fn on_network(&self, network: TeEnd, address: IpAddr) -> Option<Ipv4Addr> {
         let mut links = self.links.iter().filter(|link| link.to == network);
         let is_it = |link: &&TeLink| {
             link.local == Some(address) || self.routers.get(&link.from) == Some(&address)
         };
         links.find(is_it).map(|link| link.from)
+    }
+
+    /// The same, if all of them can still be used
+    pub fn cost_within(&self, path: &[IpAddr], wanted: &Constraints) -> Option<u32> {
+        let links = self.links_on(path)?;
+        let is_possible = links.iter().all(|link| wanted.allow(&self.links[*link]));
+        self.cost(path).filter(|_| is_possible)
     }
 
     /// The metric of a path, if all its links are still there
@@ -314,6 +333,7 @@ mod tests {
                 link(3, lan, "10.0.9.3", None, 10, 1000.0, 2),
                 link(4, lan, "10.0.9.4", None, 1, 0.0, 9),
             ],
+            segments: TeSegments::default(),
         };
         let path = |to: &str, wanted: &Constraints| {
             let (path, cost) = network.path(ip(to), wanted)?;

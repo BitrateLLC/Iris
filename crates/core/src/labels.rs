@@ -45,6 +45,8 @@ struct Labels {
     assigned: HashMap<(String, String), u32>,
     /// The other way around
     assigned_for: HashMap<u32, (String, String)>,
+    /// Labels that several protocols use for the same thing, and which ones do
+    shared: BTreeMap<u32, BTreeSet<String>>,
     /// From the process before this one, and not confirmed by their protocols yet
     adopted: BTreeSet<u32>,
     /// The routes in the configuration file, including those whose label is still in use
@@ -64,6 +66,7 @@ impl Default for Labels {
             configured: BTreeMap::new(),
             interfaces: BTreeMap::new(),
             adopted: BTreeSet::new(),
+            shared: BTreeMap::new(),
         }
     }
 }
@@ -71,11 +74,28 @@ impl Default for Labels {
 impl Labels {
     fn remove(&mut self, label: u32) {
         self.adopted.remove(&label);
+        self.shared.remove(&label);
         self.entries.remove(&label);
         if let Some(key) = self.assigned_for.remove(&label) {
             self.assigned.remove(&key);
         }
         self.add_configured(label);
+    }
+
+    /// Returns whether others still use a label that `owner` no longer needs.
+    fn leave_to_others(&mut self, owner: &str, label: u32) -> bool {
+        let Some(users) = self.shared.get_mut(&label) else {
+            return false;
+        };
+        users.remove(owner);
+        let Some(next) = users.first().cloned() else {
+            self.shared.remove(&label);
+            return false;
+        };
+        if let Some(entry) = self.entries.get_mut(&label) {
+            entry.protocol = next;
+        }
+        true
     }
 
     /// Adds the configured route for a label, unless somebody else has the label.
@@ -145,6 +165,13 @@ impl LabelTable {
         self.changes.send_replace(());
     }
 
+    /// Whether labeled packets may come in through an interface
+    pub fn accepts(&self, interface: &str) -> bool {
+        let labels = self.lock();
+        let mut patterns = labels.interfaces.values().flatten();
+        patterns.any(|p| interface_matches(p, interface))
+    }
+
     /// The label for `purpose`, always the same until it is released. `None` if there are no more.
     pub fn assign(&self, owner: &str, purpose: &str) -> Option<u32> {
         let mut labels = self.lock();
@@ -201,8 +228,25 @@ impl LabelTable {
         true
     }
 
+    /// Like [`Self::set`], for a label that others may use for the same `purpose`.
+    pub fn share(&self, owner: &str, label: u32, purpose: &str, hops: Vec<Nexthop>) -> bool {
+        let mut labels = self.lock();
+        let is_shared = labels.shared.contains_key(&label) || labels.adopted.contains(&label);
+        let old = labels.entries.get(&label);
+        if old.is_some_and(|old| old.purpose != purpose || !is_shared) {
+            return false;
+        }
+        let protocol = old.map_or(owner, |old| &old.protocol).to_string();
+        labels.shared.entry(label).or_default().insert(owner.into());
+        drop(labels);
+        self.set(&protocol, label, purpose, Some(hops))
+    }
+
     pub fn release(&self, owner: &str, label: u32) {
         let mut labels = self.lock();
+        if labels.leave_to_others(owner, label) {
+            return;
+        }
         if labels.entries.get(&label).is_some_and(|e| e.protocol == owner) {
             labels.remove(label);
             drop(labels);
@@ -214,6 +258,12 @@ impl LabelTable {
     pub fn release_all(&self, owner: &str) {
         self.paths.release_all(owner);
         let mut labels = self.lock();
+        for label in labels.shared.keys().copied().collect::<Vec<_>>() {
+            let is_last = labels.shared[&label].iter().all(|user| user == owner);
+            if !is_last {
+                labels.leave_to_others(owner, label);
+            }
+        }
         let theirs = labels.entries.values().filter(|e| e.protocol == owner);
         let theirs: Vec<u32> = theirs.map(|e| e.label).collect();
         for label in &theirs {
@@ -515,6 +565,24 @@ mod tests {
         assert_eq!(count(1200).await, 1);
         cancel.cancel();
         task.await.unwrap();
+    }
+
+    #[test]
+    fn a_shared_label_goes_with_its_last_user() {
+        let table = LabelTable::default();
+        let hop = |ip: &str| vec![Nexthop::via(ip.parse().unwrap())];
+        assert!(table.share("a", 16_001, "x", hop("10.0.0.1")));
+        assert!(table.share("b", 16_001, "x", hop("10.0.0.2")));
+        assert!(!table.share("b", 16_001, "y", hop("10.0.0.2")));
+        assert!(!table.set("c", 16_001, "x", None));
+        assert_eq!(table.list()[0].hops, Some(hop("10.0.0.2")));
+        table.release("a", 16_001);
+        assert_eq!(table.list()[0].protocol, "b");
+        assert!(table.share("a", 16_001, "x", hop("10.0.0.1")));
+        table.release_all("b");
+        assert_eq!(table.list()[0].protocol, "a");
+        table.release_all("a");
+        assert_eq!(table.list(), []);
     }
 
     #[test]

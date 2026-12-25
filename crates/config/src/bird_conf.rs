@@ -2851,6 +2851,8 @@ fn parse_bgp_proto(
             link_state: false,
             flow_spec: FlowSpecMode::Off,
             overlays: Vec::new(),
+            segment_routing: None,
+            vpn_next_hop_self: false,
             confederation,
             confederation_member,
             aigp,
@@ -3490,6 +3492,7 @@ fn rpki_defaults(name: String) -> RpkiProtoConfig {
         ignore_max_length: false,
         roa_tables: Vec::new(),
         static_roas: Vec::new(),
+        static_aspas: Vec::new(),
         router_keys: Vec::new(),
     }
 }

@@ -5,6 +5,9 @@ use std::net::IpAddr;
 use iris_core::PathStep;
 use iris_types::te::{Groups, write_groups};
 
+use crate::lsp::{Abilities, tlvs};
+use crate::request::Problem;
+
 pub const HEADER: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,9 +19,12 @@ pub enum Kind {
     Notification = 5,
     Error = 6,
     Close = 7,
+    Report = 10,
+    Update = 11,
+    Initiate = 12,
 }
 
-const KINDS: [Kind; 7] = [
+const KINDS: [Kind; 10] = [
     Kind::Open,
     Kind::Keepalive,
     Kind::Request,
@@ -26,6 +32,9 @@ const KINDS: [Kind; 7] = [
     Kind::Notification,
     Kind::Error,
     Kind::Close,
+    Kind::Report,
+    Kind::Update,
+    Kind::Initiate,
 ];
 
 /// The class and type of an object
@@ -153,27 +162,32 @@ impl Message {
 }
 
 /// What a session is like (RFC 5440 7.3), in seconds
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
     /// 0: never
     pub keepalive: u8,
     pub dead: u8,
     pub number: u8,
+    pub abilities: Abilities,
 }
 
 impl Open {
-    pub fn object(self) -> Object {
-        Object::new(OPEN, [1 << 5, self.keepalive, self.dead, self.number])
+    pub fn object(&self) -> Object {
+        let mut body = vec![1 << 5, self.keepalive, self.dead, self.number];
+        self.abilities.write(&mut body);
+        Object::new(OPEN, body)
     }
 
-    pub fn read(object: &Object) -> Option<Self> {
-        match object.body[..] {
-            [first, keepalive, dead, number, ..] if first >> 5 == 1 => Some(Self {
-                keepalive,
-                dead,
-                number,
+    pub fn read(object: &Object) -> Result<Self, Problem> {
+        let malformed = (1, 1);
+        match &object.body[..] {
+            [first, keepalive, dead, number, rest @ ..] if first >> 5 == 1 => Ok(Self {
+                keepalive: *keepalive,
+                dead: *dead,
+                number: *number,
+                abilities: Abilities::read(&tlvs(rest).ok_or(malformed)?)?,
             }),
-            _ => None,
+            _ => Err(malformed),
         }
     }
 }

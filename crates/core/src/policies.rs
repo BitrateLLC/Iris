@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
 use iris_types::csid::Segment;
+use iris_types::te::Groups;
 use iris_types::{ExtCommunity, Nexthop, RouteAttrs, RouteDest, as_color};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -57,17 +58,54 @@ pub struct SegmentList {
     pub segments: Segments,
 }
 
+/// What leads packets into a policy (RFC 9256 6)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Binding {
+    /// Any free label
+    #[default]
+    Any,
+    Label(u32),
+    /// An SRv6 segment of this router
+    Sid(Ipv6Addr),
+}
+
+impl std::fmt::Display for Binding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Any => write!(f, "any"),
+            Self::Label(label) => write!(f, "{label}"),
+            Self::Sid(sid) => write!(f, "{sid}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SegmentKind {
+    Labels,
+    Sids,
+}
+
+/// What a path computation server should look for
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Computation {
+    pub kind: SegmentKind,
+    pub exclude: Groups,
+    pub include_any: Groups,
+    pub include_all: Groups,
+}
+
 /// One path that a policy could use
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Candidate {
     pub name: Option<String>,
     pub preference: u32,
-    /// The label that leads into the policy, or 0 if any will do
-    pub binding: u32,
-    /// Not without exactly that label
+    pub binding: Binding,
+    /// Not without exactly that label or segment
     pub binding_only: bool,
     pub drop_if_invalid: bool,
     pub lists: Vec<SegmentList>,
+    /// A path computation server finds the segments.
+    pub computed: Option<Computation>,
 }
 
 impl Candidate {
@@ -84,12 +122,12 @@ pub struct ActivePolicy {
 }
 
 /// For people to read
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicyEntry {
     pub key: PolicyKey,
     pub id: CandidateId,
     pub candidate: Candidate,
-    pub binding: Option<u32>,
+    pub binding: Option<Binding>,
     pub is_valid: bool,
     pub is_active: bool,
 }
@@ -101,13 +139,19 @@ struct Inner {
     /// By the protocol that has chosen them
     active: BTreeMap<PolicyKey, (String, Arc<ActivePolicy>)>,
     entries: BTreeMap<String, Vec<PolicyEntry>>,
+    /// The segments from servers, by the protocol that has got them
+    computed: BTreeMap<String, Found>,
 }
+
+type Found = BTreeMap<(PolicyKey, CandidateId), Vec<SegmentList>>;
 
 #[derive(Clone, Default)]
 pub struct PolicyTable {
     inner: Arc<StdMutex<Inner>>,
     proposals: watch::Sender<()>,
     changes: watch::Sender<()>,
+    /// Of anything that people can see
+    entries: watch::Sender<()>,
     was_used: Arc<AtomicBool>,
 }
 
@@ -151,6 +195,23 @@ impl PolicyTable {
         self.proposals.send_replace(());
     }
 
+    /// Makes these the only segments that a protocol has got from servers.
+    pub fn set_computed(&self, protocol: &str, all: Found) {
+        let mut inner = self.lock();
+        let old = inner.computed.insert(protocol.into(), all);
+        if old.unwrap_or_default() != inner.computed[protocol] {
+            drop(inner);
+            self.proposals.send_replace(());
+        }
+    }
+
+    /// The segments that servers have found for a path
+    pub fn computed(&self, key: PolicyKey, id: &CandidateId) -> Option<Vec<SegmentList>> {
+        let inner = self.lock();
+        let mut all = inner.computed.values();
+        all.find_map(|c| c.get(&(key, id.clone())).cloned())
+    }
+
     pub fn proposals(&self) -> watch::Receiver<()> {
         self.proposals.subscribe()
     }
@@ -174,7 +235,10 @@ impl PolicyTable {
         entries: Vec<PolicyEntry>,
     ) {
         let mut inner = self.lock();
-        inner.entries.insert(protocol.into(), entries);
+        let old = inner.entries.insert(protocol.into(), entries);
+        if old.as_ref() != inner.entries.get(protocol) {
+            self.entries.send_replace(());
+        }
         let theirs = inner.active.iter().filter(|(_, (p, _))| p == protocol);
         let is_same = theirs.clone().count() == all.len()
             && theirs
@@ -197,6 +261,11 @@ impl PolicyTable {
 
     pub fn subscribe(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
+    }
+
+    /// Tells when what [`Self::list`] returns has changed.
+    pub fn subscribe_entries(&self) -> watch::Receiver<()> {
+        self.entries.subscribe()
     }
 
     /// Whether there may be routes that take one
@@ -240,10 +309,12 @@ impl PolicyTable {
 
     pub fn release_all(&self, protocol: &str) {
         self.propose(protocol, BTreeMap::new());
+        self.set_computed(protocol, BTreeMap::new());
         let had_entries = self.lock().entries.contains_key(protocol);
         if had_entries {
             self.set_active(protocol, BTreeMap::new(), Vec::new());
             self.lock().entries.remove(protocol);
+            self.entries.send_replace(());
         }
     }
 }

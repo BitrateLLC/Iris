@@ -9,11 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv6Net};
+use iris_core::repair::Sids;
 use iris_types::{Nexthop, Sid, SidAction};
 
 use crate::db::{Db, Scope};
 use crate::engine::{Engine, Interface};
-use crate::extended::{link_parts, tlv, tlvs};
+use crate::extended::{link_parts, link_routers, tlv, tlvs};
 use crate::lsa::{IntraPrefixBody, Kind, Link, LinkTo, PREFIX_NO_UNICAST, ROUTER_BORDER};
 use crate::packet::{Reader, Version};
 use crate::spf::{BACKBONE, Input, Route, RouteKind, Tables, offer, way_to_router};
@@ -270,12 +271,65 @@ pub(crate) fn link_sids(
     out
 }
 
+/// The neighbor if there are several, the segment and the number of its behavior
+fn read_end_x(kind: u16, value: &[u8]) -> Option<(Option<Ipv4Addr>, Ipv6Addr, u16)> {
+    let mut r = Reader(value);
+    let behavior = r.u16()?;
+    r.take(6)?;
+    let router = match kind {
+        SUB_END_X => None,
+        SUB_LAN_END_X => Some(r.id()?),
+        _ => return None,
+    };
+    let sid = <[u8; 16]>::try_from(r.take(16)?).ok()?;
+    Some((router, sid.into(), behavior))
+}
+
 fn contains(area: &AreaConfig, sid: &Sid) -> bool {
     let mut nets = area.locators.iter();
     nets.any(|(net, _)| net.contains(&sid.address))
 }
 
 impl Engine {
+    /// The segments that backup paths can use, by area and algorithm
+    pub(crate) fn srv6_paths(&self) -> BTreeMap<(Ipv4Addr, u8), Sids<Ipv4Addr>> {
+        let mut out: BTreeMap<_, Sids<Ipv4Addr>> = BTreeMap::new();
+        if self.cfg.version != Version::V3 {
+            return out;
+        }
+        for area in &self.cfg.areas {
+            let scope = Scope::Area(area.id);
+            let mut all = announced(&self.db, scope);
+            all.retain(|_, locator| locator.route_type == INTRA_AREA);
+            for ((router, prefix), locator) in &all {
+                let sids = out.entry((area.id, locator.algorithm)).or_default();
+                for (sid, behavior, _) in locator.sids(*prefix) {
+                    sids.add(*router, None, sid, behavior);
+                }
+            }
+            if all.is_empty() {
+                continue;
+            }
+            for (from, link, value) in link_routers(&self.db, scope) {
+                for (kind, value) in tlvs(value) {
+                    let Some((to, sid, behavior)) = read_end_x(kind, value) else {
+                        continue;
+                    };
+                    // It has the algorithm of its locator.
+                    let mut own = all.iter().filter(|((router, _), _)| *router == from);
+                    let own = own.find(|((_, prefix), _)| prefix.contains(&sid));
+                    if let Some((_, locator)) = own
+                        && let Some(to) = to.or(link)
+                    {
+                        let sids = out.entry((area.id, locator.algorithm)).or_default();
+                        sids.add(from, Some(to), sid, behavior);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn has_locators(&self) -> bool {
         self.cfg.areas.iter().any(|area| !area.locators.is_empty())
     }

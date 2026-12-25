@@ -10,7 +10,7 @@
 - **过滤语言**：支持函数和集合，可以读写常见的 BGP 属性。
 - **除系统 libc 外不依赖任何 C 库**，包括加密库。
 
-Iris 还很年轻，没有在公网上长期运行过。BGP（包括 VPN 和 EVPN）、OSPF、IS-IS、LDP、VRRP、PIM、MSDP 和 NHRP 与 FRR 10.3 做过互通测试，Babel 和 RIP 与 FRR 和 BIRD 2.17 做过互通测试，BGP 和 OSPF 的部分功能也与 BIRD 做过测试。RIFT、RSVP-TE、PCEP、SR 策略、灵活算法和 BGPsec 只在运行 Iris 的路由器之间测试过。建议先在不重要的机器上试用。
+Iris 还很年轻，没有在公网上长期运行过。BGP（包括 VPN 和 EVPN）、OSPF、IS-IS、LDP、VRRP、PIM、MSDP、NHRP 和 PCEP 与 FRR 10.3 做过互通测试，Babel 和 RIP 与 FRR 和 BIRD 2.17 做过互通测试，BGP 和 OSPF 的部分功能也与 BIRD 做过测试。RIFT、RSVP-TE、SR 策略、ASPA 和 BGPsec 只在运行 Iris 的路由器之间测试过。建议先在不重要的机器上试用。
 
 ## 目录
 
@@ -87,10 +87,10 @@ sudo irisctl                            # 交互式控制台
 
 | 协议 | 已实现 | RFC | 限制 |
 | :--- | :--- | :--- | :--- |
-| **BGP-4** | 单会话承载 IPv4 和 IPv6 单播、iBGP 和 eBGP、路由反射器、路由服务器客户端、带 MPLS 标签的路由、向控制器提供拓扑（BGP-LS）、流规则（Flowspec）、经由 MPLS 和 SRv6 的 VPN、经由 VXLAN 的 EVPN、SR 策略、带签名的路径（BGPsec） | 见[下文](#bgp-细节) | |
+| **BGP-4** | 单会话承载 IPv4 和 IPv6 单播、iBGP 和 eBGP、路由反射器、路由服务器客户端、带 MPLS 标签的路由、向控制器提供拓扑（BGP-LS）、流规则（Flowspec）、经由 MPLS 和 SRv6 的 VPN、经由 VXLAN 和 MPLS 的 EVPN、SR 策略、带签名的路径（BGPsec） | 见[下文](#bgp-细节) | |
 | **OSPFv2** | 多区域、Stub 区域和 NSSA、边界路由器和地址汇总、虚链路、全部网络类型、一条链路属于多个区域、ECMP、快速重路由（LFA、远端 LFA、TI-LFA）、Stub 路由器、链路平滑下线、不透明 LSA、基于 MPLS 的分段路由、灵活算法、流量工程、Iris 自身和邻居的优雅重启、明文、MD5 和 HMAC-SHA 认证、BFD | [2328](https://www.rfc-editor.org/rfc/rfc2328)、[1793](https://www.rfc-editor.org/rfc/rfc1793)、[3101](https://www.rfc-editor.org/rfc/rfc3101)、[3509](https://www.rfc-editor.org/rfc/rfc3509)、[3623](https://www.rfc-editor.org/rfc/rfc3623)、[5250](https://www.rfc-editor.org/rfc/rfc5250)、[5709](https://www.rfc-editor.org/rfc/rfc5709)、[6987](https://www.rfc-editor.org/rfc/rfc6987)、[7474](https://www.rfc-editor.org/rfc/rfc7474)、[7684](https://www.rfc-editor.org/rfc/rfc7684)、[7770](https://www.rfc-editor.org/rfc/rfc7770)、[8665](https://www.rfc-editor.org/rfc/rfc8665)、[5185](https://www.rfc-editor.org/rfc/rfc5185)、[5286](https://www.rfc-editor.org/rfc/rfc5286)、[5613](https://www.rfc-editor.org/rfc/rfc5613)、[7490](https://www.rfc-editor.org/rfc/rfc7490)、[8042](https://www.rfc-editor.org/rfc/rfc8042)、[8379](https://www.rfc-editor.org/rfc/rfc8379)、[8405](https://www.rfc-editor.org/rfc/rfc8405)、[9355](https://www.rfc-editor.org/rfc/rfc9355)、[9855](https://www.rfc-editor.org/rfc/rfc9855) | |
 | **OSPFv3** | 用于 IPv6 或 IPv4，功能与版本 2 相同，分段路由还可以使用 SRv6；HMAC-SHA 认证 | [5340](https://www.rfc-editor.org/rfc/rfc5340)、[5187](https://www.rfc-editor.org/rfc/rfc5187)、[7166](https://www.rfc-editor.org/rfc/rfc7166)、[8362](https://www.rfc-editor.org/rfc/rfc8362)、[9513](https://www.rfc-editor.org/rfc/rfc9513)、[5838](https://www.rfc-editor.org/rfc/rfc5838)、[8666](https://www.rfc-editor.org/rfc/rfc8666) | |
-| **IS-IS** | IPv4 和 IPv6、两个 level、点到点和广播链路、多拓扑、主机名、路由泄漏、流量工程属性、认证、BFD；协助邻居重启 | [1195](https://www.rfc-editor.org/rfc/rfc1195)、[5308](https://www.rfc-editor.org/rfc/rfc5308)、[5120](https://www.rfc-editor.org/rfc/rfc5120)、[5130](https://www.rfc-editor.org/rfc/rfc5130)、[5301](https://www.rfc-editor.org/rfc/rfc5301)、[5302](https://www.rfc-editor.org/rfc/rfc5302)、[5303](https://www.rfc-editor.org/rfc/rfc5303)、[5304](https://www.rfc-editor.org/rfc/rfc5304)、[5305](https://www.rfc-editor.org/rfc/rfc5305)、[5306](https://www.rfc-editor.org/rfc/rfc5306)、[5309](https://www.rfc-editor.org/rfc/rfc5309)、[5310](https://www.rfc-editor.org/rfc/rfc5310)、[6232](https://www.rfc-editor.org/rfc/rfc6232)、[7775](https://www.rfc-editor.org/rfc/rfc7775)、[7987](https://www.rfc-editor.org/rfc/rfc7987)、[8570](https://www.rfc-editor.org/rfc/rfc8570) | 只能在以太网上运行，不支持分段路由，Iris 自身没有优雅重启 |
+| **IS-IS** | IPv4 和 IPv6、两个 level、点到点和广播链路、多拓扑、主机名、路由泄漏、流量工程属性、MPLS 和 SRv6 分段路由、灵活算法、快速重路由（LFA、远端 LFA、TI-LFA）、Iris 自身和邻居的优雅重启、认证、BFD | [1195](https://www.rfc-editor.org/rfc/rfc1195)、[5308](https://www.rfc-editor.org/rfc/rfc5308)、[5120](https://www.rfc-editor.org/rfc/rfc5120)、[5130](https://www.rfc-editor.org/rfc/rfc5130)、[5301](https://www.rfc-editor.org/rfc/rfc5301)、[5302](https://www.rfc-editor.org/rfc/rfc5302)、[5303](https://www.rfc-editor.org/rfc/rfc5303)、[5304](https://www.rfc-editor.org/rfc/rfc5304)、[5305](https://www.rfc-editor.org/rfc/rfc5305)、[5306](https://www.rfc-editor.org/rfc/rfc5306)、[5309](https://www.rfc-editor.org/rfc/rfc5309)、[5310](https://www.rfc-editor.org/rfc/rfc5310)、[6232](https://www.rfc-editor.org/rfc/rfc6232)、[7775](https://www.rfc-editor.org/rfc/rfc7775)、[7987](https://www.rfc-editor.org/rfc/rfc7987)、[8570](https://www.rfc-editor.org/rfc/rfc8570)、[5286](https://www.rfc-editor.org/rfc/rfc5286)、[7490](https://www.rfc-editor.org/rfc/rfc7490)、[7794](https://www.rfc-editor.org/rfc/rfc7794)、[8405](https://www.rfc-editor.org/rfc/rfc8405)、[8491](https://www.rfc-editor.org/rfc/rfc8491)、[8667](https://www.rfc-editor.org/rfc/rfc8667)、[8706](https://www.rfc-editor.org/rfc/rfc8706)、[9350](https://www.rfc-editor.org/rfc/rfc9350)、[9352](https://www.rfc-editor.org/rfc/rfc9352)、[9479](https://www.rfc-editor.org/rfc/rfc9479)、[9855](https://www.rfc-editor.org/rfc/rfc9855) | 只能在以太网上运行 |
 | **RIP** | IPv4 使用版本 2，IPv6 使用 RIPng；明文、MD5 和 HMAC-SHA 认证 | [2453](https://www.rfc-editor.org/rfc/rfc2453)、[2080](https://www.rfc-editor.org/rfc/rfc2080)、[2082](https://www.rfc-editor.org/rfc/rfc2082)、[4822](https://www.rfc-editor.org/rfc/rfc4822) | 不支持版本 1 |
 | **RIFT** | 用于数据中心：自动确定层级、向上使用默认路由、故障后通告具体路由、减少泛洪、按带宽分配流量、认证、BFD | [9692](https://www.rfc-editor.org/rfc/rfc9692) | 自身不发布键值信息，不支持移动性 |
 | **Babel** | IPv4 和 IPv6 路由、IPv4 使用 IPv6 下一跳、按源地址区分的路由、可行距离、路由请求和序号请求、触发更新、按实测延迟计算开销、认证 | [8966](https://www.rfc-editor.org/rfc/rfc8966)、[8967](https://www.rfc-editor.org/rfc/rfc8967)、[9079](https://www.rfc-editor.org/rfc/rfc9079)、[9229](https://www.rfc-editor.org/rfc/rfc9229)、[9467](https://www.rfc-editor.org/rfc/rfc9467)、[9616](https://www.rfc-editor.org/rfc/rfc9616) | |
@@ -113,24 +113,24 @@ sudo irisctl                            # 交互式控制台
 | :--- | :--- | :--- | :--- |
 | **MPLS** | 静态标签、给路由加标签，由 Linux 内核转发 | [3031](https://www.rfc-editor.org/rfc/rfc3031)、[3032](https://www.rfc-editor.org/rfc/rfc3032) | 需要自行加载内核模块 |
 | **LDP** | IPv4 和 IPv6、Downstream Unsolicited、优雅重启、与 OSPF 同步、远端 LFA 所需的会话、TCP MD5、TTL 安全检查 | [5036](https://www.rfc-editor.org/rfc/rfc5036)、[7552](https://www.rfc-editor.org/rfc/rfc7552)、[6720](https://www.rfc-editor.org/rfc/rfc6720)、[3478](https://www.rfc-editor.org/rfc/rfc3478)、[5443](https://www.rfc-editor.org/rfc/rfc5443)、[5561](https://www.rfc-editor.org/rfc/rfc5561)、[5918](https://www.rfc-editor.org/rfc/rfc5918)、[5919](https://www.rfc-editor.org/rfc/rfc5919) | |
-| **SRv6** | 静态段（End、End.X、End.DX4、End.DX6、End.DT4、End.DT6、End.DT46）、经由段的路由；由 OSPFv3 和 BGP 通告；压缩段 | [8754](https://www.rfc-editor.org/rfc/rfc8754)、[8986](https://www.rfc-editor.org/rfc/rfc8986)、[9513](https://www.rfc-editor.org/rfc/rfc9513)、[9252](https://www.rfc-editor.org/rfc/rfc9252)、[9800](https://www.rfc-editor.org/rfc/rfc9800) | 不支持备份路径 |
+| **SRv6** | 静态段（End、End.X、End.DX4、End.DX6、End.DT4、End.DT6、End.DT46）、经由段的路由、IPv6 的备份路径；由 OSPFv3、IS-IS 和 BGP 通告；压缩段 | [8754](https://www.rfc-editor.org/rfc/rfc8754)、[8986](https://www.rfc-editor.org/rfc/rfc8986)、[9513](https://www.rfc-editor.org/rfc/rfc9513)、[9252](https://www.rfc-editor.org/rfc/rfc9252)、[9800](https://www.rfc-editor.org/rfc/rfc9800)、[9352](https://www.rfc-editor.org/rfc/rfc9352) | IPv4 没有备份路径 |
 
 ### VPN 与流量工程
 
 | 协议 | 已实现 | RFC | 限制 |
 | :--- | :--- | :--- | :--- |
-| **L3VPN** | 通过 BGP 传递 VRF 的 IPv4 和 IPv6 路由，经由 MPLS、SRv6 或 VXLAN；只发送对方需要的路由 | [4364](https://www.rfc-editor.org/rfc/rfc4364)、[4659](https://www.rfc-editor.org/rfc/rfc4659)、[4684](https://www.rfc-editor.org/rfc/rfc4684)、[9252](https://www.rfc-editor.org/rfc/rfc9252)、[9135](https://www.rfc-editor.org/rfc/rfc9135)、[9136](https://www.rfc-editor.org/rfc/rfc9136) | 不支持跨 AS 的 option B |
-| **EVPN** | 通过 VXLAN 连接以太网：主机位置、主机迁移、广播报文；网络之间的路由 | [7432](https://www.rfc-editor.org/rfc/rfc7432)、[8365](https://www.rfc-editor.org/rfc/rfc8365)、[9135](https://www.rfc-editor.org/rfc/rfc9135)、[9136](https://www.rfc-editor.org/rfc/rfc9136) | 不支持 multihoming 和 MPLS，每个网络需要一个 VXLAN 设备 |
-| **SR 策略** | 让带颜色的路由走由 MPLS 标签或 SRv6 段组成的路径，来自配置或 BGP，支持权重、备选路径和绑定标签 | [9256](https://www.rfc-editor.org/rfc/rfc9256)、[9830](https://www.rfc-editor.org/rfc/rfc9830)、[9012](https://www.rfc-editor.org/rfc/rfc9012)、[9800](https://www.rfc-editor.org/rfc/rfc9800) | 不支持 SRv6 绑定段 |
-| **灵活算法** | 按延迟等度量计算最短路径，或避开某些链路；由 OSPF 用于 MPLS 和 SRv6 | [9350](https://www.rfc-editor.org/rfc/rfc9350)、[7308](https://www.rfc-editor.org/rfc/rfc7308)、[7471](https://www.rfc-editor.org/rfc/rfc7471)、[9492](https://www.rfc-editor.org/rfc/rfc9492) | 没有备份路径，不支持 IS-IS |
-| **RSVP-TE** | 预留带宽、带优先级的隧道，路径可以自动计算或手工指定 | [2205](https://www.rfc-editor.org/rfc/rfc2205)、[3209](https://www.rfc-editor.org/rfc/rfc3209)、[2210](https://www.rfc-editor.org/rfc/rfc2210)、[3630](https://www.rfc-editor.org/rfc/rfc3630)、[5329](https://www.rfc-editor.org/rfc/rfc5329)、[5305](https://www.rfc-editor.org/rfc/rfc5305) | 仅限 IPv4，不支持快速重路由和刷新缩减 |
-| **PCEP** | 向其他服务器查询路径，或为其他路由器计算路径 | [5440](https://www.rfc-editor.org/rfc/rfc5440) | 服务器不能主动修改路径（RFC 8231） |
+| **L3VPN** | 通过 BGP 传递 VRF 的 IPv4 和 IPv6 路由，经由 MPLS、SRv6 或 VXLAN；只发送对方需要的路由；跨 AS 支持 option A、B 和 C | [4364](https://www.rfc-editor.org/rfc/rfc4364)、[4659](https://www.rfc-editor.org/rfc/rfc4659)、[4684](https://www.rfc-editor.org/rfc/rfc4684)、[9252](https://www.rfc-editor.org/rfc/rfc9252)、[9135](https://www.rfc-editor.org/rfc/rfc9135)、[9136](https://www.rfc-editor.org/rfc/rfc9136) | |
+| **EVPN** | 通过 VXLAN 或 MPLS 连接以太网：主机位置、主机迁移、广播报文；一条链路接多台路由器（multihoming）；组播只发往需要的地方（IGMP 和 MLD 代理）；网络之间的路由 | [7432](https://www.rfc-editor.org/rfc/rfc7432)、[8365](https://www.rfc-editor.org/rfc/rfc8365)、[9135](https://www.rfc-editor.org/rfc/rfc9135)、[9136](https://www.rfc-editor.org/rfc/rfc9136)、[8584](https://www.rfc-editor.org/rfc/rfc8584)、[9251](https://www.rfc-editor.org/rfc/rfc9251) | 每个网络需要一个 VXLAN 设备 |
+| **SR 策略** | 让带颜色的路由走由 MPLS 标签或 SRv6 段组成的路径，来自配置、BGP 或 PCEP 服务器，支持权重、备选路径，以及绑定标签或绑定段 | [9256](https://www.rfc-editor.org/rfc/rfc9256)、[9830](https://www.rfc-editor.org/rfc/rfc9830)、[9012](https://www.rfc-editor.org/rfc/rfc9012)、[9800](https://www.rfc-editor.org/rfc/rfc9800) | |
+| **灵活算法** | 按延迟等度量计算最短路径，或避开某些链路；由 OSPF 和 IS-IS 用于 MPLS 和 SRv6，也有备份路径 | [9350](https://www.rfc-editor.org/rfc/rfc9350)、[7308](https://www.rfc-editor.org/rfc/rfc7308)、[7471](https://www.rfc-editor.org/rfc/rfc7471)、[9492](https://www.rfc-editor.org/rfc/rfc9492) | |
+| **RSVP-TE** | 预留带宽、带优先级的隧道，路径可以自动计算或手工指定；用旁路隧道绕过故障的链路和路由器（快速重路由）；刷新缩减 | [2205](https://www.rfc-editor.org/rfc/rfc2205)、[3209](https://www.rfc-editor.org/rfc/rfc3209)、[2210](https://www.rfc-editor.org/rfc/rfc2210)、[3630](https://www.rfc-editor.org/rfc/rfc3630)、[5329](https://www.rfc-editor.org/rfc/rfc5329)、[5305](https://www.rfc-editor.org/rfc/rfc5305)、[2961](https://www.rfc-editor.org/rfc/rfc2961)、[4090](https://www.rfc-editor.org/rfc/rfc4090)、[4558](https://www.rfc-editor.org/rfc/rfc4558)、[8370](https://www.rfc-editor.org/rfc/rfc8370)、[8796](https://www.rfc-editor.org/rfc/rfc8796)、[9705](https://www.rfc-editor.org/rfc/rfc9705) | 仅限 IPv4，不支持一对一备份 |
+| **PCEP** | 向其他服务器查询路径，或为其他路由器计算路径；服务器可以修改和创建隧道及 SR 策略 | [5440](https://www.rfc-editor.org/rfc/rfc5440)、[8231](https://www.rfc-editor.org/rfc/rfc8231)、[8281](https://www.rfc-editor.org/rfc/rfc8281)、[8408](https://www.rfc-editor.org/rfc/rfc8408)、[8664](https://www.rfc-editor.org/rfc/rfc8664)、[8697](https://www.rfc-editor.org/rfc/rfc8697)、[9603](https://www.rfc-editor.org/rfc/rfc9603)、[9604](https://www.rfc-editor.org/rfc/rfc9604)、[9862](https://www.rfc-editor.org/rfc/rfc9862) | SR 路径需要有状态的服务器 |
 
 ### 验证与监控
 
 | 协议 | 已实现 | RFC | 限制 |
 | :--- | :--- | :--- | :--- |
-| **RPKI-to-Router** | 版本 0 和 1、增量更新、BGPsec 路由器公钥、多个验证器、可按来源分表、静态 ROA、TCP 或 SSH 连接 | [6810](https://www.rfc-editor.org/rfc/rfc6810)、[8210](https://www.rfc-editor.org/rfc/rfc8210)、[6811](https://www.rfc-editor.org/rfc/rfc6811) | 不支持版本 2（ASPA） |
+| **RPKI-to-Router** | 版本 0 到 2、增量更新、BGPsec 路由器公钥、AS 授权的上游（ASPA）、多个验证器、可按来源分表、静态 ROA 和 ASPA、TCP 或 SSH 连接 | [6810](https://www.rfc-editor.org/rfc/rfc6810)、[8210](https://www.rfc-editor.org/rfc/rfc8210)、[6811](https://www.rfc-editor.org/rfc/rfc6811) | 版本 2 和 ASPA 尚未成为 RFC，按草案实现 |
 | **BMP** | 版本 3：每个邻居的最优 BGP 路由、邻居发来的和发给邻居的路由、本地路由表、路由数量统计 | [7854](https://www.rfc-editor.org/rfc/rfc7854)、[9069](https://www.rfc-editor.org/rfc/rfc9069)、[8671](https://www.rfc-editor.org/rfc/rfc8671)、[9736](https://www.rfc-editor.org/rfc/rfc9736)、[9972](https://www.rfc-editor.org/rfc/rfc9972) | 每个配置块对应一个采集器 |
 | **MRT** | 定期导出路由表快照（TABLE_DUMP_V2），也支持同一邻居的多条路径 | [6396](https://www.rfc-editor.org/rfc/rfc6396)、[8050](https://www.rfc-editor.org/rfc/rfc8050) | 不记录单条更新 |
 | **YANG** | 接口、协议、路由、OSPF、BFD 和 Babel 的状态，格式为 JSON 或 XML | [7951](https://www.rfc-editor.org/rfc/rfc7951)、[8343](https://www.rfc-editor.org/rfc/rfc8343)、[8344](https://www.rfc-editor.org/rfc/rfc8344)、[8349](https://www.rfc-editor.org/rfc/rfc8349)、[9647](https://www.rfc-editor.org/rfc/rfc9647)、[9129](https://www.rfc-editor.org/rfc/rfc9129)、[9314](https://www.rfc-editor.org/rfc/rfc9314) | |
@@ -156,15 +156,16 @@ sudo irisctl                            # 交互式控制台
 | 按请求丢弃流量（黑洞） | [7999](https://www.rfc-editor.org/rfc/rfc7999) |
 | 路由抖动抑制 | [2439](https://www.rfc-editor.org/rfc/rfc2439)、[7196](https://www.rfc-editor.org/rfc/rfc7196) |
 | TTL 安全（GTSM）、TCP MD5 签名、TCP-AO | [5082](https://www.rfc-editor.org/rfc/rfc5082)、[2385](https://www.rfc-editor.org/rfc/rfc2385)、[5925](https://www.rfc-editor.org/rfc/rfc5925)、[5926](https://www.rfc-editor.org/rfc/rfc5926) |
-| 带 MPLS 标签的路由 | [8277](https://www.rfc-editor.org/rfc/rfc8277) |
+| 带 MPLS 标签的路由，也可以全网使用同一标签（分段路由） | [8277](https://www.rfc-editor.org/rfc/rfc8277)、[8669](https://www.rfc-editor.org/rfc/rfc8669) |
 | 向控制器提供拓扑（BGP-LS），包括分段路由 | [9552](https://www.rfc-editor.org/rfc/rfc9552)、[9085](https://www.rfc-editor.org/rfc/rfc9085)、[9514](https://www.rfc-editor.org/rfc/rfc9514) |
 | IPv4 和 IPv6 的 VPN 路由，只发送对方需要的 | [4364](https://www.rfc-editor.org/rfc/rfc4364)、[4659](https://www.rfc-editor.org/rfc/rfc4659)、[4684](https://www.rfc-editor.org/rfc/rfc4684) |
-| EVPN | [7432](https://www.rfc-editor.org/rfc/rfc7432)、[8365](https://www.rfc-editor.org/rfc/rfc8365)、[9135](https://www.rfc-editor.org/rfc/rfc9135)、[9136](https://www.rfc-editor.org/rfc/rfc9136) |
+| EVPN | [7432](https://www.rfc-editor.org/rfc/rfc7432)、[8365](https://www.rfc-editor.org/rfc/rfc8365)、[8584](https://www.rfc-editor.org/rfc/rfc8584)、[9135](https://www.rfc-editor.org/rfc/rfc9135)、[9136](https://www.rfc-editor.org/rfc/rfc9136)、[9251](https://www.rfc-editor.org/rfc/rfc9251) |
 | SR 策略，以及按颜色选择策略的路由 | [9830](https://www.rfc-editor.org/rfc/rfc9830)、[9012](https://www.rfc-editor.org/rfc/rfc9012) |
+| 检查路径是否符合各 AS 授权的上游（ASPA） | 草案 |
 | 带签名的路径（BGPsec） | [8205](https://www.rfc-editor.org/rfc/rfc8205)、[8208](https://www.rfc-editor.org/rfc/rfc8208) |
 | 经由 SRv6 的 IPv4 和 IPv6 路由 | [9252](https://www.rfc-editor.org/rfc/rfc9252) |
 | 流规则及其校验 | [8955](https://www.rfc-editor.org/rfc/rfc8955)、[8956](https://www.rfc-editor.org/rfc/rfc8956)、[9117](https://www.rfc-editor.org/rfc/rfc9117) |
-| 长时间优雅重启（协助邻居） | [9494](https://www.rfc-editor.org/rfc/rfc9494) |
+| Iris 自身和邻居的长时间优雅重启 | [9494](https://www.rfc-editor.org/rfc/rfc9494) |
 | 突破原有长度限制的消息和 OPEN 参数 | [8654](https://www.rfc-editor.org/rfc/rfc8654)、[9072](https://www.rfc-editor.org/rfc/rfc9072) |
 | 累计 IGP 度量（AIGP）、条件相同时保留较早的路由 | [7311](https://www.rfc-editor.org/rfc/rfc7311)、[5004](https://www.rfc-editor.org/rfc/rfc5004) |
 
@@ -181,7 +182,7 @@ sudo irisctl                            # 交互式控制台
 
 ## 依赖
 
-Iris 使用 Rust 2024 edition。下表是全部直接依赖；最后一列是最近一次测试使用的版本，当时的 Rust 版本是 1.100.1。
+Iris 使用 Rust 2024 edition。下表是全部直接依赖；最后一列是最近一次测试使用的版本，当时的 Rust 版本是 1.101.0。
 
 | Crate | 用途 | 版本要求 | 测试版本 |
 | :--- | :--- | :--- | :--- |
@@ -191,11 +192,10 @@ Iris 使用 Rust 2024 edition。下表是全部直接依赖；最后一列是最
 | `async-trait` | trait 中的异步方法 | 0.1 | 0.1.92 |
 | `socket2` | 原始套接字和套接字选项 | 0.6 | 0.6.7 |
 | `ipnet` | IP 前缀 | 2 | 2.12.3 |
-| `rtnetlink` | 内核的路由、地址和接口 | 0.14 | 0.14.1 |
-| `netlink-packet-core` | Netlink 消息 | 0.7 | 0.7.0 |
-| `netlink-packet-route` | 与路由有关的 Netlink 消息 | 0.19 | 0.19.0 |
-| `netlink-packet-utils` | 与 MPLS 和 SRv6 有关的 Netlink 消息 | 0.5 | 0.5.2 |
-| `netlink-sys` | Netlink 套接字 | 0.8 | 0.8.8 |
+| `rtnetlink` | 内核的路由、地址和接口 | 0.24 | 0.24.0 |
+| `netlink-packet-core` | Netlink 消息 | 0.9 | 0.9.0 |
+| `netlink-packet-route` | 与路由有关的 Netlink 消息 | 0.34 | 0.34.0 |
+| `netlink-sys` | Netlink 套接字 | 0.9 | 0.9.0 |
 | `hmac` | 报文认证 | 0.13 | 0.13.0 |
 | `sha1` | 报文认证 | 0.11 | 0.11.0 |
 | `sha2` | 报文认证 | 0.11 | 0.11.3 |
@@ -219,7 +219,7 @@ CI 不允许依赖树中出现 `ring`、`aws-lc`、`openssl`、`boring`、`mbedt
 
 ## 路线图
 
-原先计划的功能都已完成，目前的限制见上面各表的最后一列。ASPA 和 RPKI-to-Router 版本 2 会在成为 RFC 之后再实现。
+原先计划的功能都已完成，目前的限制见上面各表的最后一列。ASPA 和 RPKI-to-Router 版本 2 成为 RFC 之前如有变化，会随之调整。
 
 ## 项目结构
 

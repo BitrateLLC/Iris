@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use ipnet::IpNet;
 use iris_auth::{MacAlgorithm, OspfAuth};
 use iris_types::csid::SidStructure;
-use iris_types::te::{AlgorithmDefinition, LinkTe, Metric};
+use iris_types::te::{AlgorithmDefinition, LastHop, LinkTe, Metric, PrefixSid};
 use iris_types::{BfdTimers, InterfaceInfo, NetAddr, Nexthop, Sid, SidAction, SpfDelay};
 
 use crate::db::Scope;
@@ -17,8 +17,8 @@ use crate::lsa::Kind;
 use crate::packet::{INITIAL_SEQ, Lsa, LsaKey, Version};
 use crate::spf::{self, Contender, Route, RouteKind};
 use crate::{
-    AlgorithmConfig, AreaConfig, AreaKind, InterfaceConfig, LastHop, NetworkType, PrefixSid, Range,
-    SegmentRouting, Settings, VirtualLinkConfig,
+    AreaConfig, AreaKind, InterfaceConfig, NetworkType, Range, SegmentRouting, Settings,
+    VirtualLinkConfig,
 };
 
 use AreaKind::{Normal, Nssa, Stub};
@@ -1126,6 +1126,7 @@ fn locators_and_segments() {
         address: address.parse().unwrap(),
         action,
         next: None,
+        psp: false,
     };
     let sids = vec![
         sid("fc00:2::1", SidAction::End),
@@ -1774,6 +1775,42 @@ fn rfc7490_a_relay_in_a_ring() {
 }
 
 #[test]
+fn srv6_backups_in_a_ring() {
+    let mut sim = Sim::new(V3, 5, &[(0, Normal)]);
+    let locator = |algorithm: u8, node| format!("fc00:{algorithm}:{node}::");
+    for node in 0..5 {
+        let net = |algorithm| format!("{}/48", locator(algorithm, node)).parse().unwrap();
+        sim.configure(node, |s| {
+            s.fast_reroute = true;
+            s.algorithms = vec![(128, Some(AlgorithmDefinition::default()))];
+            s.areas[0].locators = vec![(net(0), 0), (net(128), 128)];
+        });
+        let sids = [0, 128].map(|algorithm| Sid {
+            address: format!("{}1", locator(algorithm, node)).parse().unwrap(),
+            action: SidAction::End,
+            next: None,
+            psp: true,
+        });
+        sim.nodes[node].engine.set_sids(sids.to_vec());
+    }
+    for node in 0..5 {
+        sim.link(0, PointToPoint, &[node, (node + 1) % 5]);
+    }
+    sim.run(60);
+    let engine = &mut sim.nodes[0].engine;
+    engine.reroute(|hop| hop.index == 1);
+    for algorithm in [0, 128] {
+        let prefix = net(&format!("{}/48", locator(algorithm, 1)));
+        let hop = engine.tables().routes[&prefix].hops.first().unwrap();
+        let hop = engine.nexthop(prefix, hop);
+        // The last router that the neighbor does not reach through us
+        let relay = format!("{}1", locator(algorithm, 2)).parse().unwrap();
+        assert_eq!((hop.segments, hop.inserted), (vec![relay], true));
+        assert_eq!(hop.gateway, Some("fe80::4:5".parse().unwrap()));
+    }
+}
+
+#[test]
 fn rfc5443_no_traffic_without_labels() {
     let mut sim = Sim::new(V2, 2, &[(0, Normal)]);
     sim.configure(0, |s| s.areas[0].interfaces[0].ldp_sync = true);
@@ -1843,12 +1880,12 @@ fn rfc9350_paths_by_other_rules() {
                 // Only 3 says what they are, and 2 does not know the other one.
                 let is_known = |number: &u8| node != 2 || *number == 128;
                 let algorithms = [128, 129].into_iter().filter(is_known);
-                let algorithms = algorithms.map(|number| AlgorithmConfig {
-                    number,
-                    definition: (node == 3).then(|| match number {
+                let algorithms = algorithms.map(|number| {
+                    let definition = (node == 3).then(|| match number {
                         128 => definition(Metric::Delay, &[1]),
                         _ => definition(Metric::Te, &[]),
-                    }),
+                    });
+                    (number, definition)
                 });
                 s.algorithms = algorithms.collect();
                 s.exports = node == 4;
@@ -1920,7 +1957,7 @@ fn rfc9350_paths_by_other_rules() {
             assert_eq!(sim.route(0, "fc00:1:4::/48").unwrap().cost, 205);
         }
         // Without a definition, nobody can take part any more.
-        sim.configure(3, |s| s.algorithms[0].definition = None);
+        sim.configure(3, |s| s.algorithms[0].1 = None);
         sim.run(90);
         assert_eq!(sim.label(0, 16_103), None);
         assert_eq!(sim.label(0, 16_203), to(0, 1, 16_203));

@@ -127,6 +127,28 @@ impl FromStr for Rd {
 )]
 pub struct Esi(pub [u8; 10]);
 
+impl Esi {
+    /// No link is shared.
+    pub const NONE: Self = Self([0; 10]);
+
+    /// The route target of the routers on the link (RFC 7432 7.6)
+    pub fn target(self) -> u64 {
+        let [_, a, b, c, d, e, f, ..] = self.0;
+        u64::from_be_bytes([6, 2, a, b, c, d, e, f])
+    }
+}
+
+impl FromStr for Esi {
+    type Err = ();
+
+    /// Hexadecimal numbers with colons
+    fn from_str(s: &str) -> Result<Self, ()> {
+        let bytes: Result<Vec<u8>, _> = s.split(':').map(|b| u8::from_str_radix(b, 16)).collect();
+        let bytes = bytes.map_err(drop)?;
+        bytes.try_into().map(Self).map_err(drop)
+    }
+}
+
 impl fmt::Display for Esi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_hex(f, &self.0)
@@ -148,6 +170,20 @@ pub struct Mac(pub [u8; 6]);
 impl fmt::Display for Mac {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_hex(f, &self.0)
+    }
+}
+
+/// Packets for many receivers; `None` stands for all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Stream {
+    pub source: Option<IpAddr>,
+    pub group: Option<IpAddr>,
+}
+
+impl fmt::Display for Stream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let show = |ip: Option<IpAddr>| ip.map_or("*".into(), |ip| ip.to_string());
+        write!(f, "({}, {})", show(self.source), show(self.group))
     }
 }
 
@@ -195,6 +231,23 @@ pub enum OverlayKey {
         tag: u32,
         net: NetAddr,
     },
+    /// Type 6 (RFC 9251): somebody behind a router wants a stream.
+    Listener {
+        rd: Rd,
+        tag: u32,
+        stream: Stream,
+        router: IpAddr,
+    },
+    /// Types 7 and 8: the same about a link, for the other routers there. `is_leaving`: maybe
+    /// nobody wants it any more.
+    SegmentListener {
+        rd: Rd,
+        esi: Esi,
+        tag: u32,
+        stream: Stream,
+        router: IpAddr,
+        is_leaving: bool,
+    },
     Policy {
         distinguisher: u32,
         color: u32,
@@ -209,6 +262,10 @@ pub struct OverlayInfo {
     pub gateway: Option<IpAddr>,
     /// MPLS labels in VPNs, else the field as it is, which is a VNI with VXLAN
     pub labels: Vec<u32>,
+    /// For listeners: the versions of IGMP or MLD, and whether they want all but some sources
+    pub flags: u8,
+    /// How long those on a link have to say that they still want a stream, in seconds
+    pub response_time: u8,
 }
 
 /// What stands in place of a label when a route is withdrawn (RFC 8277 2.4)
@@ -378,7 +435,7 @@ impl OverlayKey {
         let rd = Rd(u64::from_be_bytes(take(field)?));
         let mut info = OverlayInfo::default();
         let esi = match kind {
-            3 => Esi::default(),
+            3 | 6 => Esi::default(),
             _ => Esi(take(field)?),
         };
         let tag = match kind {
@@ -421,6 +478,34 @@ impl OverlayKey {
                 info.labels.push(take_label(field)?);
                 let net = net.trunc().into();
                 Self::Prefix { rd, tag, net }
+            }
+            6..=8 => {
+                let stream = Stream {
+                    source: take_ip(field)?,
+                    group: take_ip(field)?,
+                };
+                let router = take_ip(field)??;
+                if kind == 8 {
+                    let [_, _, _, _, time] = take(field)?;
+                    info.response_time = time;
+                }
+                [info.flags] = take(field)?;
+                match kind {
+                    6 => Self::Listener {
+                        rd,
+                        tag,
+                        stream,
+                        router,
+                    },
+                    _ => Self::SegmentListener {
+                        rd,
+                        esi,
+                        tag,
+                        stream,
+                        router,
+                        is_leaving: kind == 8,
+                    },
+                }
             }
             _ => return None,
         };
@@ -530,6 +615,40 @@ impl OverlayKey {
                 value.extend(label(0));
                 evpn(5, value, out);
             }
+            Self::Listener {
+                rd,
+                tag,
+                stream,
+                router,
+            } => {
+                value.extend(rd.0.to_be_bytes());
+                value.extend(tag.to_be_bytes());
+                for ip in [stream.source, stream.group, Some(*router)] {
+                    put_long_ip(ip, &mut value);
+                }
+                value.push(rest.flags);
+                evpn(6, value, out);
+            }
+            Self::SegmentListener {
+                rd,
+                esi,
+                tag,
+                stream,
+                router,
+                is_leaving,
+            } => {
+                value.extend(rd.0.to_be_bytes());
+                value.extend(esi.0);
+                value.extend(tag.to_be_bytes());
+                for ip in [stream.source, stream.group, Some(*router)] {
+                    put_long_ip(ip, &mut value);
+                }
+                if *is_leaving {
+                    value.extend([0, 0, 0, 0, rest.response_time]);
+                }
+                value.push(rest.flags);
+                evpn(7 + u8::from(*is_leaving), value, out);
+            }
         }
     }
 }
@@ -572,6 +691,20 @@ impl fmt::Display for OverlayKey {
                 write!(f, "{rd} segment {esi} router {router}")
             }
             Self::Prefix { rd, net, .. } => write!(f, "{rd} prefix {net}"),
+            Self::Listener {
+                rd, stream, router, ..
+            } => write!(f, "{rd} listener {stream} router {router}"),
+            Self::SegmentListener {
+                rd,
+                esi,
+                stream,
+                router,
+                is_leaving,
+                ..
+            } => {
+                let what = if *is_leaving { "leaving" } else { "listener" };
+                write!(f, "{rd} segment {esi} {what} {stream} router {router}")
+            }
             Self::Policy {
                 distinguisher,
                 color,
@@ -618,9 +751,48 @@ mod tests {
             esi,
             gateway: Some("2001:db8::1".parse().unwrap()),
             labels: vec![10],
+            ..OverlayInfo::default()
+        };
+        let one = Stream {
+            source: Some(router),
+            group: Some("232.1.1.1".parse().unwrap()),
+        };
+        let every = Stream {
+            source: None,
+            group: None,
+        };
+        let on_link = |is_leaving| OverlayKey::SegmentListener {
+            rd,
+            esi,
+            tag: 1,
+            stream: one,
+            router,
+            is_leaving,
+        };
+        let version_3 = OverlayInfo {
+            flags: 4,
+            ..OverlayInfo::default()
+        };
+        let leaving = OverlayInfo {
+            response_time: 3,
+            ..version_3.clone()
         };
         let vpn = |s| OverlayKey::Vpn { rd, net: net(s) };
+        assert_eq!(esi.to_string().parse(), Ok(esi));
+        assert_eq!(esi.target(), 0x0602_0102_0304_0506);
         let all = [
+            (
+                OverlayKey::Listener {
+                    rd,
+                    tag: 1,
+                    stream: every,
+                    router,
+                },
+                version_3.clone(),
+                22,
+            ),
+            (on_link(false), version_3, 40),
+            (on_link(true), leaving, 45),
             (vpn("10.1.0.0/20"), info(&[100]), 15),
             (vpn("0.0.0.0/0"), info(&[100, 1_000_000]), 15),
             (vpn("2001:db8::/33"), info(&[3]), 17),

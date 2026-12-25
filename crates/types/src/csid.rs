@@ -82,6 +82,41 @@ impl Flavor {
     }
 }
 
+pub const END_WITH_PSP: u16 = 2;
+
+/// What else a segment of the kinds `End` and `End.X` does (RFC 8986 4.16)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Extras {
+    /// It leads over a certain link.
+    pub is_link: bool,
+    /// It takes the segments out of the packet if there are no others.
+    pub removes: bool,
+    /// It unwraps the packet if it is the last one.
+    pub unwraps: bool,
+}
+
+impl Extras {
+    /// `None` for other behaviors
+    pub fn of(behavior: u16) -> Option<Self> {
+        let (first, is_link, unwraps) = match behavior {
+            1..=4 => (1, false, false),
+            5..=8 => (5, true, false),
+            28..=31 => (28, false, true),
+            32..=35 => (32, true, true),
+            43..=46 => (43, false, false),
+            47..=50 => (47, false, true),
+            52..=55 => (52, true, false),
+            56..=59 => (56, true, true),
+            _ => return None,
+        };
+        Some(Self {
+            is_link,
+            removes: (behavior - first) & 1 != 0,
+            unwraps,
+        })
+    }
+}
+
 /// A segment on a path, with the number of its behavior and its structure if they are known
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Segment {

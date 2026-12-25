@@ -5,6 +5,10 @@ pub(super) fn rsvp(w: &mut Writer, c: &RsvpSettings) {
     w.some("address", c.address);
     w.opt("refresh", c.refresh, 30);
     w.some("hello", c.hello);
+    if !c.refresh_reduction {
+        w.line("refresh-reduction off");
+    }
+    w.opt("node-hello", c.node_hello, 9);
     for (pattern, bandwidth) in &c.interfaces {
         let head = format!("interface {}", word(pattern));
         match bandwidth {
@@ -28,6 +32,11 @@ pub(super) fn rsvp(w: &mut Writer, c: &RsvpSettings) {
             te::list(w, "exclude", &t.exclude);
             te::list(w, "include-any", &t.include_any);
             te::list(w, "include-all", &t.include_all);
+            if let Some(p) = t.protection {
+                let node = if p.node { " node" } else { "" };
+                let bandwidth = if p.bandwidth { " bandwidth" } else { "" };
+                w.line(format!("fast-reroute{node}{bandwidth}"));
+            }
             te::list(w, "route", &t.routes);
         });
     }

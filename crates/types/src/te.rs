@@ -2,8 +2,68 @@
 //! algorithms that choose paths by that (RFC 9350). OSPF and IS-IS have it in common.
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::ops::RangeInclusive;
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+
+/// What the router before the last one does with the label of a prefix
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastHop {
+    Pop,
+    Keep,
+    /// Replace it with the explicit null label.
+    ExplicitNull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixSid {
+    pub prefix: IpNet,
+    pub index: u32,
+    /// 0 for shortest paths, or a flexible one
+    pub algorithm: u8,
+    pub last_hop: LastHop,
+}
+
+/// The labels for prefixes (RFC 8402)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentRouting {
+    /// The labels for the prefixes of all routers, usually the same ones on each
+    pub global_block: RangeInclusive<u32>,
+    /// The indexes of our own prefixes in the global block
+    pub prefix_sids: Vec<PrefixSid>,
+}
+
+/// Several prefixes that follow each other, and so do their indexes, from a mapping server
+/// (RFC 8661)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidRange {
+    pub first: IpNet,
+    pub count: u32,
+    pub index: u32,
+}
+
+impl SidRange {
+    pub fn index_of(&self, prefix: IpNet) -> Option<u32> {
+        let number = |net: IpNet| match net.network() {
+            IpAddr::V4(ip) => u128::from(u32::from(ip)),
+            IpAddr::V6(ip) => u128::from(ip),
+        };
+        let bits = u32::from(prefix.max_prefix_len() - prefix.prefix_len());
+        let distance = number(prefix).checked_sub(number(self.first))?;
+        let n = distance.checked_shr(bits).unwrap_or(0);
+        let is_alike = (prefix.prefix_len(), prefix.max_prefix_len())
+            == (self.first.prefix_len(), self.first.max_prefix_len());
+        let n = u32::try_from(n)
+            .ok()
+            .filter(|n| is_alike && *n < self.count)?;
+        Some(self.index.saturating_add(n))
+    }
+}
+
+/// The flexible algorithms that a router takes part in, and what it says about them
+pub type Algorithms = Vec<(u8, Option<AlgorithmDefinition>)>;
 
 /// Groups that links can be in, often called colors: numbers that only the operator knows the
 /// meaning of

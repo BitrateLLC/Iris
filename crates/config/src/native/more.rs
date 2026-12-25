@@ -3,12 +3,12 @@
 use std::collections::BTreeSet;
 
 use iris_types::csid::{Flavor, Segment};
-use iris_types::{AddrFamily, Rd, Sid, SidAction, Vrf};
+use iris_types::{AddrFamily, Esi, Rd, Sid, SidAction, Vrf};
 
 use super::{Args, Block, Builder, Result, sid_structure};
 use crate::more::{
-    EvpnNetwork, EvpnSettings, L3vpnSettings, MoreChannelConfig, MoreKind, MoreProtoConfig,
-    PolicyPath, PolicySegments,
+    EvpnElection, EvpnNetwork, EvpnSegment, EvpnSettings, L3vpnSettings, MoreChannelConfig,
+    MoreKind, MoreProtoConfig, PolicyBinding, PolicyComputation, PolicyPath, PolicySegments,
 };
 
 /// `<AS:number>` or `<IPv4 address:number>`
@@ -38,10 +38,39 @@ fn both_targets(b: &mut Block<'_>) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
 
 const VNI: std::ops::RangeInclusive<u64> = 1..=0xff_ffff;
 
+fn segment(s: &mut Block<'_>) -> Result<EvpnSegment> {
+    let esi = s.get("esi", |a| {
+        a.parse::<Esi>("ten hexadecimal numbers such as 00:01:02:03:04:05:06:07:08:09")
+    })?;
+    // RFC 7432 5: the first byte says where the rest is from.
+    let is_fine = |esi: &Esi| *esi != Esi::NONE && esi.0 != [0xff; 10];
+    let Some(esi) = esi.filter(is_fine) else {
+        return Err(s.err("needs `esi <number>;`, the same on all routers of the link"));
+    };
+    let election = s.get("election", |a| {
+        Ok(if a.eat("modulo") {
+            EvpnElection::Modulo
+        } else if a.eat("highest-weight") {
+            EvpnElection::HighestWeight
+        } else if a.eat("preference") {
+            EvpnElection::Preference(a.num(0..=0xffff)?)
+        } else {
+            return Err(a.err("must be `modulo`, `highest-weight` or `preference <number>`"));
+        })
+    })?;
+    Ok(EvpnSegment {
+        esi,
+        single_active: s.flag("single-active", false)?,
+        election: election.unwrap_or_default(),
+    })
+}
+
 fn evpn(b: &mut Block<'_>) -> Result<EvpnSettings> {
     let mut c = EvpnSettings {
         asn: b.get("as", |a| a.num(1..=u64::from(u32::MAX)))?,
         advertise_gateway: b.flag("advertise-gateway", false)?,
+        proxy: b.flag("multicast-proxy", false)?,
+        without_tunnels: b.flag("without-tunnels", false)?,
         ..EvpnSettings::default()
     };
     for mut a in b.take_all("interface") {
@@ -51,20 +80,42 @@ fn evpn(b: &mut Block<'_>) -> Result<EvpnSettings> {
         }
         a.done()?;
     }
-    for mut a in b.take_all("vni") {
+    let networks = b.take_all("vni").into_iter().map(|a| ("vni", a));
+    let over_mpls = b.take_all("network").into_iter().map(|a| ("network", a));
+    for (kind, mut a) in networks.chain(over_mpls).collect::<Vec<_>>() {
         let vni: u32 = a.num(VNI)?;
-        let mut n = a.block(format!("vni {vni}"))?;
+        let mut n = a.block(format!("{kind} {vni}"))?;
         let (import_targets, export_targets) = both_targets(&mut n)?;
         let network = EvpnNetwork {
             rd: n.get("rd", |a| a.parse("a route distinguisher such as 65001:1"))?,
             import_targets,
             export_targets,
             vlan: n.get("vlan", |a| a.num(1..=4094))?,
+            mpls: match kind {
+                "network" => n.get("mpls", |a| Ok(a.word("the name of an interface")?.into()))?,
+                _ => None,
+            },
         };
+        if kind == "network" && network.mpls.is_none() {
+            return Err(n.err("needs `mpls <interface>;`"));
+        }
         if c.networks.insert(vni, network).is_some() {
             return Err(n.err("is already there"));
         }
         n.finish()?;
+    }
+    for mut a in b.take_all("segment") {
+        let interface: String = a.word("the name of an interface")?.into();
+        let mut s = a.block(format!("segment {interface}"))?;
+        let segment = segment(&mut s)?;
+        let mut others = c.segments.values();
+        if others.any(|o| o.esi == segment.esi) {
+            return Err(s.err("has the same `esi` as another one"));
+        }
+        if c.segments.insert(interface, segment).is_some() {
+            return Err(s.err("is already there"));
+        }
+        s.finish()?;
     }
     if c.asn.is_none() && c.networks.is_empty() {
         return Err(b.err("needs `as <number>;` or a `vni` block"));
@@ -136,9 +187,13 @@ fn sr_policies(b: &mut Block<'_>) -> Result<Vec<PolicyPath>> {
             a.done()?;
         }
         let drop_if_invalid = p.flag("drop-if-invalid", false)?;
-        let (mut binding, mut binding_only) = (0, false);
+        let (mut binding, mut binding_only) = (None, false);
         if let Some(mut a) = p.take("binding")? {
-            binding = a.num(16..=0xf_ffff)?;
+            let is_sid = a.peek().is_some_and(|word| word.text.contains(':'));
+            binding = Some(match is_sid {
+                true => PolicyBinding::Sid(a.ipv6("a binding is an IPv6 address or a label")?),
+                false => PolicyBinding::Label(a.num(16..=0xf_ffff)?),
+            });
             binding_only = a.eat("only");
             a.done()?;
         }
@@ -160,8 +215,20 @@ fn sr_policies(b: &mut Block<'_>) -> Result<Vec<PolicyPath>> {
                 a.done()?;
                 lists.push((weight, segments));
             }
-            if lists.is_empty() {
-                return Err(c.err("needs `segments <label or SRv6 segment> ...;`"));
+            let srv6 = c.get("pce", |a| {
+                const WANT: &str = "`labels` or `srv6`";
+                match a.word(WANT)? {
+                    "labels" => Ok(false),
+                    "srv6" => Ok(true),
+                    word => Err(a.invalid(word, WANT)),
+                }
+            })?;
+            let groups = super::te::link_groups(&mut c)?;
+            let computed = srv6.map(|srv6| PolicyComputation { srv6, groups });
+            if lists.is_empty() == computed.is_none() {
+                return Err(
+                    c.err("needs either `segments <label or SRv6 segment> ...;` or `pce <kind>;`")
+                );
             }
             let preference = c.get("preference", |a| a.num(0..=u64::from(u32::MAX)))?;
             c.finish()?;
@@ -176,8 +243,12 @@ fn sr_policies(b: &mut Block<'_>) -> Result<Vec<PolicyPath>> {
                 binding_only,
                 drop_if_invalid,
                 lists,
+                computed,
                 headends: headends.clone(),
             });
+        }
+        if !headends.is_empty() && paths[before..].iter().any(|path| path.computed.is_some()) {
+            return Err(p.err("cannot have both `headend` and a path from a PCE"));
         }
         if paths.len() == before {
             return Err(p.err("needs a `path` block"));
@@ -293,11 +364,11 @@ impl Builder {
             }
             // `finish` puts in what the segment does.
             let action = SidAction::End;
-            let next = None;
             Ok(Sid {
                 address,
                 action,
-                next,
+                next: None,
+                psp: false,
             })
         })?;
         let vxlan = b.get("vxlan", |a| a.word("the name of a VXLAN device"))?;

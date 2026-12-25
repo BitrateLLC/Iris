@@ -16,6 +16,8 @@ mod nft;
 #[cfg(target_os = "linux")]
 pub mod raw;
 #[cfg(target_os = "linux")]
+mod rtnl;
+#[cfg(target_os = "linux")]
 pub mod tcp;
 mod receive;
 #[cfg(target_os = "linux")]
@@ -39,7 +41,7 @@ use iris_types::{
 };
 use thiserror::Error;
 
-use bridge::{Ethernet, FdbEntry, NeighborEntry};
+use bridge::{BridgeFilter, Ethernet, FdbEntry, LabelPorts, MdbEntry, NeighborEntry};
 
 /// Custom Linux `rtm_protocol` value assigned to routes installed by Iris.
 /// Distinct from `RTPROT_BIRD` (12) and FRR's protocol range (186..=197, including `bgp`=186
@@ -222,6 +224,36 @@ pub trait KernelBackend: Send + Sync {
     }
 
     async fn set_neighbor(&self, _entry: &NeighborEntry, _is_there: bool) -> Result<(), SysError> {
+        Err(SysError::UnsupportedPlatform)
+    }
+
+    /// Cleans up after entries with several routers.
+    async fn forget_router_groups(&self) -> Result<(), SysError> {
+        Ok(())
+    }
+
+    /// Says who gets some packets for many receivers.
+    async fn set_multicast(&self, _entry: &MdbEntry, _is_there: bool) -> Result<(), SysError> {
+        Err(SysError::UnsupportedPlatform)
+    }
+
+    /// Says whether a port of a bridge gets all of those that nobody has asked for.
+    async fn set_router_port(&self, _port: u32, _gets_all: Option<bool>) -> Result<(), SysError> {
+        Err(SysError::UnsupportedPlatform)
+    }
+
+    /// Replaces the filter of a protocol.
+    async fn filter_bridges(&self, _owner: &str, _new: &BridgeFilter) -> Result<(), SysError> {
+        Err(SysError::UnsupportedPlatform)
+    }
+
+    /// Replaces the networks over MPLS.
+    async fn set_label_ports(&self, _new: &LabelPorts) -> Result<(), SysError> {
+        Err(SysError::UnsupportedPlatform)
+    }
+
+    /// Sends an Ethernet frame out of an interface.
+    async fn send_frame(&self, _port: u32, _frame: &[u8]) -> Result<(), SysError> {
         Err(SysError::UnsupportedPlatform)
     }
 

@@ -1,6 +1,9 @@
 //! The LSPs that begin here, end here or lead through here, without any input or output of its
 //! own
 
+mod protect;
+mod reliable;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -9,13 +12,15 @@ use std::time::{Duration, Instant};
 use ipnet::Ipv4Net;
 use iris_core::{
     Bandwidths, Constraints, IMPLICIT_NULL, LabelTable, PathAnswer, PathQuestion, PathStep,
-    Section, TeEnd, TeNetwork, jitter, random,
+    Section, TeEnd, TeNetwork, TunnelOrder, TunnelOrders, TunnelState, jitter, random,
 };
 use iris_sys::raw::Packet;
 use iris_types::te::{Groups, write_groups};
 use iris_types::{InterfaceInfo, NetAddr, Nexthop, interface_matches};
 use tracing::{debug, info, warn};
 
+use self::protect::{Bypass, Protection};
+use self::reliable::{About, Group, How, Reliability, Sent};
 use crate::packet::{self, *};
 
 /// RFC 2205 3.7: how many refresh messages may get lost, with some room
@@ -35,8 +40,21 @@ const AVOID: Duration = Duration::from_secs(60);
 const REOPTIMIZE: Duration = Duration::from_secs(1800);
 /// RFC 3209 5.3
 const HELLOS_TO_LOSE: f64 = 3.5;
+/// How long to remember a neighbor that no LSP needs
+const LONG_SILENCE: Duration = Duration::from_secs(300);
 /// A path can have so many routers that there is no more space for all of them.
 const MAX_RECORD: usize = 1000;
+/// So many routers can check whether we are there.
+const MAX_NEIGHBORS: usize = 4096;
+
+/// What an LSP should have in case that something fails
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProtectionConfig {
+    /// Ways around the next router, and not only around the link to it
+    pub node: bool,
+    /// Ways with enough bandwidth
+    pub bandwidth: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TunnelConfig {
@@ -53,6 +71,7 @@ pub struct TunnelConfig {
     pub exclude: Groups,
     pub include_any: Groups,
     pub include_all: Groups,
+    pub protection: Option<ProtectionConfig>,
     /// What to send through it, besides packets to its end
     pub routes: Vec<Ipv4Net>,
 }
@@ -65,6 +84,10 @@ pub struct Settings {
     pub refresh: Duration,
     /// How often to check whether neighbors are there
     pub hello: Option<Duration>,
+    /// Whether to use RFC 2961 and RFC 8370 with neighbors that know them
+    pub reduce: bool,
+    /// How often to check whether the routers with their own addresses are there
+    pub node_hello: Duration,
     pub tunnels: Vec<TunnelConfig>,
 }
 
@@ -104,6 +127,14 @@ struct Previous {
     hop: Hop,
     interface: u32,
     expires: Instant,
+    life: Duration,
+    /// Of the last message
+    id: Option<Id>,
+    /// Nothing comes from there any more. Somebody else may have a bypass to here.
+    is_gone: bool,
+    /// It is the beginning of a bypass and not on the link.
+    is_far: bool,
+    record: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -127,11 +158,17 @@ struct Reservation {
     traffic: Traffic,
     record: Option<Vec<u8>>,
     expires: Instant,
+    life: Duration,
+    /// Of the last message, and who has sent it
+    id: Option<Id>,
+    from: Ipv4Addr,
 }
 
 struct Lsp {
     /// `None`: it begins here.
     previous: Option<Previous>,
+    /// Routers with a bypass to here that they use, by the addresses in their messages
+    merged: BTreeMap<Ipv4Addr, Previous>,
     ttl: u8,
     protocol: u16,
     attributes: Option<Attributes>,
@@ -143,6 +180,8 @@ struct Lsp {
     /// Ours, for the router before
     label: Option<u32>,
     reservation: Option<Reservation>,
+    protection: Option<Protection>,
+    path_sent: Option<Sent>,
     path_timer: Timer,
     reservation_timer: Timer,
 }
@@ -163,18 +202,34 @@ impl Lsp {
     }
 
     fn is_next(&self, wanted: Ipv4Addr) -> bool {
-        matches!(self.next, Next::Hop { address, .. } if address == wanted)
+        let is_next = matches!(self.next, Next::Hop { address, .. } if address == wanted);
+        is_next && self.in_use().is_none()
     }
 
     fn is_before(&self, wanted: Ipv4Addr) -> bool {
         self.previous
             .as_ref()
-            .is_some_and(|p| p.hop.address == wanted)
+            .is_some_and(|p| p.hop.address == wanted && !p.is_gone)
+    }
+
+    /// Where it goes if it does not take a bypass
+    fn interface(&self) -> Option<u32> {
+        match self.next {
+            Next::Hop { interface, .. } if self.in_use().is_none() => Some(interface),
+            _ => None,
+        }
     }
 }
 
 struct Tunnel {
+    /// `None` if a server wants it, and nobody here has asked for it
+    own: Option<TunnelConfig>,
+    /// The same with what a server wants to be different
     config: TunnelConfig,
+    /// It is there for LSPs that lose the way to their next router.
+    bypass: Option<Bypass>,
+    /// A server wants that there is no LSP.
+    is_off: bool,
     session: Session,
     current: Option<u16>,
     /// The one that is being set up, and for how long
@@ -189,9 +244,83 @@ struct Tunnel {
     look_at: Instant,
 }
 
-/// What we know about another router next to us (RFC 3209 5)
+impl Tunnel {
+    fn new(number: u16, from: Ipv4Addr, config: TunnelConfig, now: Instant) -> Self {
+        Self {
+            session: Session {
+                to: config.to,
+                tunnel: number,
+                from: from.into(),
+            },
+            own: None,
+            config,
+            bypass: None,
+            is_off: false,
+            current: None,
+            new: None,
+            is_asking: false,
+            old: Vec::new(),
+            retry_at: now,
+            retry: FIRST_RETRY,
+            avoid: BTreeMap::new(),
+            problem: None,
+            look_at: now + REOPTIMIZE,
+        }
+    }
+
+    fn lsps(&self) -> impl Iterator<Item = u16> {
+        let old = self.old.iter().map(|(lsp, _)| *lsp);
+        let new = self.new.map(|(lsp, _)| lsp);
+        self.current.into_iter().chain(new).chain(old)
+    }
+
+    fn state(&self) -> String {
+        match (self.current, &self.problem) {
+            (Some(lsp), _) => format!("up, LSP {lsp}"),
+            (None, Some(problem)) => format!("down: {problem}"),
+            (None, None) => "starting".into(),
+        }
+    }
+}
+
+impl TunnelConfig {
+    /// What a server wants it to be like. `None` if it is not for IPv4.
+    fn ordered(&self, order: &TunnelOrder) -> Option<Self> {
+        let IpAddr::V4(to) = order.to else {
+            return None;
+        };
+        let step = |step: &PathStep| match step.address {
+            IpAddr::V4(address) => Some(Step {
+                address,
+                len: 32,
+                loose: step.loose,
+            }),
+            IpAddr::V6(_) => None,
+        };
+        let wanted = &order.wanted;
+        Some(Self {
+            name: self.name.clone(),
+            to,
+            bandwidth: wanted.bandwidth,
+            setup: wanted.priority,
+            hold: order.hold.min(wanted.priority),
+            path: order.path.iter().map(step).collect::<Option<_>>()?,
+            ask: false,
+            exclude: wanted.exclude.clone(),
+            include_any: wanted.include_any.clone(),
+            include_all: wanted.include_all.clone(),
+            protection: self.protection,
+            routes: self.routes.clone(),
+        })
+    }
+}
+
+/// What we know about another router (RFC 3209 5)
 struct Neighbor {
-    interface: u32,
+    /// It is known by its own address, and may be far away (RFC 4558).
+    is_node: bool,
+    /// What it can do, by its last hello
+    abilities: u32,
     own: u32,
     other: u32,
     heard: Instant,
@@ -199,11 +328,27 @@ struct Neighbor {
     is_lost: bool,
 }
 
+impl Neighbor {
+    fn new(is_node: bool, now: Instant) -> Self {
+        Self {
+            is_node,
+            abilities: 0,
+            own: random() as u32 | 1,
+            other: 0,
+            heard: now,
+            ask_at: now,
+            is_lost: false,
+        }
+    }
+}
+
 /// A packet for a neighbor, which may be on its way to somebody else
 #[derive(Debug, Clone)]
 pub struct Output {
     pub device: Arc<str>,
     pub neighbor: Ipv4Addr,
+    /// If it goes through a tunnel, the outermost first
+    pub labels: Vec<u32>,
     pub packet: Packet,
 }
 
@@ -227,10 +372,16 @@ pub struct Engine {
     ways: BTreeMap<Ipv4Addr, Option<(u32, Ipv4Addr)>>,
     wanted_ways: BTreeSet<Ipv4Addr>,
     lsps: BTreeMap<Key, Lsp>,
-    tunnels: Vec<Tunnel>,
+    /// By the numbers of their sessions
+    tunnels: BTreeMap<u16, Tunnel>,
     neighbors: BTreeMap<Ipv4Addr, Neighbor>,
+    /// The own addresses of routers by their addresses on links
+    nodes: BTreeMap<Ipv4Addr, Ipv4Addr>,
+    reliability: Reliability,
+    /// Some LSP may need another bypass.
+    has_changed: bool,
     outputs: Vec<Output>,
-    questions: Vec<(usize, PathQuestion)>,
+    questions: Vec<(u16, PathQuestion)>,
     next_lsp: u16,
     now: Instant,
 }
@@ -269,22 +420,10 @@ fn contains(step: &Step, address: Ipv4Addr) -> bool {
 
 impl Engine {
     pub fn new(cfg: Settings, name: &str, labels: LabelTable, now: Instant) -> Self {
-        let tunnels = (1..).zip(&cfg.tunnels).map(|(number, config)| Tunnel {
-            session: Session {
-                to: config.to,
-                tunnel: number,
-                from: cfg.address.into(),
-            },
-            config: config.clone(),
-            current: None,
-            new: None,
-            is_asking: false,
-            old: Vec::new(),
-            retry_at: now,
-            retry: FIRST_RETRY,
-            avoid: BTreeMap::new(),
-            problem: None,
-            look_at: now + REOPTIMIZE,
+        let tunnels = (1..).zip(&cfg.tunnels).map(|(number, config)| {
+            let tunnel = Tunnel::new(number, cfg.address, config.clone(), now);
+            let own = Some(config.clone());
+            (number, Tunnel { own, ..tunnel })
         });
         Self {
             tunnels: tunnels.collect(),
@@ -298,6 +437,9 @@ impl Engine {
             wanted_ways: BTreeSet::new(),
             lsps: BTreeMap::new(),
             neighbors: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            reliability: Reliability::new(),
+            has_changed: false,
             outputs: Vec::new(),
             questions: Vec::new(),
             // Others may still know those of the process before this one.
@@ -307,15 +449,21 @@ impl Engine {
     }
 
     pub fn take_outputs(&mut self) -> Vec<Output> {
-        std::mem::take(&mut self.outputs)
+        let outputs = std::mem::take(&mut self.outputs);
+        self.pack(outputs)
     }
 
     /// For paths for our tunnels. [`Self::set_path`] takes the answers.
-    pub fn take_questions(&mut self) -> Vec<(usize, PathQuestion)> {
+    pub fn take_questions(&mut self) -> Vec<(u16, PathQuestion)> {
         std::mem::take(&mut self.questions)
     }
 
     /// The routers whose ways [`Self::set_ways`] should have
+    pub fn lacks_ways(&self) -> bool {
+        let mut wanted = self.wanted_ways.iter();
+        wanted.any(|to| !self.ways.contains_key(to))
+    }
+
     pub fn wanted_ways(&self) -> &BTreeSet<Ipv4Addr> {
         &self.wanted_ways
     }
@@ -349,26 +497,33 @@ impl Engine {
         });
         self.interfaces = used.filter(|(_, i)| !i.own.is_empty()).collect();
         for key in self.keys(|_| true) {
-            let lsp = &self.lsps[&key];
-            let is_here = |p: &Previous| self.interfaces.contains_key(&p.interface);
-            if !lsp.previous.as_ref().is_none_or(is_here) {
-                self.remove(key);
-            } else if let Next::Hop {
+            let is_lost = |p: &Previous| {
+                !p.is_gone && !p.is_far && !self.interfaces.contains_key(&p.interface)
+            };
+            if self.lsps[&key].previous.as_ref().is_some_and(is_lost) {
+                self.lose_previous(key, false);
+            }
+            let Some(lsp) = self.lsps.get(&key).filter(|lsp| lsp.in_use().is_none()) else {
+                continue;
+            };
+            if let Next::Hop {
                 interface, address, ..
             } = lsp.next
             {
-                if self.on_link(address).is_none_or(|i| i != interface) {
-                    self.lose_next(key);
+                if self.on_link(address) != Some(interface) {
+                    self.fail_next(key, false);
                 }
             } else {
                 self.look_again(key);
             }
         }
+        self.has_changed = true;
     }
 
     pub fn set_ways(&mut self, ways: BTreeMap<Ipv4Addr, Option<(u32, Ipv4Addr)>>, now: Instant) {
         self.now = now;
         let old = std::mem::replace(&mut self.ways, ways);
+        self.send_held();
         for key in self.keys(|_| true) {
             match self.lsps[&key].next {
                 Next::Unknown | Next::None(_) => self.look_again(key),
@@ -385,7 +540,7 @@ impl Engine {
         // They say what problems there are, so that there is no need to remember them.
         let is_known = shape(&self.networks) != shape(&networks);
         self.networks = networks;
-        for tunnel in &mut self.tunnels {
+        for tunnel in self.tunnels.values_mut() {
             if is_known {
                 tunnel.avoid.clear();
             }
@@ -482,7 +637,7 @@ impl Engine {
             .filter(|(_, n)| n.is_lost)
             .map(|(address, _)| (*address).into())
             .collect();
-        if let Some(tunnel) = self.tunnels.iter().find(|t| t.session == key.0) {
+        if let Some(tunnel) = self.tunnels.values().find(|t| t.session == key.0) {
             avoid.extend(tunnel.avoid.keys().map(|ip| IpAddr::V4(*ip)));
         }
         Constraints {
@@ -573,6 +728,9 @@ impl Engine {
 
     /// Selects the next router again.
     fn look_again(&mut self, key: Key) {
+        if self.lsps.get(&key).is_none_or(|lsp| lsp.in_use().is_some()) {
+            return;
+        }
         let next = self.select(&key);
         let now = self.now;
         let Some(lsp) = self.lsps.get_mut(&key).filter(|lsp| lsp.next != next) else {
@@ -589,7 +747,7 @@ impl Engine {
         lsp.path_timer = Timer::now(now);
         if has_moved {
             if place(&old).is_some() {
-                self.send_tear(key, &old);
+                self.send_tear(key, &old, false);
             }
             self.forget_reservation(key);
         }
@@ -609,10 +767,10 @@ impl Engine {
         let mut shared: BTreeMap<Session, f32> = BTreeMap::new();
         let mut sum = 0.0;
         for ((session, _), lsp) in &self.lsps {
-            let (Next::Hop { interface: i, .. }, Some(r)) = (&lsp.next, &lsp.reservation) else {
+            let (Some(i), Some(r)) = (lsp.interface(), &lsp.reservation) else {
                 continue;
             };
-            if *i != interface || lsp.hold() > priority || without == Some(*session) {
+            if i != interface || lsp.hold() > priority || without == Some(*session) {
                 continue;
             }
             if lsp.has(SHARED) {
@@ -653,10 +811,8 @@ impl Engine {
             if self.reserved(interface, 7, None) <= all * 1.0001 {
                 return;
             }
-            let there = self.keys(|lsp| {
-                let is_there = matches!(lsp.next, Next::Hop { interface: i, .. } if i == interface);
-                is_there && lsp.reservation.is_some()
-            });
+            let there =
+                self.keys(|lsp| lsp.interface() == Some(interface) && lsp.reservation.is_some());
             let Some(key) = there.into_iter().max_by_key(|key| self.lsps[key].hold()) else {
                 return;
             };
@@ -666,50 +822,13 @@ impl Engine {
                 &mut self.lsps.get_mut(&key).expect("exists").next,
                 Next::None(problem),
             );
-            self.send_tear(key, &next);
+            self.send_tear(key, &next, false);
             self.forget_reservation(key);
             self.report(key, problem);
         }
     }
 
     // Messages
-
-    fn send(&mut self, interface: u32, neighbor: Ipv4Addr, message: &Message) {
-        let Some(source) = self.own_address(interface, neighbor) else {
-            return;
-        };
-        self.outputs.push(Output {
-            device: Arc::clone(&self.interfaces[&interface].name),
-            neighbor,
-            packet: Packet {
-                interface,
-                source: source.into(),
-                destination: neighbor.into(),
-                ttl: message.ttl,
-                alert: false,
-                data: message.write(),
-            },
-        });
-    }
-
-    /// Sends a message that looks as if it came from the sender and went to the end.
-    fn send_through(&mut self, key: &Key, interface: u32, next: Ipv4Addr, message: &Message) {
-        let Some(own) = self.interfaces.get(&interface) else {
-            return;
-        };
-        self.outputs.push(Output {
-            device: Arc::clone(&own.name),
-            neighbor: next,
-            packet: Packet {
-                interface,
-                source: key.1.address.into(),
-                destination: key.0.to.into(),
-                ttl: message.ttl,
-                alert: true,
-                data: message.write(),
-            },
-        });
-    }
 
     fn about(&self, key: &Key, kind: Kind) -> Message {
         let flow = Flow {
@@ -734,8 +853,12 @@ impl Engine {
         })
     }
 
-    fn send_path(&mut self, key: Key) {
-        let lsp = &self.lsps[&key];
+    /// The path message for the next router
+    fn path_to_next(&self, key: &Key) -> Option<(Ipv4Addr, How, Message)> {
+        let lsp = &self.lsps[key];
+        if lsp.in_use().is_some() {
+            return self.path_around(key);
+        }
         let Next::Hop {
             interface,
             address,
@@ -743,87 +866,200 @@ impl Engine {
             ..
         } = lsp.next
         else {
-            return;
+            return None;
         };
-        let Some(hop) = self.own_hop(interface, address) else {
-            return;
-        };
+        let hop = self.own_hop(interface, address)?;
         let label = lsp.reservation.as_ref().map(|r| r.label);
         let label = label.filter(|_| lsp.has(RECORD_LABELS));
-        let record = lsp.record.as_ref().map(|r| record(hop.address, label, r));
-        let mut message = self.about(&key, Kind::Path);
+        let own = self.cfg.address;
+        let record = lsp.record.as_ref();
+        let record = record.map(|r| record_of(hop.address, own, 0, label, Some(r)));
+        let mut message = self.about(key, Kind::Path);
         message.flows[0].record = record.filter(|r| r.len() <= MAX_RECORD);
         message.hop = Some(hop);
         message.ttl = lsp.ttl;
-        message.refresh = Some(self.cfg.refresh.as_millis() as u32);
+        message.refresh = Some(self.refresh(self.is_path_rare(lsp)).as_millis() as u32);
         message.route.clone_from(route);
         message.protocol = Some(lsp.protocol);
         message.attributes.clone_from(&lsp.attributes);
-        message.others.clone_from(&lsp.others);
-        self.send_through(&key, interface, address, &message);
+        message.others = self.others_for_next(lsp);
+        Some((address, How::Along(*key, interface), message))
     }
 
-    fn send_tear(&mut self, key: Key, next: &Next) {
+    /// `false` if the neighbor is too busy for it.
+    fn send_path(&mut self, key: Key) -> bool {
+        let (now, refresh) = (self.now, self.cfg.refresh);
+        let Some((to, how, message)) = self.path_to_next(&key) else {
+            let lsp = self.lsps.get_mut(&key).expect("exists");
+            lsp.path_timer.sent(now, refresh);
+            return true;
+        };
+        let refresh = Duration::from_millis(message.refresh.unwrap_or(0).into());
+        let lsp = self.lsps.get_mut(&key).expect("exists");
+        let before = lsp.path_sent.take();
+        if before
+            .as_ref()
+            .is_none_or(|sent| !sent.is_same(to, &message))
+            && self.is_busy(to, self.node_of(to))
+        {
+            self.lsps.get_mut(&key).expect("exists").path_sent = before;
+            return false;
+        }
+        let sent = self.repeat(About::Path(key), to, how, message, before);
+        let mut timer = self.lsps[&key].path_timer;
+        self.schedule(&mut timer, sent.as_ref(), refresh);
+        let lsp = self.lsps.get_mut(&key).expect("exists");
+        (lsp.path_timer, lsp.path_sent) = (timer, sent);
+        true
+    }
+
+    /// Tells the routers behind that there is no LSP any more. With `is_conditional`, those
+    /// behind a bypass keep it (RFC 9705 4.4).
+    fn send_tear(&mut self, key: Key, next: &Next, is_conditional: bool) {
+        self.forget_message(About::Path(key));
+        let mut message = self.about(&key, Kind::PathTear);
+        let lsp = &self.lsps[&key];
+        if let Some(p) = lsp.in_use().cloned() {
+            let has_arrived = lsp.path_sent.as_ref().is_some_and(|sent| sent.has_arrived);
+            if !has_arrived {
+                self.tear_far(key, p.target);
+            }
+            if let Some(hop) = self.bypass_hop(p.bypass) {
+                let sender = Sender {
+                    address: p.sender,
+                    ..key.1
+                };
+                message.flows[0].sender = sender;
+                message.hop = Some(Hop {
+                    address: self.cfg.address,
+                    link: 0,
+                });
+                let how = How::Around((key.0, sender), hop);
+                self.deliver(About::Other, p.target, how, message);
+            }
+            return;
+        }
         let Next::Hop {
             interface, address, ..
         } = *next
         else {
             return;
         };
-        let mut message = self.about(&key, Kind::PathTear);
+        // If somebody behind us uses a bypass, this may go around the end of ours, which waits.
+        let target = lsp
+            .protection
+            .as_ref()
+            .filter(|p| p.is_node && lsp.is_repaired());
+        if let Some(target) = target.map(|p| p.target) {
+            self.tear_far(key, target);
+        }
         message.hop = self.own_hop(interface, address);
-        self.send_through(&key, interface, address, &message);
+        message.is_conditional = is_conditional;
+        self.deliver(About::Other, address, How::Along(key, interface), message);
     }
 
-    /// Tells the router before what it can use for an LSP, and all others of the tunnel.
-    fn send_reservation(&mut self, key: Key) {
+    /// The LSPs that are in one message for a router before
+    fn members(&self, (session, hop, is_shared): Group) -> Vec<Key> {
+        let all = self.lsps.iter().filter(|(key, lsp)| {
+            let mut upstreams = lsp.upstreams(key).into_iter();
+            key.0 == session
+                && lsp.has(SHARED) == is_shared
+                && upstreams.any(|(_, h, _)| h.address == hop)
+        });
+        all.map(|(key, _)| *key).collect()
+    }
+
+    /// Tells the routers before what they can use for an LSP, and all others of the tunnel.
+    /// `false` if one of them is too busy for it.
+    fn send_reservation(&mut self, key: Key) -> bool {
         let lsp = &self.lsps[&key];
-        let Some(previous) = &lsp.previous else {
-            return;
-        };
-        let (hop, interface) = (previous.hop, previous.interface);
         let is_shared = lsp.has(SHARED);
-        let Some(own) = self.own_hop(interface, hop.address) else {
-            return;
-        };
+        let hops: BTreeMap<_, _> = lsp
+            .upstreams(&key)
+            .into_iter()
+            .map(|(_, hop, interface)| (hop.address, (hop, interface)))
+            .collect();
+        let mut is_done = true;
+        for (hop, interface) in hops.into_values() {
+            is_done &= self.send_reservations((key.0, hop.address, is_shared), hop, interface);
+        }
+        is_done
+    }
+
+    fn send_reservations(&mut self, group: Group, hop: Hop, interface: u32) -> bool {
+        let to = hop.address;
+        let near = self
+            .own_hop(interface, to)
+            .filter(|_| self.on_link(to).is_some());
+        let own = near.map_or(self.cfg.address, |own| own.address);
         let mut message = Message {
-            session: Some(key.0),
+            session: Some(group.0),
             hop: Some(Hop {
-                address: own.address,
+                address: own,
                 link: hop.link,
             }),
-            refresh: Some(self.cfg.refresh.as_millis() as u32),
-            style: if is_shared {
+            style: if group.2 {
                 SHARED_EXPLICIT
             } else {
                 FIXED_FILTER
             },
             ..Message::new(Kind::Resv)
         };
-        let (now, refresh) = (self.now, self.cfg.refresh);
-        for ((session, sender), lsp) in &mut self.lsps {
-            let is_same =
-                *session == key.0 && lsp.is_before(hop.address) && lsp.has(SHARED) == is_shared;
+        let mut members = self.members(group);
+        let mut is_rare = true;
+        members.retain(|key| {
+            let lsp = &self.lsps[key];
             let (label, traffic, after) = match (&lsp.next, &lsp.reservation) {
-                _ if !is_same => continue,
                 (Next::End, _) => (Some(IMPLICIT_NULL), lsp.traffic, None),
                 (_, Some(r)) => (lsp.label, r.traffic, r.record.as_deref()),
-                _ => continue,
+                _ => return false,
             };
+            is_rare &= self.is_reservation_rare(lsp, to);
             let shown = label.filter(|_| lsp.has(RECORD_LABELS));
+            let node = self.cfg.address;
             let record = lsp.record.as_ref();
-            let record = record.map(|_| record_of(own.address, shown, after));
-            message.flows.push(Flow {
-                traffic: Some(traffic),
-                sender: *sender,
-                label,
-                record: record.filter(|r| r.len() <= MAX_RECORD),
-            });
-            lsp.reservation_timer.sent(now, refresh);
+            let record = record.map(|_| record_of(own, node, lsp.bypass_flags(), shown, after));
+            let record = record.filter(|r| r.len() <= MAX_RECORD);
+            for (sender, ..) in lsp
+                .upstreams(key)
+                .iter()
+                .filter(|(_, h, _)| h.address == to)
+            {
+                message.flows.push(Flow {
+                    traffic: Some(traffic),
+                    sender: *sender,
+                    label,
+                    record: record.clone(),
+                });
+            }
+            true
+        });
+        if message.flows.is_empty() {
+            return true;
         }
-        if !message.flows.is_empty() {
-            self.send(interface, hop.address, &message);
+        let refresh = self.refresh(is_rare);
+        message.refresh = Some(refresh.as_millis() as u32);
+        let before = self.reliability.groups.remove(&group);
+        if before
+            .as_ref()
+            .is_none_or(|sent| !sent.is_same(to, &message))
+            && self.is_busy(to, self.node_of(to))
+        {
+            self.reliability
+                .groups
+                .extend(before.map(|sent| (group, sent)));
+            return false;
         }
+        let sent = self.repeat(About::Reservation(group), to, How::Direct, message, before);
+        for key in members {
+            let mut timer = self.lsps[&key].reservation_timer;
+            self.schedule(&mut timer, sent.as_ref(), refresh);
+            self.lsps.get_mut(&key).expect("exists").reservation_timer = timer;
+        }
+        self.reliability
+            .groups
+            .extend(sent.map(|sent| (group, sent)));
+        true
     }
 
     /// Tells the sender about a problem.
@@ -831,23 +1067,23 @@ impl Engine {
         let Some(lsp) = self.lsps.get(&key) else {
             return;
         };
-        match &lsp.previous {
-            Some(p) => {
-                let (interface, address) = (p.interface, p.hop.address);
-                let mut message = self.about(&key, Kind::PathErr);
-                message.problem = Some(problem);
-                self.send(interface, address, &message);
-            }
-            None => {
-                // What routers say about their bandwidth will soon be right.
-                let node = (problem.code == ROUTING).then_some(problem.node);
-                self.failed(key, &problem.to_string(), node);
-            }
+        if lsp.previous.is_none() {
+            // What routers say about their bandwidth will soon be right.
+            let node = (problem.code == ROUTING).then_some(problem.node);
+            self.failed(key, &problem.to_string(), node);
+            return;
+        }
+        for (sender, hop, _) in lsp.upstreams(&key) {
+            let mut message = self.about(&key, Kind::PathErr);
+            message.flows[0].sender = sender;
+            message.problem = Some(problem);
+            self.deliver(About::Other, hop.address, How::Direct, message);
         }
     }
 
     /// There is nothing to use for an LSP any more. The router before has to know.
     fn forget_reservation(&mut self, key: Key) {
+        let now = self.now;
         let Some(lsp) = self.lsps.get_mut(&key) else {
             return;
         };
@@ -855,30 +1091,47 @@ impl Engine {
         if lsp.reservation.take().is_none() {
             return;
         }
+        lsp.protection = None;
+        self.has_changed = true;
         if let Some(label) = label {
             self.labels.release(&self.name, label);
         }
-        let previous = lsp.previous.as_ref().map(|p| (p.interface, p.hop));
-        match previous {
-            Some((interface, hop)) => {
-                let mut message = self.about(&key, Kind::ResvTear);
-                message.hop = self.own_hop(interface, hop.address).map(|own| Hop {
-                    address: own.address,
-                    link: hop.link,
-                });
-                message.style = FIXED_FILTER;
-                self.send(interface, hop.address, &message);
+        let lsp = &self.lsps[&key];
+        if lsp.previous.is_none() {
+            self.failed(key, "the path is gone", None);
+            return;
+        }
+        let is_shared = lsp.has(SHARED);
+        for (sender, hop, _) in lsp.upstreams(&key) {
+            // The others need a new message without this one.
+            let group = (key.0, hop.address, is_shared);
+            self.forget_message(About::Reservation(group));
+            for other in self.members(group) {
+                let other = self.lsps.get_mut(&other).expect("exists");
+                other.reservation_timer = Timer::now(now);
             }
-            None => self.failed(key, "the path is gone", None),
+            let mut message = self.about(&key, Kind::ResvTear);
+            message.flows[0].sender = sender;
+            message.hop = Some(Hop {
+                address: self.address_for(hop.address),
+                link: hop.link,
+            });
+            message.style = FIXED_FILTER;
+            self.deliver(About::Other, hop.address, How::Direct, message);
         }
     }
 
     /// Removes an LSP and tells the routers behind.
     fn remove(&mut self, key: Key) {
+        self.remove_with(key, false);
+    }
+
+    fn remove_with(&mut self, key: Key, is_conditional: bool) {
         let Some(next) = self.lsps.get(&key).map(|lsp| lsp.next.clone()) else {
             return;
         };
-        self.send_tear(key, &next);
+        self.send_tear(key, &next, is_conditional);
+        self.has_changed = true;
         if let Some(label) = self.lsps.remove(&key).and_then(|lsp| lsp.label) {
             self.labels.release(&self.name, label);
         }
@@ -889,7 +1142,12 @@ impl Engine {
         let Some(lsp) = self.lsps.get_mut(&key) else {
             return;
         };
-        lsp.next = Next::Unknown;
+        self.reliability.forget(About::Path(key));
+        (lsp.next, lsp.path_sent) = (Next::Unknown, None);
+        if let Some(p) = lsp.protection.take() {
+            // RFC 9705 4.5.1
+            self.tear_far(key, p.target);
+        }
         self.forget_reservation(key);
         if self.lsps.contains_key(&key) {
             self.look_again(key);
@@ -904,53 +1162,69 @@ impl Engine {
         if !self.interfaces.contains_key(&packet.interface) {
             return;
         }
-        let message = match Message::read(&packet.data) {
-            Ok(message) => message,
-            Err(problem) => {
-                if let Some((message, code, value)) = problem {
-                    debug!(protocol = %self.name, %source, code, value, "cannot use a message");
-                    self.reject(
-                        packet.interface,
-                        &message,
-                        Problem::new(self.cfg.address, code, value),
-                    );
+        // Others look at what goes past them only if it says so.
+        let is_ours = |ip| matches!(ip, IpAddr::V4(ip) if self.addresses.contains(&ip));
+        if !packet.alert && !is_ours(packet.destination) {
+            return;
+        }
+        let is_bundle = packet.data.get(1) == Some(&packet::BUNDLE);
+        for data in packet::unbundle(&packet.data) {
+            match Message::read(data) {
+                Ok(message) => {
+                    let ttl = if is_bundle { message.ttl } else { packet.ttl };
+                    self.take(packet.interface, source, ttl, message);
                 }
-                return;
+                Err(Some((message, code, value))) => {
+                    debug!(protocol = %self.name, %source, code, value, "cannot use a message");
+                    let problem = Problem::new(self.cfg.address, code, value);
+                    self.reject(&message, problem);
+                }
+                Err(None) => {}
             }
-        };
-        let ttl = packet.ttl;
+        }
+    }
+
+    fn take(&mut self, interface: u32, source: Ipv4Addr, ttl: u8, message: Message) {
+        let from = self.note(source, &message);
+        self.acknowledge(from, &message);
         match message.kind {
-            Kind::Path => self.path(packet.interface, ttl, message),
-            Kind::Resv => self.reservation(packet.interface, message),
+            Kind::Path => self.path(interface, ttl, message),
+            Kind::Resv => self.reservation(interface, message),
             Kind::PathErr => self.path_error(&message),
             Kind::ResvErr => self.reservation_error(message),
             Kind::PathTear => {
                 for key in message_keys(&message) {
-                    let lsp = self.lsps.get(&key);
-                    let hop = message.hop.map(|hop| hop.address);
-                    if lsp.is_some_and(|lsp| hop.is_some_and(|hop| lsp.is_before(hop))) {
-                        self.remove(key);
-                    }
+                    self.torn(key, &message);
                 }
             }
             Kind::ResvTear => {
                 for key in message_keys(&message) {
-                    if self.is_next_there(&key, packet.interface) {
+                    let Some(key) = self.reserved_key(&key, interface) else {
+                        continue;
+                    };
+                    let old = self.lsps[&key].reservation.as_ref().and_then(|r| r.id);
+                    let is_old = |old| message.id.is_some_and(|(new, _)| new.is_older_than(old));
+                    if !old.is_some_and(is_old) {
                         self.forget_reservation(key);
                     }
                 }
             }
-            Kind::Hello => self.hello(packet.interface, source, &message),
+            Kind::Hello => self.hello(interface, source, &message),
+            Kind::Ack => {}
+            Kind::Summary => self.summary(source, &message),
         }
     }
 
-    fn is_next_there(&self, key: &Key, wanted: u32) -> bool {
-        let next = self.lsps.get(key).map(|lsp| &lsp.next);
-        matches!(next, Some(Next::Hop { interface, .. }) if *interface == wanted)
+    /// The LSP that a message from the next router is about, which may be the end of a bypass
+    fn reserved_key(&self, key: &Key, wanted: u32) -> Option<Key> {
+        match self.lsps.get(key) {
+            Some(lsp) => (lsp.interface() == Some(wanted)).then_some(*key),
+            None => self.repaired_by(key),
+        }
     }
 
     /// Sends an error to whoever sent a message.
-    fn reject(&mut self, interface: u32, message: &Message, problem: Problem) {
+    fn reject(&mut self, message: &Message, problem: Problem) {
         let Some(hop) = message.hop else {
             return;
         };
@@ -968,9 +1242,12 @@ impl Engine {
             ..Message::new(kind)
         };
         if kind == Kind::ResvErr {
-            answer.hop = self.own_hop(interface, hop.address);
+            answer.hop = Some(Hop {
+                address: self.address_for(hop.address),
+                ..hop
+            });
         }
-        self.send(interface, hop.address, &answer);
+        self.deliver(About::Other, hop.address, How::Direct, answer);
     }
 
     fn path(&mut self, interface: u32, ttl: u8, mut message: Message) {
@@ -997,15 +1274,11 @@ impl Engine {
         let is_ours = self.addresses.contains(&sender.address);
         let routers = record.as_deref().map(recorded).unwrap_or_default();
         if is_ours || routers.iter().any(|ip| self.addresses.contains(ip)) {
-            self.reject(interface, &message, Problem::new(own, ROUTING, LOOP));
+            self.reject(&message, Problem::new(own, ROUTING, LOOP));
             return;
         }
         if is_new && self.addresses.contains(&session.to) && protocol != packet::IPV4 {
-            self.reject(
-                interface,
-                &message,
-                Problem::new(own, ROUTING, BAD_PROTOCOL),
-            );
+            self.reject(&message, Problem::new(own, ROUTING, BAD_PROTOCOL));
             return;
         }
         if ttl <= 1 {
@@ -1013,56 +1286,85 @@ impl Engine {
         }
         let now = self.now;
         let life = Duration::from_millis(refresh.into()).mul_f64(KEEP);
-        let previous = Previous {
+        let id = message.id.map(|(id, _)| id);
+        self.learn_node(hop.address, record.as_deref());
+        let mut previous = Previous {
             hop,
             interface,
             expires: now + life,
-        };
-        let mut new = Lsp {
-            previous: Some(previous),
-            ttl: ttl - 1,
-            protocol,
-            attributes: message.attributes.take(),
-            traffic,
-            route: message.route.take(),
-            record,
-            others: std::mem::take(&mut message.others),
-            next: Next::Unknown,
-            label: None,
-            reservation: None,
-            path_timer: Timer::now(now),
-            reservation_timer: Timer::now(now),
+            life,
+            id,
+            is_gone: false,
+            is_far: self.on_link(hop.address).is_none(),
+            record: None,
         };
         let Some(old) = self.lsps.get_mut(&key) else {
+            if let Some(protected) = self.protected_by(&key) {
+                previous.record = record;
+                self.merge(protected, sender.address, previous);
+                return;
+            }
+            let new = Lsp {
+                previous: Some(previous),
+                merged: BTreeMap::new(),
+                ttl: ttl - 1,
+                protocol,
+                attributes: message.attributes.take(),
+                traffic,
+                route: message.route.take(),
+                record,
+                others: std::mem::take(&mut message.others),
+                next: Next::Unknown,
+                label: None,
+                reservation: None,
+                protection: None,
+                path_sent: None,
+                path_timer: Timer::now(now),
+                reservation_timer: Timer::now(now),
+            };
             self.lsps.insert(key, new);
             self.look_again(key);
             return;
         };
-        let place = |lsp: &Lsp| lsp.previous.as_ref().map(|p| (p.hop, p.interface));
-        let (has_moved, is_failed) = (place(old) != place(&new), matches!(old.next, Next::None(_)));
-        let is_same = old.route == new.route
-            && old.traffic == new.traffic
-            && old.attributes == new.attributes
-            && old.protocol == new.protocol;
-        let is_recorded = old.record != new.record || old.others != new.others;
-        new.next = old.next.clone();
-        new.label = old.label;
-        new.reservation = old.reservation.take();
-        new.reservation_timer = old.reservation_timer;
-        if is_same && !is_recorded {
-            new.path_timer = old.path_timer;
+        let is_failed = matches!(old.next, Next::None(_));
+        let known = old.previous.as_mut();
+        if let (Some(known), Some(id)) = (known, id)
+            && known.hop == hop
+            && let Some(last) = known.id
+        {
+            if id.is_older_than(last) {
+                return;
+            }
+            if id == last && !known.is_gone && !is_failed {
+                known.expires = now + life;
+                return;
+            }
+        }
+        let place = |p: &Previous| (p.hop, p.interface, p.is_gone);
+        let has_moved = old.previous.as_ref().map(place) != Some(place(&previous));
+        let is_same = old.route == message.route
+            && old.traffic == traffic
+            && old.attributes == message.attributes
+            && old.protocol == protocol;
+        if !is_same || old.record != record || old.others != message.others {
+            old.path_timer = Timer::now(now);
         }
         if has_moved {
-            new.reservation_timer = Timer::now(now);
+            old.reservation_timer = Timer::now(now);
         }
-        *old = new;
+        old.previous = Some(previous);
+        (old.ttl, old.protocol, old.traffic, old.record) = (ttl - 1, protocol, traffic, record);
+        old.attributes = message.attributes.take();
+        old.route = message.route.take();
+        old.others = std::mem::take(&mut message.others);
         if !is_same || is_failed {
             if is_failed {
                 // The sender should hear about it again.
-                self.lsps.get_mut(&key).expect("exists").next = Next::Unknown;
+                old.next = Next::Unknown;
             }
             self.look_again(key);
         }
+        self.has_changed = true;
     }
 
     fn reservation(&mut self, interface: u32, message: Message) {
@@ -1075,10 +1377,17 @@ impl Engine {
             return;
         };
         for flow in &message.flows {
-            let key = (session, flow.sender);
-            if !self.is_next_there(&key, interface) || self.is_lost(hop.address) {
+            let Some(key) = self.reserved_key(&(session, flow.sender), interface) else {
+                continue;
+            };
+            let id = message.id.map(|(id, _)| id);
+            let old = self.lsps[&key].reservation.as_ref();
+            let last = old.filter(|r| r.from == hop.address).and_then(|r| r.id);
+            let is_old = |last| id.is_some_and(|id| id.is_older_than(last));
+            if self.is_lost(hop.address) || last.is_some_and(is_old) {
                 continue;
             }
+            self.learn_node(hop.address, flow.record.as_deref());
             let routers = flow.record.as_deref().map(recorded).unwrap_or_default();
             if routers.iter().any(|ip| self.addresses.contains(ip)) {
                 continue;
@@ -1091,7 +1400,7 @@ impl Engine {
             };
             let label = flow.label.filter(|l| matches!(l, 0 | 3 | 16..=0xf_ffff));
             let (Some(label), Some(traffic)) = (label, flow.traffic) else {
-                self.reject(interface, &about, error(ROUTING, BAD_LABEL));
+                self.reject(&about, error(ROUTING, BAD_LABEL));
                 continue;
             };
             let lsp = &self.lsps[&key];
@@ -1099,8 +1408,12 @@ impl Engine {
                 .reservation
                 .as_ref()
                 .is_none_or(|r| r.traffic != traffic);
-            if is_new && self.free(interface, lsp.setup(), Some(session)) < traffic.rate {
-                self.reject(interface, &about, error(ADMISSION, NO_BANDWIDTH));
+            let is_direct = lsp.in_use().is_none();
+            if is_direct
+                && is_new
+                && self.free(interface, lsp.setup(), Some(session)) < traffic.rate
+            {
+                self.reject(&about, error(ADMISSION, NO_BANDWIDTH));
                 // The one who made the reservation can do nothing about it.
                 self.report(key, error(ADMISSION, NO_BANDWIDTH));
                 continue;
@@ -1120,7 +1433,13 @@ impl Engine {
                 traffic,
                 record: flow.record.clone(),
                 expires: now + life,
+                life,
+                id,
+                from: hop.address,
             };
+            if let Some(p) = lsp.protection.as_mut().filter(|p| p.in_use) {
+                p.label = label;
+            }
             let old = lsp.reservation.replace(new);
             lsp.label = own_label;
             let has_changed = old.is_none_or(|old| {
@@ -1130,11 +1449,9 @@ impl Engine {
                 continue;
             }
             lsp.reservation_timer = Timer::now(now);
-            if let (Some(own_label), Some(hop)) = (own_label, self.hop(&key)) {
-                let purpose = name_of(&key);
-                self.labels
-                    .set(&self.name, own_label, &purpose, Some(vec![hop]));
-            }
+            self.has_changed = true;
+            self.check_target(key);
+            self.set_label(key);
             if !has_previous {
                 self.is_up(key);
             }
@@ -1142,9 +1459,22 @@ impl Engine {
         }
     }
 
+    /// Tells the kernel where packets with our label of an LSP go.
+    fn set_label(&mut self, key: Key) {
+        let label = self.lsps.get(&key).and_then(|lsp| lsp.label);
+        if let (Some(label), Some(hop)) = (label, self.hop(&key)) {
+            let purpose = name_of(&key);
+            self.labels
+                .set(&self.name, label, &purpose, Some(vec![hop]));
+        }
+    }
+
     /// Where packets of an LSP go
     fn hop(&self, key: &Key) -> Option<Nexthop> {
         let lsp = self.lsps.get(key)?;
+        if let Some(p) = lsp.in_use() {
+            return self.hop_around(p);
+        }
         let Next::Hop {
             interface, address, ..
         } = lsp.next
@@ -1169,11 +1499,15 @@ impl Engine {
             return;
         };
         for key in message_keys(message) {
-            if self.lsps.contains_key(&key) {
-                let is_ours = self.lsps[&key].previous.is_none();
-                if !(is_ours && problem.is_notification()) {
-                    self.report(key, problem);
-                }
+            let is_there = self.lsps.contains_key(&key);
+            let Some(key) = is_there.then_some(key).or_else(|| self.repaired_by(&key)) else {
+                continue;
+            };
+            let is_ours = self.lsps[&key].previous.is_none();
+            if !(is_ours && problem.is_notification()) {
+                self.report(key, problem);
+            } else if problem.is_repaired() {
+                self.was_repaired(key.0);
             }
         }
     }
@@ -1181,20 +1515,32 @@ impl Engine {
     /// Goes to those who made the reservation.
     fn reservation_error(&mut self, message: Message) {
         for key in message_keys(&message) {
-            let Some(Next::Hop {
-                interface, address, ..
-            }) = self.lsps.get(&key).map(|lsp| lsp.next.clone())
-            else {
+            let merged = || self.protected_by(&key);
+            let key = self.lsps.contains_key(&key).then_some(key);
+            let Some(key) = key.or_else(merged) else {
                 continue;
             };
-            let sender = message.flows.iter().filter(|f| f.sender == key.1);
+            let Some((to, _, _)) = self.path_to_next(&key) else {
+                continue;
+            };
+            let sender = self.lsps[&key].in_use().map_or(key.1.address, |p| p.sender);
+            let mut flows = message.flows.clone();
+            flows.retain(|f| f.sender.lsp == key.1.lsp);
+            for flow in &mut flows {
+                flow.sender.address = sender;
+            }
             let answer = Message {
-                hop: self.own_hop(interface, address),
-                flows: sender.cloned().collect(),
+                hop: Some(Hop {
+                    address: self.address_for(to),
+                    link: 0,
+                }),
+                flows,
                 ttl: 64,
+                id: None,
+                acks: Vec::new(),
                 ..message.clone()
             };
-            self.send(interface, address, &answer);
+            self.deliver(About::Other, to, How::Direct, answer);
         }
     }
 
@@ -1204,107 +1550,155 @@ impl Engine {
         let Some((is_request, other, own)) = message.hello else {
             return;
         };
-        if self.on_link(source) != Some(interface) {
+        let link = self.on_link(source);
+        let is_node = link.is_none();
+        let is_known = self.neighbors.contains_key(&source);
+        let is_too_much = !is_known && self.neighbors.len() >= MAX_NEIGHBORS;
+        let is_wanted = link == Some(interface) || is_node && self.cfg.reduce;
+        if is_too_much || !is_wanted || self.addresses.contains(&source) {
             return;
         }
         let now = self.now;
-        let neighbor = self.neighbors.entry(source).or_insert_with(|| Neighbor {
-            interface,
-            own: random() as u32 | 1,
-            other: 0,
-            heard: now,
-            ask_at: now,
-            is_lost: false,
-        });
+        let neighbor = self.neighbors.entry(source);
+        let neighbor = neighbor.or_insert_with(|| Neighbor::new(is_node, now));
         let has_reset = other == 0 || neighbor.other != 0 && other != neighbor.other;
         let is_wrong = !is_request && own != neighbor.own;
         if (has_reset || is_wrong) && neighbor.other != 0 && !neighbor.is_lost {
-            self.lose(source, "it has restarted");
+            self.lose(source, "it has restarted", false);
         }
         if other == 0 || is_wrong {
             return;
         }
         let neighbor = self.neighbors.get_mut(&source).expect("exists");
         neighbor.heard = now;
+        let is_new = neighbor.other == 0;
         neighbor.other = other;
         neighbor.is_lost = false;
+        // RFC 8370 3.1
+        let abilities = message
+            .capabilities
+            .filter(|_| message.reduces)
+            .unwrap_or(0);
+        let has_changed = std::mem::replace(&mut neighbor.abilities, abilities) != abilities;
+        let numbers = (neighbor.own, neighbor.other);
         if is_request {
             // There is no need to ask as well.
-            if let Some(interval) = self.cfg.hello {
+            let interval = if is_node {
+                Some(self.cfg.node_hello)
+            } else {
+                self.cfg.hello
+            };
+            if let Some(interval) = interval {
                 neighbor.ask_at = now + interval;
             }
-            let answer = Message {
-                hello: Some((false, neighbor.own, neighbor.other)),
-                ..Message::new(Kind::Hello)
-            };
-            self.send(interface, source, &answer);
+            self.send_hello(source, is_node, (false, numbers.0, numbers.1));
+        }
+        if has_changed || is_new {
+            // Messages may say something else about how often there will be new ones.
+            for lsp in self.lsps.values_mut() {
+                lsp.path_timer = Timer::now(now);
+                lsp.reservation_timer = Timer::now(now);
+            }
         }
     }
 
-    fn lose(&mut self, address: Ipv4Addr, reason: &str) {
+    fn send_hello(&mut self, to: Ipv4Addr, is_node: bool, hello: (bool, u32, u32)) {
+        let message = Message {
+            hello: Some(hello),
+            capabilities: self.cfg.reduce.then_some(RARE_REFRESH | FLOW_CONTROL),
+            ttl: if is_node { protect::FAR } else { 1 },
+            ..Message::new(Kind::Hello)
+        };
+        self.emit(to, &How::Direct, &message);
+    }
+
+    /// `is_unknown`: the neighbor may still be there, and has to notice that we have forgotten
+    /// its state. If it has restarted, it knows, and a new number would be a restart to it.
+    fn lose(&mut self, address: Ipv4Addr, reason: &str, is_unknown: bool) {
         let now = self.now;
         warn!(protocol = %self.name, neighbor = %address, reason, "lost a neighbor");
         if let Some(neighbor) = self.neighbors.get_mut(&address) {
             neighbor.is_lost = true;
-            neighbor.own = random() as u32 | 1;
+            if is_unknown {
+                neighbor.own = random() as u32 | 1;
+            }
             neighbor.other = 0;
             neighbor.heard = now;
         }
+        self.forget_messages_to(address);
+        self.has_changed = true;
+        if self.neighbors.get(&address).is_some_and(|n| n.is_node) {
+            self.lose_node(address);
+            return;
+        }
         for key in self.keys(|lsp| lsp.is_before(address)) {
-            self.remove(key);
+            self.lose_previous(key, !is_unknown);
         }
         for key in self.keys(|lsp| lsp.is_next(address)) {
-            self.lose_next(key);
+            self.fail_next(key, !is_unknown);
         }
     }
 
     fn check_neighbors(&mut self) {
-        let (now, Some(interval)) = (self.now, self.cfg.hello) else {
-            return;
-        };
-        let mut used = BTreeMap::new();
+        let now = self.now;
+        let mut used = BTreeSet::new();
         for lsp in self.lsps.values() {
-            if let Next::Hop {
-                interface, address, ..
-            } = lsp.next
-            {
-                used.insert(address, interface);
+            let next = match lsp.next {
+                Next::Hop { address, .. } => Some(address),
+                _ => None,
+            };
+            let near = next
+                .into_iter()
+                .chain(lsp.previous.as_ref().map(|p| p.hop.address));
+            for address in near {
+                if self.cfg.hello.is_some() && self.on_link(address).is_some() {
+                    used.insert((address, false));
+                }
+                used.extend(self.node_of(address).map(|node| (node, true)));
             }
-            if let Some(p) = &lsp.previous {
-                used.insert(p.hop.address, p.interface);
-            }
+            used.extend(self.far_nodes(lsp).into_iter().map(|node| (node, true)));
         }
-        for (address, interface) in &used {
-            self.neighbors.entry(*address).or_insert_with(|| Neighbor {
-                interface: *interface,
-                own: random() as u32 | 1,
-                other: 0,
-                heard: now,
-                ask_at: now,
-                is_lost: false,
-            });
+        if !self.cfg.reduce {
+            used.retain(|(_, is_node)| !is_node);
         }
-        let limit = interval.mul_f64(HELLOS_TO_LOSE);
-        self.neighbors
-            .retain(|address, n| used.contains_key(address) || n.heard + AVOID > now);
+        // Some routers have no address of their own.
+        used.retain(|(address, is_node)| {
+            !self.addresses.contains(address) && *is_node == self.on_link(*address).is_none()
+        });
+        for (address, is_node) in &used {
+            let neighbor = self.neighbors.entry(*address);
+            neighbor.or_insert_with(|| Neighbor::new(*is_node, now));
+        }
+        let interval = |n: &Neighbor| match n.is_node {
+            true => Some(self.cfg.node_hello),
+            false => self.cfg.hello,
+        };
+        self.neighbors.retain(|address, n| {
+            used.contains(&(*address, n.is_node)) || n.heard + AVOID.max(LONG_SILENCE) > now
+        });
         let silent = self.neighbors.iter().filter(|(_, n)| {
             // Not everybody answers.
-            !n.is_lost && n.other != 0 && n.heard + limit < now
+            let limit = interval(n).map(|interval| interval.mul_f64(HELLOS_TO_LOSE));
+            !n.is_lost && n.other != 0 && limit.is_some_and(|limit| n.heard + limit < now)
         });
-        for address in silent.map(|(address, _)| *address).collect::<Vec<_>>() {
-            self.lose(address, "it does not answer");
-        }
+        let silent: Vec<_> = silent.map(|(address, _)| *address).collect();
         let mut hellos = Vec::new();
         for (address, n) in self.neighbors.iter_mut().filter(|(_, n)| n.ask_at <= now) {
-            n.ask_at = now + interval;
-            hellos.push((n.interface, *address, (true, n.own, n.other)));
-        }
-        for (interface, address, hello) in hellos {
-            let message = Message {
-                hello: Some(hello),
-                ..Message::new(Kind::Hello)
+            let interval = match n.is_node {
+                true => Some(self.cfg.node_hello),
+                false => self.cfg.hello,
             };
-            self.send(interface, address, &message);
+            if let Some(interval) = interval {
+                n.ask_at = now + interval;
+                hellos.push(*address);
+            }
+        }
+        for address in silent {
+            self.lose(address, "it does not answer", true);
+        }
+        for address in hellos {
+            let n = &self.neighbors[&address];
+            self.send_hello(address, n.is_node, (true, n.own, n.other));
         }
     }
 
@@ -1314,7 +1708,7 @@ impl Engine {
     fn failed(&mut self, key: Key, problem: &str, node: Option<Ipv4Addr>) {
         let now = self.now;
         let (own, addresses) = (&self.name, &self.addresses);
-        let Some(t) = self.tunnels.iter_mut().find(|t| t.session == key.0) else {
+        let Some(t) = self.tunnels.values_mut().find(|t| t.session == key.0) else {
             return;
         };
         if let Some(node) = node.filter(|ip| !addresses.contains(ip) && *ip != t.session.to) {
@@ -1335,12 +1729,13 @@ impl Engine {
             t.retry_at = now + jitter(t.retry, 0.8, 1.2);
             t.retry = (t.retry * 2).min(LAST_RETRY);
         }
+        self.has_changed = true;
         self.remove(key);
     }
 
     fn is_up(&mut self, key: Key) {
         let now = self.now;
-        let Some(t) = self.tunnels.iter_mut().find(|t| t.session == key.0) else {
+        let Some(t) = self.tunnels.values_mut().find(|t| t.session == key.0) else {
             return;
         };
         if t.new.is_some_and(|(new, _)| new == key.1.lsp) {
@@ -1351,18 +1746,36 @@ impl Engine {
             t.new = None;
             t.problem = None;
             t.retry = FIRST_RETRY;
+            self.has_changed = true;
+            // Those that use a bypass have to follow it.
+            for key in self.keys(|lsp| lsp.in_use().is_some()) {
+                self.set_label(key);
+            }
         }
     }
 
     fn wanted(&self, t: &Tunnel) -> Constraints {
+        let current = t.current.and_then(|lsp| self.own_lsp(t, lsp));
+        let failed = current.filter(|lsp| lsp.in_use().is_some());
+        let failed = failed.and_then(|lsp| match lsp.next {
+            // The others may not have noticed yet.
+            Next::Hop { address, .. } => Some(address),
+            _ => None,
+        });
+        let avoid = t.avoid.keys().copied().chain(failed);
         Constraints {
             bandwidth: t.config.bandwidth,
             priority: t.config.setup,
             exclude: t.config.exclude.clone(),
             include_any: t.config.include_any.clone(),
             include_all: t.config.include_all.clone(),
-            avoid: t.avoid.keys().map(|ip| IpAddr::V4(*ip)).collect(),
+            avoid: avoid.chain(self.avoided_by(t)).map(IpAddr::V4).collect(),
         }
+    }
+
+    fn own_lsp(&self, t: &Tunnel, lsp: u16) -> Option<&Lsp> {
+        let address = self.cfg.address;
+        self.lsps.get(&(t.session, Sender { address, lsp }))
     }
 
     /// The best path for a tunnel and its metric, if the network is known
@@ -1385,17 +1798,13 @@ impl Engine {
 
     /// The routers on the path of an LSP of ours
     fn steps(&self, t: &Tunnel, lsp: u16) -> Option<Vec<IpAddr>> {
-        let sender = Sender {
-            address: self.cfg.address,
-            lsp,
-        };
-        let route = self.lsps.get(&(t.session, sender))?.route.as_ref()?;
+        let route = self.own_lsp(t, lsp)?.route.as_ref()?;
         Some(route.iter().map(|step| step.address.into()).collect())
     }
 
     /// Sets up an LSP, or first asks for a path.
-    fn start(&mut self, index: usize) {
-        let t = &self.tunnels[index];
+    fn start(&mut self, index: u16) {
+        let t = &self.tunnels[&index];
         if !t.config.ask {
             let path = self.best(t).map(|(path, _)| strict(&path));
             self.start_with(index, path);
@@ -1409,12 +1818,12 @@ impl Engine {
             hold: t.config.hold,
             existing: existing.map(|path| (path, t.config.bandwidth)),
         };
-        self.tunnels[index].is_asking = true;
+        self.tunnels.get_mut(&index).expect("exists").is_asking = true;
         self.questions.push((index, question));
     }
 
     /// The answer to one of the questions
-    pub fn set_path(&mut self, index: usize, answer: PathAnswer, now: Instant) {
+    pub fn set_path(&mut self, index: u16, answer: PathAnswer, now: Instant) {
         self.now = now;
         let step = |step: PathStep| match step.address {
             IpAddr::V4(address) => Ok(Step {
@@ -1425,10 +1834,14 @@ impl Engine {
             IpAddr::V6(_) => Err("the path is one for IPv6".to_string()),
         };
         let path = answer.and_then(|path| path.into_iter().map(step).collect::<Result<_, _>>());
-        let Some(t) = self.tunnels.get_mut(index) else {
+        let Some(t) = self.tunnels.get_mut(&index) else {
             return;
         };
         t.is_asking = false;
+        if t.is_off || !t.config.ask {
+            // A server has made up its mind in the meantime.
+            return;
+        }
         let path: Vec<Step> = match path {
             Ok(path) => path,
             Err(problem) => {
@@ -1443,13 +1856,9 @@ impl Engine {
                 return;
             }
         };
-        let t = &self.tunnels[index];
+        let t = &self.tunnels[&index];
         let is_new = t.current.is_none_or(|lsp| {
-            let sender = Sender {
-                address: self.cfg.address,
-                lsp,
-            };
-            let current = self.lsps.get(&(t.session, sender));
+            let current = self.own_lsp(t, lsp);
             current.is_none_or(|lsp| lsp.route.as_ref() != Some(&path))
         });
         if is_new {
@@ -1457,9 +1866,9 @@ impl Engine {
         }
     }
 
-    fn start_with(&mut self, index: usize, path: Option<Vec<Step>>) {
+    fn start_with(&mut self, index: u16, path: Option<Vec<Step>>) {
         let now = self.now;
-        let t = &self.tunnels[index];
+        let t = &self.tunnels[&index];
         let c = &t.config;
         let affinities = [&c.exclude, &c.include_any, &c.include_all].map(mask);
         self.next_lsp = self.next_lsp.checked_add(1).unwrap_or(1);
@@ -1467,29 +1876,48 @@ impl Engine {
             address: self.cfg.address,
             lsp: self.next_lsp,
         };
+        let wish = c.protection.unwrap_or_default();
+        let flags = [
+            (true, SHARED | RECORD_LABELS),
+            (c.protection.is_some(), PROTECTED),
+            (wish.node, PROTECTED_NODE),
+            (wish.bandwidth, PROTECTED_BANDWIDTH),
+        ];
+        let flags = flags.into_iter().filter(|(is_set, _)| *is_set);
+        // RFC 4090 5
+        let fast = c.protection.map(|_| FastReroute {
+            setup: c.setup,
+            hold: c.hold,
+            hops: u8::MAX,
+            bandwidth: if wish.bandwidth { c.bandwidth } else { 0.0 },
+            affinities,
+        });
         let lsp = Lsp {
             previous: None,
+            merged: BTreeMap::new(),
             ttl: 255,
             protocol: packet::IPV4,
             attributes: Some(Attributes {
                 setup: c.setup,
                 hold: c.hold,
-                flags: SHARED | RECORD_LABELS,
+                flags: flags.fold(0, |all, (_, flag)| all | flag),
                 name: c.name.clone(),
                 affinities: (affinities != [0; 3]).then_some(affinities),
             }),
             traffic: Traffic::new(c.bandwidth, 1500),
             route: path.or_else(|| (!c.path.is_empty()).then(|| c.path.clone())),
             record: Some(Vec::new()),
-            others: Vec::new(),
+            others: fast.iter().map(FastReroute::object).collect(),
             next: Next::Unknown,
             label: None,
             reservation: None,
+            protection: None,
+            path_sent: None,
             path_timer: Timer::now(now),
             reservation_timer: Timer::now(now),
         };
         let key = (t.session, sender);
-        self.tunnels[index].new = Some((sender.lsp, now + PATIENCE));
+        self.tunnels.get_mut(&index).expect("exists").new = Some((sender.lsp, now + PATIENCE));
         self.lsps.insert(key, lsp);
         self.look_again(key);
         if let Some(Next::Hop { interface, .. }) = self.lsps.get(&key).map(|lsp| &lsp.next) {
@@ -1498,10 +1926,130 @@ impl Engine {
         }
     }
 
+    /// Removes the LSPs of a tunnel.
+    fn end(&mut self, t: &Tunnel) {
+        let address = self.cfg.address;
+        for lsp in t.lsps() {
+            self.remove((t.session, Sender { address, lsp }));
+        }
+    }
+
+    /// Changes the tunnels as servers want.
+    pub fn set_orders(&mut self, orders: &TunnelOrders, now: Instant) {
+        self.now = now;
+        let address = self.cfg.address;
+        let is_known = |t: &Tunnel| {
+            t.own.is_some()
+                || t.bypass.is_some()
+                || orders.created.get(&t.config.name).is_some_and(|order| {
+                    let IpAddr::V4(to) = order.to else {
+                        return false;
+                    };
+                    to == t.config.to
+                })
+        };
+        let gone = self.tunnels.extract_if(.., |_, t| !is_known(t));
+        for (_, t) in gone.collect::<Vec<_>>() {
+            self.end(&t);
+        }
+        for (name, order) in &orders.created {
+            let mut others = self.tunnels.values().filter(|t| t.bypass.is_none());
+            if others.any(|t| t.config.name == *name) {
+                continue;
+            }
+            let empty = TunnelConfig {
+                name: name.clone(),
+                to: Ipv4Addr::UNSPECIFIED,
+                bandwidth: 0.0,
+                setup: 7,
+                hold: 7,
+                path: Vec::new(),
+                ask: false,
+                exclude: Groups::new(),
+                include_any: Groups::new(),
+                include_all: Groups::new(),
+                protection: None,
+                routes: Vec::new(),
+            };
+            let number = (1..=u16::MAX).find(|n| !self.tunnels.contains_key(n));
+            if let (Some(config), Some(number)) = (empty.ordered(order), number) {
+                let tunnel = Tunnel::new(number, address, config, now);
+                self.tunnels.insert(number, tunnel);
+            }
+        }
+        let asked = self.tunnels.iter().filter(|(_, t)| t.bypass.is_none());
+        for index in asked.map(|(number, _)| *number).collect::<Vec<_>>() {
+            let t = &self.tunnels[&index];
+            let name = &t.config.name;
+            let order = match &t.own {
+                Some(_) => orders.changed.get(name),
+                None => orders.created.get(name),
+            };
+            let base = t.own.as_ref().unwrap_or(&t.config);
+            let config = order.and_then(|order| base.ordered(order));
+            let is_off = order.is_some_and(|order| order.path.is_empty());
+            let config = config.unwrap_or_else(|| base.clone());
+            if (&config, is_off) == (&t.config, t.is_off) {
+                continue;
+            }
+            let old: Vec<u16> = match is_off {
+                true => t.lsps().collect(),
+                false => t.new.iter().map(|(lsp, _)| *lsp).collect(),
+            };
+            let key = |lsp| (t.session, Sender { address, lsp });
+            let old: Vec<Key> = old.into_iter().map(key).collect();
+            old.into_iter().for_each(|key| self.remove(key));
+            let t = self.tunnels.get_mut(&index).expect("exists");
+            (t.config, t.is_off, t.new) = (config, is_off, None);
+            (t.retry_at, t.retry, t.problem) = (now, FIRST_RETRY, None);
+            t.is_asking = false;
+            t.avoid.clear();
+            if is_off {
+                t.current = None;
+                t.old.clear();
+            } else if t.current.is_some() {
+                self.start(index);
+            }
+        }
+        self.check_tunnels();
+    }
+
+    /// What servers should know about the tunnels
+    pub fn states(&self) -> BTreeMap<String, TunnelState> {
+        let asked = self.tunnels.iter().filter(|(_, t)| t.bypass.is_none());
+        let states = asked.map(|(number, t)| {
+            let lsp = t.current.or(t.new.map(|(lsp, _)| lsp));
+            let path = lsp.and_then(|lsp| {
+                let address = self.cfg.address;
+                let lsp = self.lsps.get(&(t.session, Sender { address, lsp }))?;
+                lsp.route.clone()
+            });
+            let path = path.unwrap_or_default().into_iter().map(|step| PathStep {
+                address: step.address.into(),
+                loose: step.loose,
+            });
+            let mut wanted = self.wanted(t);
+            wanted.avoid.clear();
+            let state = TunnelState {
+                from: self.cfg.address.into(),
+                to: t.config.to.into(),
+                number: (*number, lsp.unwrap_or(0)),
+                is_up: t.current.is_some(),
+                problem: t.problem.clone(),
+                wanted,
+                hold: t.config.hold,
+                path: path.collect(),
+                is_delegated: t.own.as_ref().is_some_and(|own| own.ask),
+            };
+            (t.config.name.clone(), state)
+        });
+        states.collect()
+    }
+
     fn check_tunnels(&mut self) {
         let now = self.now;
-        for index in 0..self.tunnels.len() {
-            let t = &mut self.tunnels[index];
+        for index in self.tunnels.keys().copied().collect::<Vec<_>>() {
+            let t = self.tunnels.get_mut(&index).expect("exists");
             t.avoid.retain(|_, until| *until > now);
             let session = t.session;
             let address = self.cfg.address;
@@ -1510,21 +2058,36 @@ impl Engine {
             for (lsp, _) in old.collect::<Vec<_>>() {
                 self.remove(key(lsp));
             }
-            let t = &self.tunnels[index];
+            let t = &self.tunnels[&index];
             if let Some((lsp, _)) = t.new.filter(|(_, until)| *until <= now) {
                 self.failed(key(lsp), "no answer", None);
             }
-            let t = &mut self.tunnels[index];
-            if t.new.is_some() || t.is_asking {
+            let t = self.tunnels.get_mut(&index).expect("exists");
+            if t.new.is_some() || t.is_asking || t.is_off {
                 continue;
             }
             if t.current.is_none() {
                 if t.retry_at <= now {
                     self.start(index);
                 }
-            } else if t.look_at <= now {
-                t.look_at = now + REOPTIMIZE;
-                let t = &self.tunnels[index];
+                continue;
+            }
+            let t = &self.tunnels[&index];
+            let current = t.current.and_then(|lsp| self.own_lsp(t, lsp));
+            let is_repaired = current.is_some_and(Lsp::is_repaired);
+            // The only path, or the one that is still the best, may work again some time.
+            let best = self.best(t).map(|(path, _)| path);
+            let own = t.current.and_then(|lsp| self.steps(t, lsp));
+            let is_fixed = !t.config.path.is_empty() || best.is_none() || best == own;
+            let (look_at, retry_at) = (t.look_at, t.retry_at);
+            if is_repaired && is_fixed && !t.config.ask {
+                if retry_at <= now {
+                    self.start(index);
+                }
+            } else if look_at <= now {
+                let t = self.tunnels.get_mut(&index).expect("exists");
+                t.look_at = now + if is_repaired { LAST_RETRY } else { REOPTIMIZE };
+                let t = &self.tunnels[&index];
                 if t.config.ask || self.can_be_better(t) {
                     self.start(index);
                 }
@@ -1539,13 +2102,15 @@ impl Engine {
         let own = t.current.and_then(|lsp| self.steps(t, lsp));
         let own = own.unwrap_or_default();
         let mut costs = self.networks.iter().map(|network| network.cost(&own));
-        own != path && costs.all(|now| now.is_none_or(|now| cost < now))
+        let is_repaired = t.current.and_then(|lsp| self.own_lsp(t, lsp));
+        let is_repaired = is_repaired.is_some_and(Lsp::is_repaired);
+        own != path && (is_repaired || costs.all(|now| now.is_none_or(|now| cost < now)))
     }
 
     /// The routes through the tunnels that are up
     pub fn routes(&self) -> Vec<TunnelRoute> {
         let mut out = Vec::new();
-        for t in &self.tunnels {
+        for t in self.tunnels.values().filter(|t| t.bypass.is_none()) {
             let Some(lsp) = t.current else {
                 continue;
             };
@@ -1569,13 +2134,21 @@ impl Engine {
 
     pub fn tick(&mut self, now: Instant) {
         self.now = now;
-        for key in self.keys(|lsp| lsp.previous.as_ref().is_some_and(|p| p.expires <= now)) {
-            self.remove(key);
+        let is_due = |lsp: &Lsp| {
+            let mut all = lsp.previous.iter().chain(lsp.merged.values());
+            all.any(|p| p.expires <= now)
+        };
+        for key in self.keys(is_due) {
+            self.check_previous(key);
         }
         for key in self.keys(|lsp| lsp.reservation.as_ref().is_some_and(|r| r.expires <= now)) {
             self.forget_reservation(key);
         }
+        let lsps = &self.lsps;
+        let groups = &mut self.reliability.groups;
+        groups.retain(|(session, ..), _| lsps.keys().any(|(other, _)| other == session));
         self.check_neighbors();
+        self.has_changed = true;
         self.check_tunnels();
         self.poll(now);
     }
@@ -1583,20 +2156,25 @@ impl Engine {
     /// Sends what is due.
     pub fn poll(&mut self, now: Instant) {
         self.now = now;
-        let refresh = self.cfg.refresh;
+        if std::mem::take(&mut self.has_changed) {
+            self.protect();
+        }
         for key in self.keys(|lsp| lsp.path_timer.at <= now) {
             self.send_path(key);
-            let lsp = self.lsps.get_mut(&key).expect("exists");
-            lsp.path_timer.sent(now, refresh);
         }
         for key in self.keys(|lsp| lsp.reservation_timer.at <= now) {
             // It may have been together with another one.
-            let lsp = self.lsps.get_mut(&key).expect("exists");
-            if lsp.reservation_timer.at <= now {
-                lsp.reservation_timer.sent(now, refresh);
-                self.send_reservation(key);
+            if self.lsps[&key].reservation_timer.at > now {
+                continue;
+            }
+            if self.send_reservation(key) {
+                let lsp = self.lsps.get_mut(&key).expect("exists");
+                if lsp.reservation_timer.at <= now {
+                    lsp.reservation_timer.sent(now, self.cfg.refresh);
+                }
             }
         }
+        self.finish_round();
     }
 
     /// Tells everybody that our LSPs are gone.
@@ -1610,35 +2188,42 @@ impl Engine {
     }
 
     pub fn counts(&self) -> (usize, usize, usize) {
-        let up = self.tunnels.iter().filter(|t| t.current.is_some());
+        let all = self.tunnels.values().filter(|t| t.bypass.is_none());
+        let up = all.clone().filter(|t| t.current.is_some());
         let through = self.lsps.values().filter(|lsp| lsp.previous.is_some());
-        (up.count(), self.tunnels.len(), through.count())
+        (up.count(), all.count(), through.count())
     }
 
     pub fn details(&self) -> Vec<Section> {
-        let rate = |rate: f32| format!("{} Mbit/s", rate / 125_000.0);
-        let tunnels = self.tunnels.iter().map(|t| {
-            let state = match (t.current, &t.problem) {
-                (Some(lsp), _) => format!("up, LSP {lsp}"),
-                (None, Some(problem)) => format!("down: {problem}"),
-                (None, None) => "starting".into(),
+        let tunnels = self.tunnels.values().filter(|t| t.bypass.is_none());
+        let tunnels = tunnels.map(|t| {
+            let current = t.current.and_then(|lsp| self.own_lsp(t, lsp));
+            let bypass = match current {
+                Some(lsp) if lsp.is_repaired() => "in use",
+                Some(lsp) if lsp.bypass_flags() & HAS_BYPASS != 0 => "ready",
+                _ if t.config.protection.is_some() => "none",
+                _ => "-",
             };
             vec![
                 t.config.name.clone(),
                 t.config.to.to_string(),
                 rate(t.config.bandwidth),
-                state,
+                t.state(),
+                bypass.into(),
             ]
         });
         let lsps = self.lsps.iter().map(|((session, sender), lsp)| {
             let label = |label: Option<u32>| label.map_or("-".into(), |l| l.to_string());
             let from = lsp.previous.as_ref().map(|p| p.hop.address.to_string());
             let (to, own) = match &lsp.next {
+                _ if let Some(p) = lsp.in_use() => (format!("{} by a bypass", p.target), lsp.label),
                 Next::Hop { address, .. } => (address.to_string(), lsp.label),
                 Next::End => ("here".into(), Some(IMPLICIT_NULL)),
                 Next::Unknown => ("?".into(), None),
                 Next::None(problem) => (problem.to_string(), None),
             };
+            let there = lsp.in_use().map(|p| p.label);
+            let there = there.or(lsp.reservation.as_ref().map(|r| r.label));
             vec![
                 format!(
                     "{} tunnel {} LSP {}",
@@ -1648,10 +2233,32 @@ impl Engine {
                 from.unwrap_or("here".into()),
                 label(own),
                 to,
-                label(lsp.reservation.as_ref().map(|r| r.label)),
+                label(there),
                 rate(lsp.traffic.rate),
             ]
         });
+        let neighbors = self.neighbors.iter().map(|(address, n)| {
+            let state = match (n.other, n.is_lost) {
+                (_, true) => "lost",
+                (0, _) => "does not answer",
+                _ => "there",
+            };
+            let abilities = [
+                (RARE_REFRESH, "refresh-interval"),
+                (FLOW_CONTROL, "flow-control"),
+            ];
+            let abilities = abilities.iter().filter(|(bit, _)| n.abilities & bit != 0);
+            let abilities: Vec<_> = abilities.map(|(_, name)| *name).collect();
+            let kind = if n.is_node { "router" } else { "link" };
+            vec![
+                address.to_string(),
+                kind.into(),
+                state.into(),
+                abilities.join(" "),
+            ]
+        });
+        let neighbors = neighbors.collect::<Vec<_>>();
+        let neighbor_header = ["Address", "Of a", "State", "Abilities"];
         let free = self.bandwidths().into_iter().map(|(name, free)| {
             let all = free.map(|f| (f / 125_000.0).to_string());
             vec![name, all.join(" ")]
@@ -1665,9 +2272,13 @@ impl Engine {
             "Label",
             "Bandwidth",
         ];
+        let tunnel_header = ["Name", "To", "Bandwidth", "State", "Bypass"];
+        let bypass_header = ["To", "Avoids", "Bandwidth", "State", "LSPs"];
         vec![
-            Section::new("Tunnels", &["Name", "To", "Bandwidth", "State"], tunnels),
+            Section::new("Tunnels", &tunnel_header, tunnels),
             Section::new("LSPs", &header, lsps),
+            Section::new("Bypasses", &bypass_header, self.bypasses()),
+            Section::new("Neighbors", &neighbor_header, neighbors),
             Section::new(
                 "Free bandwidth",
                 &["Interface", "Mbit/s for the priorities 0 to 7"],
@@ -1682,8 +2293,18 @@ impl Engine {
     }
 }
 
-fn record_of(own: Ipv4Addr, label: Option<u32>, before: Option<&[u8]>) -> Vec<u8> {
-    record(own, label, before.unwrap_or_default())
+fn record_of(
+    own: Ipv4Addr,
+    node: Ipv4Addr,
+    flags: u8,
+    label: Option<u32>,
+    before: Option<&[u8]>,
+) -> Vec<u8> {
+    record(own, node, flags, label, before.unwrap_or_default())
+}
+
+fn rate(rate: f32) -> String {
+    format!("{} Mbit/s", rate / 125_000.0)
 }
 
 /// Whether to say where the LSP should go

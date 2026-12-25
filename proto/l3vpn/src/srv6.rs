@@ -90,6 +90,7 @@ mod tests {
             address: "fc00:1::d4".parse().unwrap(),
             action: SidAction::End,
             next: None,
+            psp: false,
         };
         let mut attribute = write(&sid);
         assert_eq!(read(&attribute, NO_LABEL), Some(sid.address));

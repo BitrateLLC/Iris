@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 
-use iris_core::{Bandwidths, TeEnd, TeLink, TeNetwork};
+use iris_core::{Bandwidths, NOT_RESERVABLE, TeEnd, TeLink, TeNetwork};
 use iris_types::te::{Groups, read_groups, write_groups};
 
 use crate::AreaConfig;
@@ -14,7 +14,7 @@ use crate::extended::{opaque, tlv, tlvs};
 use crate::flex::delay_bytes;
 use crate::lsa::{Kind, Link, LinkTo};
 use crate::packet::{Reader, Version};
-use crate::spf::Hop;
+use crate::spf::{Hop, router_bodies};
 
 /// A type of opaque LSAs
 const TRAFFIC_ENGINEERING: u8 = 1;
@@ -267,7 +267,58 @@ impl Engine {
                     }
                 }
             }
+            for (router, body) in router_bodies(&self.db, *area) {
+                if router != self.router && !reachable.contains_key(&router) {
+                    continue;
+                }
+                let from = TeEnd::Router(router);
+                // Some only say something about links that RSVP uses.
+                let known = |to: TeEnd, local: Option<IpAddr>| {
+                    let mut links = out.links.iter().filter(|link| link.from == router);
+                    links.any(|link| link.to == to && (local.is_none() || link.local == local))
+                };
+                let more = body.links.iter().filter_map(|link| {
+                    let to = match link.to {
+                        LinkTo::Router(id) => TeEnd::Router(id),
+                        LinkTo::Network(network) => TeEnd::Network(network.id),
+                        _ => return None,
+                    };
+                    let is_numbered = link.own >> 24 != 0;
+                    let local = is_numbered.then(|| Ipv4Addr::from(link.own).into());
+                    (!known(to, local)).then(|| TeLink {
+                        from: router,
+                        to,
+                        local,
+                        remote: None,
+                        metric: link.metric.into(),
+                        free: NOT_RESERVABLE,
+                        groups: Groups::new(),
+                    })
+                });
+                let more: Vec<_> = more.collect();
+                out.links.extend(more);
+                out.routers.entry(router).or_insert(router.into());
+                for link in &body.links {
+                    match link.to {
+                        LinkTo::Router(id) => {
+                            let to = TeEnd::Router(id);
+                            out.segments.add_link(from, to, link.metric.into());
+                        }
+                        LinkTo::Network(network) => {
+                            let network = TeEnd::Network(network.id);
+                            out.segments.add_link(from, network, link.metric.into());
+                            out.segments.add_link(network, from, 0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
+        for (router, all) in self.hosts() {
+            let hosts = all.into_iter().map(|address| (address, router));
+            out.segments.hosts.extend(hosts);
+        }
+        self.describe_labels(&mut out.segments);
         out
     }
 }

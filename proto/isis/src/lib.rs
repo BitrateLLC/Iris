@@ -5,15 +5,19 @@
 //!
 //! Also implemented: RFC 5120 (another topology for IPv6), RFC 5301 (names), RFC 5302 (routes from
 //! level 2 to level 1), RFC 5303 (handshakes), RFC 5304 and RFC 5310 (authentication), RFC 5305
-//! (wide metrics), RFC 5306 (helping neighbors that restart), RFC 5309 (links over a network),
+//! (wide metrics), RFC 8706 (restarts of neighbors and of this router), RFC 5309 (links over a network),
 //! RFC 6232 (who has purged something), RFC 7775 and RFC 7987.
 
 mod database;
 mod engine;
+mod flex;
 mod originate;
 mod packet;
+mod repair;
+mod restart;
 mod route;
 mod spf;
+mod sr;
 mod te;
 #[cfg(test)]
 mod tests;
@@ -21,20 +25,22 @@ mod tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use iris_core::{
     BfdEvent, BfdSessionRequest, ChannelSettings, Identity, ProtoCmd, Protocol, ProtocolContext,
-    Publisher, Section, Worker, next_event, second_channel, work,
+    Publisher, Relays, RestartHold, Section, Worker, next_event, second_channel, work,
 };
 use iris_rib::{ChannelConfig, ChannelHandle, RouteEvent};
 use iris_sys::link::PacketSocket;
 use iris_types::{
-    ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteAttrs, RouteDest, RouteEntry, RouteSource,
+    AddrFamily, ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteAttrs, RouteDest, RouteEntry,
+    RouteSource,
 };
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio::time::{Interval, MissedTickBehavior, interval};
+use tokio::time::{Interval, MissedTickBehavior, interval, timeout};
 use tracing::{debug, warn};
 
 use crate::engine::{Engine, Export, Group, Output};
@@ -80,6 +86,12 @@ struct Speaker<'a> {
     events: Option<mpsc::Receiver<()>>,
     bfd: broadcast::Receiver<BfdEvent>,
     free: watch::Receiver<()>,
+    sids: watch::Receiver<()>,
+    relays: watch::Receiver<Arc<Relays>>,
+    /// This process has taken the place of another one, and other protocols are not ready.
+    is_restarting: bool,
+    /// Others wait for our routes.
+    hold: Option<RestartHold>,
     tick: Interval,
     publishers: [Publisher; 2],
     generation: u64,
@@ -91,6 +103,9 @@ enum Event {
     Interfaces,
     Bfd(BfdEvent),
     Free,
+    Sids,
+    Relays,
+    Recovered,
     Table(Option<RouteEvent>),
 }
 
@@ -187,11 +202,25 @@ impl Speaker<'_> {
         }
     }
 
+    /// Whether all neighbors know that this router is about to restart
+    async fn wait_for_answers(&mut self) {
+        while !self.engine.is_restart_known() {
+            let Some(socket) = &self.socket else { return };
+            if let Ok((index, mac, frame)) = socket.recv_with_sender().await
+                && let Some(pdu) = frame.strip_prefix(&LLC)
+            {
+                self.engine.receive(index, mac, pdu, Instant::now());
+                self.engine.take_outputs();
+            }
+        }
+    }
+
     async fn publish(&mut self) -> anyhow::Result<()> {
         let family_of = |prefix: &NetAddr| prefix.family();
         for (n, channel) in self.cfg.channels.iter().enumerate() {
             let routes = self.engine.routes().iter();
             let routes = routes.map(|(prefix, route)| (NetAddr::from(*prefix), route));
+            let routes = routes.filter(|(_, route)| !route.hops.is_empty());
             let routes = routes.filter(|(prefix, _)| family_of(prefix) == channel.family);
             let wanted = routes.map(|(prefix, route)| {
                 let dest = RouteDest::Unicast(route.hops.clone());
@@ -206,7 +235,16 @@ impl Speaker<'_> {
                 }
                 (prefix, attrs)
             });
-            let wanted: BTreeMap<_, _> = wanted.collect();
+            let mut wanted: BTreeMap<_, _> = wanted.collect();
+            // Without this, traffic to addresses without a segment could go in circles.
+            for (locator, _) in &self.cfg.settings.locators {
+                if channel.family == AddrFamily::Ipv6 {
+                    let locator = NetAddr::V6(*locator);
+                    let dest = RouteDest::Unreachable;
+                    let attrs = RouteAttrs::new(channel.preference, RouteSource::Isis, dest);
+                    wanted.insert(locator, attrs);
+                }
+            }
             let handle = match (n, &self.second) {
                 (0, _) => &self.ctx.channel,
                 (_, Some(second)) => second,
@@ -229,6 +267,9 @@ impl Speaker<'_> {
                 let network = self.engine.te_network();
                 self.ctx.te.publish(&self.cfg.name, network);
             }
+        }
+        if self.hold.is_some() && self.engine.has_rejoined() {
+            self.hold = None;
         }
         Ok(())
     }
@@ -262,6 +303,9 @@ impl Worker for Speaker<'_> {
             () = interfaces => Event::Interfaces,
             Ok(event) = self.bfd.recv() => Event::Bfd(event),
             Ok(()) = self.free.changed() => Event::Free,
+            () = self.ctx.restart.recovered(), if self.is_restarting => Event::Recovered,
+            Ok(()) = self.sids.changed() => Event::Sids,
+            Ok(()) = self.relays.changed() => Event::Relays,
         }
     }
 
@@ -296,6 +340,16 @@ impl Worker for Speaker<'_> {
             Event::Interfaces => self.find_interfaces().await,
             Event::Bfd(event) => self.engine.set_bfd(event.peer, event.up, now),
             Event::Free => self.engine.set_free(self.ctx.te.free()),
+            Event::Sids => self.engine.set_sids(self.ctx.sids.list()),
+            Event::Recovered => {
+                self.is_restarting = false;
+                // The routes of others may still be on their way to `set_export`.
+                self.engine.finish_restart_at(now + Duration::from_secs(1));
+            }
+            Event::Relays => {
+                let relays = self.relays.borrow_and_update().clone();
+                self.engine.set_relays(relays);
+            }
         }
         self.follow().await
     }
@@ -304,6 +358,10 @@ impl Worker for Speaker<'_> {
         let (all, up) = self.engine.neighbor_counts();
         let routes: usize = self.publishers.iter().map(Publisher::len).sum();
         let mut info = format!("neighbors: {up}/{all}, routes: {routes}");
+        if self.cfg.settings.fast_reroute {
+            let protected = self.engine.protected_routes();
+            info += &format!(", {protected} with a backup");
+        }
         if self.socket.is_none() && !self.problem.is_empty() {
             info += &format!(", no socket: {}", self.problem);
         }
@@ -320,8 +378,19 @@ impl Worker for Speaker<'_> {
     }
 
     async fn stop(&mut self) {
-        self.engine.goodbye();
-        self.send();
+        if self.ctx.restart.is_leaving() {
+            for _ in 0..5 {
+                self.engine.announce_restart();
+                self.send();
+                let _ = timeout(Duration::from_millis(300), self.wait_for_answers()).await;
+                if self.engine.is_restart_known() {
+                    break;
+                }
+            }
+        } else {
+            self.engine.goodbye();
+            self.send();
+        }
         self.ctx.bfd.release_sessions(&self.cfg.name);
         self.ctx.te.release(&self.cfg.name);
         if let Some(second) = self.second.take() {
@@ -348,13 +417,17 @@ impl Protocol for IsisProtocol {
         self.cfg.channels.iter().map(|c| c.table.clone()).collect()
     }
 
+    fn learns_routes_again(&self) -> bool {
+        true
+    }
+
     fn channel_config(&self) -> ChannelConfig {
         self.cfg.channels[0].config(&self.cfg.name, false)
     }
 
     async fn run(
         self: Box<Self>,
-        ctx: ProtocolContext,
+        mut ctx: ProtocolContext,
         commands: mpsc::Receiver<ProtoCmd>,
     ) -> anyhow::Result<()> {
         let cfg = self.cfg;
@@ -367,7 +440,20 @@ impl Protocol for IsisProtocol {
             table: cfg.channels[0].table.clone(),
         };
         let mut engine = Engine::new(cfg.settings.clone(), Instant::now());
+        let hold = ctx.restart_hold.take();
+        if hold.is_some() {
+            engine.begin_restart(Instant::now());
+        }
         engine.set_free(ctx.te.free());
+        engine.set_labels(&cfg.name, ctx.labels.clone());
+        engine.set_sids(ctx.sids.list());
+        let mut relays = ctx.labels.paths.relays();
+        relays.mark_changed();
+        if cfg.settings.segment_routing.is_some() {
+            let interfaces = cfg.settings.interfaces.iter();
+            let names = interfaces.map(|i| i.pattern.clone()).collect();
+            ctx.labels.accept_on(&cfg.name, names);
+        }
         let mut speaker = Speaker {
             engine,
             second,
@@ -377,7 +463,11 @@ impl Protocol for IsisProtocol {
             events: ctx.kernel.subscribe_interface_events(),
             bfd: ctx.bfd.subscribe(),
             free: ctx.te.subscribe_free(),
+            sids: ctx.sids.subscribe(),
+            relays,
             tick,
+            is_restarting: hold.is_some(),
+            hold,
             publishers: Default::default(),
             generation: 0,
             ctx: &ctx,

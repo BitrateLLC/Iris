@@ -6,6 +6,7 @@ pub mod backoff;
 mod channels;
 mod children;
 mod label_paths;
+mod label_switch;
 mod labels;
 mod live;
 mod flows;
@@ -15,10 +16,13 @@ mod policies;
 mod next_hops;
 mod in_vrf;
 pub mod link_state;
+pub mod repair;
 mod restart;
 mod sids;
 mod state;
 mod te;
+mod te_segments;
+mod tunnels;
 mod vrf_targets;
 mod watch_bgp;
 mod worker;
@@ -52,6 +56,7 @@ pub use children::{Child, Children};
 pub use live::{LiveOptions, Options};
 pub use vrf_targets::VrfTargets;
 pub use label_paths::{LabelPaths, Relays};
+pub use label_switch::{LabelSwitch, Lease};
 pub use labels::{IMPLICIT_NULL, LabelEntry, LabelTable};
 pub use in_vrf::InVrf;
 pub use flows::{Best, FlowEntry, FlowTable, flow_actions};
@@ -60,13 +65,16 @@ pub use overlay::{VXLAN, VrfGateway,
 };
 pub use paths::{PathAnswer, PathQuestion, PathRequest, PathService, PathStep};
 pub use policies::{
-    ActivePolicy, Candidate, CandidateId, PolicyEntry, PolicyKey, PolicyOrigin, PolicyTable,
+    ActivePolicy, Binding, Candidate, CandidateId, Computation, PolicyEntry, PolicyKey, PolicyOrigin, PolicyTable,
+    SegmentKind,
     SegmentList, Segments,
 };
 pub use link_state::{LinkStateEntry, LinkStateTable};
 pub use restart::{GracefulRestart, RestartHold};
 pub use sids::SidTable;
-pub use te::{Bandwidths, Constraints, TeEnd, TeLink, TeNetwork, TeTable};
+pub use te::{Bandwidths, Constraints, NOT_RESERVABLE, TeEnd, TeLink, TeNetwork, TeTable};
+pub use tunnels::{TunnelName, TunnelOrder, TunnelOrders, TunnelState, TunnelTable};
+pub use te_segments::{TeSegments, label_of};
 pub use state::{DetailQueries, StateQueries, date_and_time};
 pub use worker::{Identity, Publisher, Section, Worker, jitter, random, work};
 pub use watch_bgp::{
@@ -549,11 +557,13 @@ pub struct ProtocolContext {
     pub damping: DampingRegistry,
     pub live: LiveOptions,
     pub labels: LabelTable,
+    pub label_switch: LabelSwitch,
     pub link_state: LinkStateTable,
     pub flows: FlowTable,
     pub overlay: OverlayTable,
     pub policies: PolicyTable,
     pub te: TeTable,
+    pub tunnels: TunnelTable,
     pub vrf_targets: VrfTargets,
     pub sids: SidTable,
     pub state_queries: StateQueries,
@@ -633,6 +643,7 @@ pub struct IrisDaemon {
     damping: DampingRegistry,
     live: LiveOptions,
     labels: LabelTable,
+    label_switch: LabelSwitch,
     /// Brings the labels into the kernel, from the first protocol on.
     label_sync: Mutex<Option<JoinHandle<()>>>,
     sids: SidTable,
@@ -641,6 +652,7 @@ pub struct IrisDaemon {
     overlay: OverlayTable,
     policies: PolicyTable,
     te: TeTable,
+    tunnels: TunnelTable,
     vrf_targets: VrfTargets,
     state_queries: StateQueries,
     details: DetailQueries,
@@ -656,6 +668,7 @@ pub struct IrisDaemon {
 
 impl IrisDaemon {
     pub fn new(router_id: Ipv4Addr, kernel: Arc<dyn KernelBackend>) -> Self {
+        let labels = LabelTable::default();
         Self {
             router_id,
             started_at: SystemTime::now(),
@@ -666,7 +679,8 @@ impl IrisDaemon {
             bgp_sessions: BgpSessionRegistry::new(),
             damping: DampingRegistry::default(),
             live: LiveOptions::default(),
-            labels: LabelTable::default(),
+            label_switch: LabelSwitch::new(&labels),
+            labels,
             label_sync: Mutex::new(None),
             sids: SidTable::default(),
             link_state: LinkStateTable::default(),
@@ -674,6 +688,7 @@ impl IrisDaemon {
             overlay: OverlayTable::default(),
             policies: PolicyTable::default(),
             te: TeTable::default(),
+            tunnels: TunnelTable::default(),
             vrf_targets: VrfTargets::default(),
             state_queries: StateQueries::default(),
             details: DetailQueries::default(),
@@ -710,6 +725,8 @@ impl IrisDaemon {
                 self.cancel.clone(),
             );
             *task = Some(tokio::spawn(sync));
+            let switch = self.label_switch.clone();
+            tokio::spawn(switch.run(self.tables.clone(), self.cancel.clone()));
         }
         &self.labels
     }
@@ -924,11 +941,13 @@ impl IrisDaemon {
             damping: self.damping.clone(),
             live: self.live.clone(),
             labels: self.labels().await.clone(),
+            label_switch: self.label_switch.clone(),
             link_state: self.link_state.clone(),
             flows: self.flows.clone(),
             overlay: self.overlay.clone(),
             policies: self.policies.clone(),
             te: self.te.clone(),
+            tunnels: self.tunnels.clone(),
             vrf_targets: self.vrf_targets.clone(),
             sids: self.sids.clone(),
             state_queries: self.state_queries.clone(),
@@ -951,7 +970,7 @@ impl IrisDaemon {
         let vrf_targets = self.vrf_targets.clone();
         let overlay = self.overlay.clone();
         let policies = self.policies.clone();
-        let te = self.te.clone();
+        let (te, tunnels) = (self.te.clone(), self.tunnels.clone());
         let state_queries = self.state_queries.clone();
         let details = self.details.clone();
         let paths = self.paths.clone();
@@ -971,6 +990,7 @@ impl IrisDaemon {
             overlay.release_all(&task_name);
             policies.release_all(&task_name);
             te.release(&task_name);
+            tunnels.release(&task_name);
             state_queries.release(&task_name);
             details.release(&task_name);
             paths.release(&task_name);

@@ -56,6 +56,51 @@ pub struct PacketSocket {
     protocol: u16,
 }
 
+/// Finds the address in `/proc/net/arp`: IP address, type, flags, address, mask and device.
+fn parse_arp(table: &str, device: &str, neighbor: Ipv4Addr) -> Option<[u8; 6]> {
+    let mut lines = table.lines().map(|line| line.split_whitespace());
+    let mac = lines.find_map(|mut line| {
+        let is_it = line.next()?.parse() == Ok(neighbor);
+        let mac = line.nth(2)?;
+        (is_it && line.nth(1) == Some(device)).then_some(mac)
+    })?;
+    let mut out = [0; 6];
+    let mut parts = mac.split(':');
+    for byte in &mut out {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    (out != [0; 6]).then_some(out)
+}
+
+/// Sends an IPv4 packet with MPLS labels, the outermost first, to a neighbor.
+pub fn send_labeled(
+    (index, device): (u32, &str),
+    packet: &[u8],
+    labels: &[u32],
+    neighbor: Ipv4Addr,
+) -> io::Result<()> {
+    const ETHERTYPE_MPLS: u16 = 0x8847;
+    let mut data = Vec::new();
+    for (at, label) in labels.iter().enumerate() {
+        // Traffic class 6 is for routing protocols.
+        let is_last = u32::from(at + 1 == labels.len());
+        data.extend((label << 12 | 6 << 9 | is_last << 8 | 255).to_be_bytes());
+    }
+    let start = data.len();
+    data.extend(packet);
+    let header = usize::from(packet.first().map_or(0, |b| b & 0x0f)) * 4;
+    if let Some(header) = data.get_mut(start..start + header).filter(|h| h.len() >= 20) {
+        let sum = crate::internet_checksum(&[&*header]);
+        header[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
+    let table = std::fs::read_to_string("/proc/net/arp")?;
+    let mac = parse_arp(&table, device, neighbor);
+    let to = address(ETHERTYPE_MPLS, index, mac.as_ref().map_or(&[][..], |mac| mac));
+    // It is for no protocol, so that it does not receive anything.
+    let socket = Socket::new(Domain::PACKET, Type::DGRAM, None::<Protocol>)?;
+    socket.send_to(&data, &to).map(drop)
+}
+
 impl PacketSocket {
     /// Frames begin with the Ethernet header.
     pub const FRAMES: Type = Type::RAW;
@@ -169,5 +214,24 @@ impl PacketSocket {
                 Err(_would_block) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbors_are_found() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device
+10.0.0.2         0x1         0x2         02:00:00:00:00:07     *        e2
+10.0.0.2         0x1         0x2         02:00:00:00:0a:08     *        e3
+10.0.0.3         0x1         0x0         00:00:00:00:00:00     *        e3
+";
+        let find = |device, ip: &str| parse_arp(table, device, ip.parse().unwrap());
+        assert_eq!(find("e3", "10.0.0.2"), Some([2, 0, 0, 0, 10, 8]));
+        assert_eq!(find("e2", "10.0.0.2"), Some([2, 0, 0, 0, 0, 7]));
+        assert_eq!(find("e3", "10.0.0.3"), None);
+        assert_eq!(find("e2", "10.0.0.3"), None);
     }
 }

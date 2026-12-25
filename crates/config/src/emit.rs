@@ -59,9 +59,10 @@ pub(crate) fn emit(cfg: &IrisConfig) -> String {
                 SidAction::EndDx6(hop) => sid_neighbor("end-dx6", hop),
                 other => other.to_string(),
             };
+            let psp = if sid.psp { " psp" } else { "" };
             let next = sid.next.map(|s| format!(" next-csid {s}"));
             let next = next.unwrap_or_default();
-            w.line(format!("sid {} {action}{next}", sid.address));
+            w.line(format!("sid {} {action}{psp}{next}", sid.address));
         }
         w.depth -= 1;
         w.out.push_str("}\n");
@@ -533,13 +534,18 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
         ("vpn", OverlayFamily::Vpn4, OverlayFamily::Vpn6),
         ("sr-policy", OverlayFamily::Policy4, OverlayFamily::Policy6),
     ] {
+        let own = match key == "vpn" && c.vpn_next_hop_self {
+            true => " next-hop-self",
+            false => "",
+        };
         match (has(v4), has(v6)) {
             (false, false) => {}
-            (true, false) => w.line(format!("{key} ipv4")),
-            (false, true) => w.line(format!("{key} ipv6")),
-            (true, true) => w.line(key),
+            (true, false) => w.line(format!("{key} ipv4{own}")),
+            (false, true) => w.line(format!("{key} ipv6{own}")),
+            (true, true) => w.line(format!("{key}{own}")),
         }
     }
+    te::segment_routing(w, c.segment_routing.as_ref());
     w.flag("evpn", has(OverlayFamily::Evpn));
     match c.flow_spec {
         FlowSpecMode::Off => {}
@@ -670,27 +676,7 @@ fn ospf(w: &mut Writer, cfg: &IrisConfig, c: &OspfProtoConfig) {
     }
     w.some("traffic-engineering", c.traffic_engineering);
     te::algorithms(w, &c.algorithms);
-    if let Some(sr) = &c.segment_routing {
-        w.block("segment-routing", |w| {
-            let (first, last) = sr.global_block;
-            w.opt(
-                "global-block",
-                format!("{first}-{last}"),
-                "16000-23999".into(),
-            );
-            for (prefix, index, algorithm, last_hop) in &sr.prefix_sids {
-                let algorithm = te::algorithm(*algorithm);
-                let last_hop = match last_hop {
-                    SrLastHop::Pop => "",
-                    SrLastHop::Keep => " no-php",
-                    SrLastHop::ExplicitNull => " explicit-null",
-                };
-                w.line(format!(
-                    "prefix-sid {prefix} index {index}{algorithm}{last_hop}"
-                ));
-            }
-        });
-    }
+    te::segment_routing(w, c.segment_routing.as_ref());
     let instance = c.default_instance();
     for area in &c.areas {
         w.block(&format!("area {}", area.id), |w| {
@@ -707,9 +693,7 @@ fn ospf(w: &mut Writer, cfg: &IrisConfig, c: &OspfProtoConfig) {
             for (prefix, cost) in &area.networks {
                 w.line(format!("network {prefix} cost {cost}"));
             }
-            for (locator, algorithm) in &area.locators {
-                w.line(format!("locator {locator}{}", te::algorithm(*algorithm)));
-            }
+            te::locators(w, &area.locators);
             for (router, link) in &area.virtual_links {
                 w.block(&format!("virtual-link {router}"), |w| {
                     ospf_interface(w, link, instance)
@@ -843,6 +827,10 @@ fn rpki(w: &mut Writer, c: &RpkiProtoConfig) {
     }
     for r in &c.static_roas {
         w.line(format!("roa {} max {} as {}", r.prefix, r.max_len, r.asn));
+    }
+    for (customer, providers) in &c.static_aspas {
+        let providers: Vec<_> = providers.iter().map(u32::to_string).collect();
+        w.line(format!("aspa {customer} providers {}", providers.join(" ")));
     }
     for (asn, file) in &c.router_keys {
         w.line(format!("router-key {asn} {}", quote(file)));

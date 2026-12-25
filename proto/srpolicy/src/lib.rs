@@ -10,14 +10,15 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use iris_core::{
-    ActivePolicy, Candidate, CandidateId, LabelEntry, NextHops, OverlayRoute, PolicyEntry,
+    ActivePolicy, Binding, Candidate, CandidateId, LabelEntry, NextHops, OverlayRoute, PolicyEntry,
     PolicyKey, PolicyOrigin, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext,
     SegmentList, Segments,
 };
 use iris_rib::ChannelConfig;
 use iris_types::csid::compress;
 use iris_types::{
-    ExtAttrKey, ExtAttrValue, Nexthop, OverlayInfo, OverlayKey, ProtoClass, RouteSource,
+    ExtAttrKey, ExtAttrValue, Nexthop, OverlayInfo, OverlayKey, ProtoClass, RouteSource, Sid,
+    SidAction,
 };
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -58,8 +59,8 @@ struct Manager {
     cfg: SrPolicyConfig,
     ctx: ProtocolContext,
     next_hops: NextHops,
-    /// The labels that lead into policies
-    bindings: BTreeMap<PolicyKey, u32>,
+    /// The labels and segments that lead into policies
+    bindings: BTreeMap<PolicyKey, Binding>,
     active: BTreeMap<PolicyKey, CandidateId>,
 }
 
@@ -143,8 +144,13 @@ impl Manager {
                 originator: (0, Ipv4Addr::UNSPECIFIED.into()),
                 discriminator: path.discriminator,
             };
+            let mut candidate = path.candidate.clone();
+            if candidate.computed.is_some() {
+                let found = self.ctx.policies.computed(path.key, &id);
+                candidate.lists = found.unwrap_or_default();
+            }
             let candidates = all.entry(path.key).or_default();
-            candidates.push((id, path.candidate.clone()));
+            candidates.push((id, candidate));
         }
         // Only the best route for each counts (RFC 9830 2.1).
         let is_policy = |key: &OverlayKey| matches!(key, OverlayKey::Policy { .. });
@@ -194,8 +200,20 @@ impl Manager {
                 Some(hops.collect())
             }
             Segments::Sids(all) => {
+                let first = all.first()?.address;
+                // Our own segment for a link says which neighbor is the first.
+                let own = self
+                    .ctx
+                    .sids
+                    .list()
+                    .into_iter()
+                    .find(|s| s.address == first);
+                if let Some(SidAction::EndX(mut hop)) = own.map(|sid| sid.action) {
+                    hop.segments = compress(&all[1..]).filter(|s| !s.is_empty())?;
+                    return Some(vec![hop]);
+                }
                 let segments = compress(all)?;
-                let mut way = self.next_hops.way(all.first()?.address.into()).await?;
+                let mut way = self.next_hops.way(first.into()).await?;
                 for hop in &mut way.hops {
                     hop.labels.clear();
                     hop.segments.clone_from(&segments);
@@ -209,7 +227,7 @@ impl Manager {
         let labels = self.ctx.labels.list();
         let (mut active, mut entries) = (BTreeMap::new(), Vec::new());
         let mut chosen = BTreeMap::new();
-        let mut bindings = BTreeMap::new();
+        let (mut bindings, mut sids) = (BTreeMap::new(), Vec::new());
         for (key, mut candidates) in self.find_candidates() {
             candidates.sort_by_key(|(a, x)| std::cmp::Reverse(rank(a, x)));
             let first = entries.len();
@@ -220,11 +238,17 @@ impl Manager {
                     let hops = self.begin(list, &labels).await;
                     found.extend(hops.map(|hops| (list.weight, hops)));
                 }
-                // Somebody else may have the label that it has to have.
-                let is_taken =
-                    |l: &LabelEntry| l.label == candidate.binding && l.protocol != self.cfg.name;
-                let is_blocked = candidate.binding_only
-                    && (candidate.binding < 16 || labels.iter().any(is_taken));
+                // Somebody else may have what it has to have.
+                let name = &self.cfg.name;
+                let is_free = match candidate.binding {
+                    Binding::Any => false,
+                    Binding::Label(label) => {
+                        let is_taken = |l: &LabelEntry| l.label == label && l.protocol != *name;
+                        label >= 16 && !labels.iter().any(is_taken)
+                    }
+                    Binding::Sid(sid) => self.ctx.sids.is_free_for(name, sid),
+                };
+                let is_blocked = candidate.binding_only && !is_free;
                 let is_valid = !found.is_empty() && !is_blocked;
                 if is_valid && best.is_none() {
                     best = Some((entries.len(), scale(&found)));
@@ -262,16 +286,26 @@ impl Manager {
             };
             let entry = &mut entries[at];
             entry.is_active = true;
-            entry.binding = self.bind(&key, &entry.candidate, &policy);
-            bindings.extend(entry.binding.map(|label| (key, label)));
+            entry.binding = match self.sid(&entry.candidate, &policy, &sids) {
+                Some(sid) => {
+                    let address = sid.address;
+                    sids.push(sid);
+                    Some(Binding::Sid(address))
+                }
+                None => self.bind(&key, &entry.candidate, &policy),
+            };
+            bindings.extend(entry.binding.map(|binding| (key, binding)));
             chosen.insert(key, entry.id.clone());
             active.insert(key, policy);
         }
-        for (key, label) in &self.bindings {
-            if bindings.get(key) != Some(label) {
+        for (key, old) in &self.bindings {
+            if let Binding::Label(label) = old
+                && bindings.get(key) != Some(old)
+            {
                 self.ctx.labels.release(&self.cfg.name, *label);
             }
         }
+        self.ctx.sids.set(&self.cfg.name, sids);
         for (key, id) in &chosen {
             if self.active.get(key) != Some(id) {
                 info!(protocol = %self.cfg.name, "policy {key} uses the path {} from {:?}",
@@ -287,8 +321,30 @@ impl Manager {
             .set_active(&self.cfg.name, active, entries);
     }
 
+    /// The segment that leads into a policy. Linux can only have one list of segments there, so
+    /// that it is the one with the most weight.
+    fn sid(&self, candidate: &Candidate, policy: &ActivePolicy, known: &[Sid]) -> Option<Sid> {
+        let Binding::Sid(address) = candidate.binding else {
+            return None;
+        };
+        let is_free = self.ctx.sids.is_free_for(&self.cfg.name, address)
+            && known.iter().all(|sid| sid.address != address);
+        let hop = policy.hops.iter().max_by_key(|hop| hop.weight)?;
+        (is_free && !hop.segments.is_empty()).then(|| Sid {
+            address,
+            action: SidAction::EndB6(hop.segments.clone()),
+            next: None,
+            psp: false,
+        })
+    }
+
     /// Gives a policy a label that leads into it (RFC 9256 6).
-    fn bind(&self, key: &PolicyKey, candidate: &Candidate, policy: &ActivePolicy) -> Option<u32> {
+    fn bind(
+        &self,
+        key: &PolicyKey,
+        candidate: &Candidate,
+        policy: &ActivePolicy,
+    ) -> Option<Binding> {
         let name = &self.cfg.name;
         let is_mpls = policy.hops.iter().all(|hop| hop.segments.is_empty());
         if !is_mpls || policy.hops.is_empty() {
@@ -300,11 +356,14 @@ impl Manager {
             hops.iter_mut().for_each(|hop| hop.onlink = false);
             self.ctx.labels.set(name, label, &purpose(key), Some(hops))
         };
-        if candidate.binding >= 16 && set(candidate.binding) {
+        if let Binding::Label(label) = candidate.binding
+            && label >= 16
+            && set(label)
+        {
             return Some(candidate.binding);
         }
         let label = self.ctx.labels.assign(name, &purpose(key))?;
-        set(label).then_some(label)
+        set(label).then_some(Binding::Label(label))
     }
 
     /// Sends the paths for other routers.
@@ -410,6 +469,7 @@ impl Protocol for SrPolicyProtocol {
                             let _ = reply.send(Ok(()));
                         }
                         Some(ProtoCmd::Shutdown) | None => {
+                            manager.ctx.sids.set(&manager.cfg.name, Vec::new());
                             manager.ctx.channel.detach().await?;
                             return Ok(());
                         }
@@ -423,6 +483,7 @@ impl Protocol for SrPolicyProtocol {
             watch.take();
             proposals.mark_unchanged();
         }
+        manager.ctx.sids.set(&manager.cfg.name, Vec::new());
         manager.ctx.channel.detach().await?;
         Ok(())
     }

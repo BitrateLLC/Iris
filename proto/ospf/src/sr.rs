@@ -9,11 +9,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::ops::RangeInclusive;
 
 use ipnet::{IpNet, Ipv4Net};
+use iris_core::TeSegments;
 use iris_core::link_state::{TLV_ADJACENCY_SID, TLV_LAN_ADJACENCY_SID};
+use iris_core::repair::{Sids, Tunnels, label_stack};
 use iris_types::Nexthop;
+use iris_types::te::{LastHop, PrefixSid, SegmentRouting, SidRange};
 use tracing::warn;
 
 use crate::db::{Db, DbKey, Scope};
@@ -22,8 +24,8 @@ use crate::extended::{self, opaque, router_information, tlv, tlvs};
 use crate::flex::Algorithm;
 use crate::lsa::{Kind, LinkTo, read_prefix, write_prefix};
 use crate::packet::{Reader, Version};
-use crate::repair::{self, Repairs, Segment, Tunnels};
-use crate::spf::{Hop, Input, Route, RouteKind};
+use crate::repair::{self, Repairs, Segment};
+use crate::spf::{Hop, Input, Route, RouteKind, Tables};
 
 /// A type of opaque LSAs
 const EXTENDED_PREFIX: u8 = 7;
@@ -69,36 +71,11 @@ const ADJ_LOCAL_LABEL: u8 = 0x60;
 const EXPLICIT_NULL: u32 = 0;
 const EXPLICIT_NULL_V6: u32 = 2;
 
-/// What the router before the last one does with the label
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LastHop {
-    Pop,
-    Keep,
-    /// Replace it with the explicit null label.
-    ExplicitNull,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrefixSid {
-    pub prefix: IpNet,
-    pub index: u32,
-    /// 0 for shortest paths, or a flexible one
-    pub algorithm: u8,
-    pub last_hop: LastHop,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SegmentRouting {
-    /// The labels for the prefixes of all routers
-    pub global_block: RangeInclusive<u32>,
-    pub prefix_sids: Vec<PrefixSid>,
-}
-
 /// The labels that lead to routers and over links, for the segments of backup paths
 pub(crate) struct Labels {
     announced: Announced,
-    /// By area
-    nodes: BTreeMap<(Ipv4Addr, Ipv4Addr), u32>,
+    /// By area and algorithm
+    nodes: BTreeMap<(Ipv4Addr, u8, Ipv4Addr), u32>,
     links: BTreeMap<(Ipv4Addr, Ipv4Addr, Ipv4Addr), u32>,
 }
 
@@ -106,7 +83,7 @@ impl Labels {
     fn new(engine: &Engine) -> Self {
         let announced = engine.announced();
         let mut nodes = BTreeMap::new();
-        for ((scope, prefix, _), sids) in announced.sids.iter().filter(|((.., a), _)| *a == 0) {
+        for ((scope, prefix, algorithm), sids) in &announced.sids {
             let Some(route) = engine.tables.routes.get(prefix) else {
                 continue;
             };
@@ -116,7 +93,8 @@ impl Labels {
                 && (route.kind, route.area) == (RouteKind::Intra, Some(*area))
                 && let Some(sid) = sids.get(&route.router)
             {
-                nodes.entry((*area, route.router)).or_insert(sid.index);
+                let key = (*area, *algorithm, route.router);
+                nodes.entry(key).or_insert(sid.index);
             }
         }
         let mut links = BTreeMap::new();
@@ -142,26 +120,44 @@ impl Labels {
     /// The labels for packets that go to `first` next, and the router that they lead to.
     fn stack(
         &self,
-        area: Ipv4Addr,
+        (area, algorithm): (Ipv4Addr, u8),
         first: Ipv4Addr,
         segments: &[Segment],
     ) -> Option<(Vec<u32>, Ipv4Addr)> {
-        let mut at = first;
-        let mut out = Vec::new();
-        for segment in segments {
-            match *segment {
-                Segment::Node(router) => {
-                    let index = *self.nodes.get(&(area, router))?;
-                    out.push(self.announced.label(at, index)?);
-                    at = router;
-                }
-                Segment::Link(from, to) => {
-                    out.push(*self.links.get(&(area, from, to))?);
-                    at = to;
-                }
-            }
+        let node = |at, router| {
+            let index = *self.nodes.get(&(area, algorithm, router))?;
+            self.announced.label(at, index)
+        };
+        let link = |from, to| self.links.get(&(area, from, to)).copied();
+        label_stack(first, segments, node, link)
+    }
+}
+
+/// Everything that backup paths can be put together from
+struct Detours {
+    labels: Option<Labels>,
+    /// By area and algorithm
+    sids: BTreeMap<(Ipv4Addr, u8), Sids<Ipv4Addr>>,
+}
+
+impl Detours {
+    /// Puts the segments of a backup path into a next hop. `None` if some of it is missing.
+    fn apply(
+        &self,
+        place: (Ipv4Addr, u8),
+        first: Ipv4Addr,
+        segments: &[Segment],
+        hop: &mut Nexthop,
+    ) -> Option<()> {
+        if segments.is_empty() {
+            return Some(());
         }
-        Some((out, at))
+        let labels = self.labels.as_ref();
+        if let Some((labels, _)) = labels.and_then(|l| l.stack(place, first, segments)) {
+            hop.labels = labels;
+            return Some(());
+        }
+        self.sids.get(&place)?.apply(segments, true, hop)
     }
 }
 
@@ -191,40 +187,17 @@ pub(crate) struct SrState {
     adjacencies: BTreeMap<(u32, Ipv4Addr), u32>,
     /// The labels of prefixes that are in the label table
     installed: BTreeSet<u32>,
-    /// What to put on packets for a prefix
-    push: BTreeMap<(IpNet, Hop), Vec<u32>>,
+    /// The next hops that have to put something on packets for a prefix
+    push: BTreeMap<(IpNet, Hop), Nexthop>,
     warned: BTreeSet<IpNet>,
+    /// There are SRv6 segments for backup paths.
+    pub has_sids: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Sid {
     pub index: u32,
     pub flags: u8,
-}
-
-/// Several prefixes that follow each other, and so do their indexes.
-pub(crate) struct SidRange {
-    first: IpNet,
-    count: u32,
-    index: u32,
-}
-
-impl SidRange {
-    fn index_of(&self, prefix: IpNet) -> Option<u32> {
-        let number = |net: IpNet| match net.network() {
-            IpAddr::V4(ip) => u128::from(u32::from(ip)),
-            IpAddr::V6(ip) => u128::from(ip),
-        };
-        let bits = u32::from(prefix.max_prefix_len() - prefix.prefix_len());
-        let distance = number(prefix).checked_sub(number(self.first))?;
-        let n = distance.checked_shr(bits).unwrap_or(0);
-        let is_alike = (prefix.prefix_len(), prefix.max_prefix_len())
-            == (self.first.prefix_len(), self.first.max_prefix_len());
-        let n = u32::try_from(n)
-            .ok()
-            .filter(|n| is_alike && *n < self.count)?;
-        Some(self.index.saturating_add(n))
-    }
 }
 
 /// What all routers say about segment routing.
@@ -586,25 +559,66 @@ impl Engine {
         self.cfg.segment_routing.as_ref()
     }
 
+    /// Tells which labels lead to routers and over links.
+    pub(crate) fn describe_labels(&self, out: &mut TeSegments) {
+        let labels = Labels::new(self);
+        for ((_, from, to), label) in &labels.links {
+            out.labels.insert((*from, *to), *label);
+        }
+        for ((_, algorithm, router), index) in &labels.nodes {
+            if *algorithm == 0 {
+                out.routers.insert(*router, *index);
+            }
+        }
+        // There may be no route to our own.
+        for ((_, prefix, algorithm), sids) in &labels.announced.sids {
+            if *algorithm == 0
+                && prefix.prefix_len() == prefix.max_prefix_len()
+                && let Some(sid) = sids.get(&self.router).filter(|_| sids.len() == 1)
+            {
+                out.routers.entry(self.router).or_insert(sid.index);
+            }
+        }
+        out.blocks = labels.announced.blocks;
+    }
+
+    fn detours(&self) -> Detours {
+        Detours {
+            labels: self.segment_routing().map(|_| Labels::new(self)),
+            sids: self.srv6_paths(),
+        }
+    }
+
     /// Finds backup paths for the routes.
-    pub(crate) fn backups(&self, input: &Input<'_>) -> Repairs {
-        if self.segment_routing().is_some() {
-            let labels = Labels::new(self);
-            let is_possible =
-                |area, first, segments: &[Segment]| labels.stack(area, first, segments).is_some();
-            let tunnels = Tunnels::Segments(&is_possible);
-            return repair::compute(input, &self.tables, &tunnels);
-        }
-        if self.relays.is_empty() {
-            return repair::compute(input, &self.tables, &Tunnels::None);
-        }
+    pub(crate) fn backups(&self, inputs: &[(&Input<'_>, &Tables)]) -> Repairs {
+        let detours = self.detours();
         let hosts = self.hosts();
-        let can_reach = |hop: &Hop, router| self.relay_label(&hosts, hop, router).is_some();
-        repair::compute(input, &self.tables, &Tunnels::Router(&can_reach))
+        let mut out = Repairs::new();
+        for (input, tables) in inputs {
+            let algorithm = input.algorithm.map_or(0, |a| a.number);
+            let has_segments = detours.labels.is_some() || !detours.sids.is_empty();
+            let can_reach = |hop: &Hop, router| self.relay_label(&hosts, hop, router).is_some();
+            for (area, _) in input.areas {
+                let is_possible = |first, segments: &[Segment]| {
+                    let mut hop = Nexthop::default();
+                    let place = (*area, algorithm);
+                    detours.apply(place, first, segments, &mut hop).is_some()
+                };
+                let tunnels = if has_segments {
+                    Tunnels::Segments(&is_possible)
+                } else if self.relays.is_empty() {
+                    Tunnels::None
+                } else {
+                    Tunnels::Router(&can_reach)
+                };
+                repair::compute(input, tables, *area, &tunnels, &mut out);
+            }
+        }
+        out
     }
 
     /// The addresses of other routers
-    fn hosts(&self) -> BTreeMap<Ipv4Addr, Vec<IpAddr>> {
+    pub(crate) fn hosts(&self) -> BTreeMap<Ipv4Addr, Vec<IpAddr>> {
         let mut out: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (prefix, route) in &self.tables.routes {
             let is_host = prefix.prefix_len() == prefix.max_prefix_len();
@@ -627,9 +641,14 @@ impl Engine {
         hosts.find_map(|host| Some((*host, *self.relays.get(&(gateway, *host))?)))
     }
 
+    /// Whether backup paths go through tunnels of LDP
+    fn uses_relays(&self) -> bool {
+        self.segment_routing().is_none() && !self.sr.has_sids
+    }
+
     /// Has LDP ask the routers at the end of backup paths for their labels.
     pub(crate) fn request_relays(&self) {
-        if self.segment_routing().is_some() {
+        if !self.uses_relays() {
             return;
         }
         let hosts = self.hosts();
@@ -646,15 +665,15 @@ impl Engine {
     /// Whether there are still labels for all of a backup path.
     pub(crate) fn has_labels(&self, hop: &Hop) -> bool {
         match hop.segments[..] {
-            [Segment::Node(router)] if self.segment_routing().is_none() => {
+            [Segment::Node(router)] if self.uses_relays() => {
                 self.relay_label(&self.hosts(), hop, router).is_some()
             }
             _ => true,
         }
     }
 
-    /// Finds the labels for backup paths that are now in use.
-    fn label_relays(&mut self) {
+    /// Finds the labels of LDP for backup paths that are now in use.
+    fn label_relays(&self) -> BTreeMap<(IpNet, Hop), Nexthop> {
         let hosts = self.hosts();
         let mut push = BTreeMap::new();
         for (prefix, route) in &self.tables.routes {
@@ -662,20 +681,22 @@ impl Engine {
                 if let [Segment::Node(router)] = hop.segments[..]
                     && let Some((_, label)) = self.relay_label(&hosts, hop, router)
                 {
-                    push.insert((*prefix, hop.clone()), vec![label]);
+                    let labels = vec![label];
+                    let new = Nexthop {
+                        labels,
+                        ..self.plain_nexthop(hop)
+                    };
+                    push.insert((*prefix, hop.clone()), new);
                 }
             }
         }
-        self.sr.push = push;
+        push
     }
 
     /// The next hop for the routing table, with the labels for this prefix.
     pub fn nexthop(&self, prefix: IpNet, hop: &Hop) -> Nexthop {
-        let labels = self.sr.push.get(&(prefix, hop.clone()));
-        Nexthop {
-            labels: labels.cloned().unwrap_or_default(),
-            ..self.plain_nexthop(hop)
-        }
+        let labeled = self.sr.push.get(&(prefix, hop.clone()));
+        labeled.cloned().unwrap_or_else(|| self.plain_nexthop(hop))
     }
 
     fn plain_nexthop(&self, hop: &Hop) -> Nexthop {
@@ -867,10 +888,30 @@ impl Engine {
 
     /// Finds the labels that lead to all prefixes, for packets with and without one.
     pub(crate) fn label_routes(&mut self) {
-        let Some(sr) = self.segment_routing().cloned() else {
-            return self.label_relays();
+        let detours = self.detours();
+        self.sr.push = match &detours.labels {
+            Some(labels) => self.label_prefixes(labels),
+            None => self.label_relays(),
         };
-        let all = Labels::new(self);
+        for (prefix, route) in &self.tables.routes {
+            for hop in route.hops.iter().filter(|h| !h.segments.is_empty()) {
+                let key = (*prefix, hop.clone());
+                let mut new = self.plain_nexthop(hop);
+                if !self.sr.push.contains_key(&key)
+                    && let Some((_, area)) = self.router_at(hop)
+                    && let Some(sids) = detours.sids.get(&(area, route.algorithm))
+                    && sids.apply(&hop.segments, true, &mut new).is_some()
+                {
+                    self.sr.push.insert(key, new);
+                }
+            }
+        }
+    }
+
+    fn label_prefixes(&mut self, all: &Labels) -> BTreeMap<(IpNet, Hop), Nexthop> {
+        let Some(sr) = self.segment_routing().cloned() else {
+            return BTreeMap::new();
+        };
         let announced = &all.announced;
         let (first, last) = (*sr.global_block.start(), *sr.global_block.end());
         let mut push = BTreeMap::new();
@@ -889,6 +930,7 @@ impl Engine {
             if route.is_attached() || sr.prefix_sids.iter().any(is_own) {
                 continue;
             }
+            let place = |area| (area, algorithm.max(route.algorithm));
             let index = announced.index(*prefix, route, algorithm);
             let index = index.map(|(index, _)| index);
             let mut hops = Vec::new();
@@ -896,7 +938,8 @@ impl Engine {
                 let Some((router, area)) = self.router_at(hop) else {
                     continue;
                 };
-                let Some((mut labels, router)) = all.stack(area, router, &hop.segments) else {
+                let Some((mut labels, router)) = all.stack(place(area), router, &hop.segments)
+                else {
                     continue;
                 };
                 match announced.labels(*prefix, route, router, area, algorithm) {
@@ -904,18 +947,22 @@ impl Engine {
                     // Without labels of its own, the prefix still needs those of a backup path.
                     None => {
                         if !labels.is_empty() && algorithm == 0 {
-                            push.insert((*prefix, hop.clone()), labels);
+                            let plain = self.plain_nexthop(hop);
+                            let new = Nexthop { labels, ..plain };
+                            push.insert((*prefix, hop.clone()), new);
                         }
                         continue;
                     }
                 }
-                hops.push(Nexthop {
-                    labels: labels.clone(),
+                let is_plain = labels.is_empty();
+                let new = Nexthop {
+                    labels,
                     ..self.plain_nexthop(hop)
-                });
+                };
+                hops.push(new.clone());
                 // Only labels take the paths of flexible algorithms.
-                if !labels.is_empty() && algorithm == 0 {
-                    push.insert((*prefix, hop.clone()), labels);
+                if !is_plain && algorithm == 0 {
+                    push.insert((*prefix, hop.clone()), new);
                 }
             }
             let Some(index) = index.filter(|_| !hops.is_empty()) else {
@@ -951,8 +998,8 @@ impl Engine {
             }
         }
         self.sr.installed = wanted.into_keys().collect();
-        self.sr.push = push;
         self.sr.warned = refused;
+        push
     }
 
     /// The neighbor that a hop leads to, and the area of the link.

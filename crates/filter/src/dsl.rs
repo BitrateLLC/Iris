@@ -20,7 +20,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use iris_types::{
-    AsPathSegment, ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, RoaStatus, RoaTable, RouteDest,
+    AsPathSegment, BgpRole, Direction, ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, RoaStatus, RoaTable, RouteDest,
     RouteEntry, RouteSource, as_path_contains, as_path_first_as, as_path_len, as_path_origin_as,
     ExtCommunity, ExtCommunityPattern, Ipv6ExtCommunity, color_community, link_bandwidth_community, as_path_prepend, encode_ext_comm_as2, encode_ext_comm_as4, encode_ext_comm_ipv4,
     ext_comm_validation_state,
@@ -163,6 +163,8 @@ enum Expr {
     RoaStatus(RoaStatus),
     /// Whether the signatures of the path are right (RFC 8205)
     BgpsecCheck,
+    /// Without a direction, that depends on the role of the neighbor.
+    AspaCheck(Option<Direction>),
     Source(RouteSource),
     DestKind(DestKind),
     CommPair(CommPattern),
@@ -1817,9 +1819,9 @@ impl Parser {
             Some(Token::Ident(id)) => match id.as_str() {
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
-                "ROA_VALID" | "BGPSEC_VALID" => Ok(Expr::RoaStatus(RoaStatus::Valid)),
-                "ROA_INVALID" | "BGPSEC_INVALID" => Ok(Expr::RoaStatus(RoaStatus::Invalid)),
-                "ROA_UNKNOWN" | "BGPSEC_UNSIGNED" => Ok(Expr::RoaStatus(RoaStatus::Unknown)),
+                "ROA_VALID" | "BGPSEC_VALID" | "ASPA_VALID" => Ok(Expr::RoaStatus(RoaStatus::Valid)),
+                "ROA_INVALID" | "BGPSEC_INVALID" | "ASPA_INVALID" => Ok(Expr::RoaStatus(RoaStatus::Invalid)),
+                "ROA_UNKNOWN" | "BGPSEC_UNSIGNED" | "ASPA_UNKNOWN" => Ok(Expr::RoaStatus(RoaStatus::Unknown)),
                 "RTS_STATIC" => Ok(Expr::Source(RouteSource::Static)),
                 "RTS_DIRECT" | "RTS_DEVICE" => Ok(Expr::Source(RouteSource::Direct)),
                 "RTS_KERNEL" => Ok(Expr::Source(RouteSource::Kernel)),
@@ -1844,6 +1846,15 @@ impl Parser {
                     self.expect(Token::LParen)?;
                     self.expect(Token::RParen)?;
                     Ok(Expr::BgpsecCheck)
+                }
+                "aspa_check" | "aspa_check_upstream" | "aspa_check_downstream" => {
+                    self.expect(Token::LParen)?;
+                    self.expect(Token::RParen)?;
+                    Ok(Expr::AspaCheck(match id.as_str() {
+                        "aspa_check_upstream" => Some(Direction::Upstream),
+                        "aspa_check_downstream" => Some(Direction::Downstream),
+                        _ => None,
+                    }))
                 }
                 "roa_check" => {
                     self.expect(Token::LParen)?;
@@ -2117,6 +2128,30 @@ impl DslFilter {
 
     pub fn into_arc(self) -> Arc<dyn RouteFilter> {
         Arc::new(self)
+    }
+
+    /// Only routes from other ASes can be checked.
+    fn check_path(&self, route: &RouteEntry, direction: Option<Direction>) -> RoaStatus {
+        let attrs = &route.attrs.ext_attrs;
+        let is_external = attrs.get(&ExtAttrKey::BgpIsEbgp) == Some(&ExtAttrValue::Bool(true));
+        let (Some(roas), Some(ExtAttrValue::AsPath(path)), true) =
+            (&self.roa_table, attrs.get(&ExtAttrKey::BgpAsPath), is_external)
+        else {
+            return RoaStatus::Unknown;
+        };
+        let number = |key| match attrs.get(&key) {
+            Some(ExtAttrValue::U32(n)) => Some(*n),
+            _ => None,
+        };
+        let role = number(ExtAttrKey::BgpOwnRole).and_then(|role| BgpRole::from_u8(role as u8));
+        // Without a role, the neighbor may do whatever a provider may.
+        let direction = direction.unwrap_or(match role {
+            None | Some(BgpRole::Customer) => Direction::Downstream,
+            Some(_) => Direction::Upstream,
+        });
+        // Route servers do not add their own AS.
+        let neighbor = number(ExtAttrKey::BgpPeerAs).filter(|_| role != Some(BgpRole::RsClient));
+        roas.check_path(path, neighbor, direction)
     }
 
     fn runtime_error(&self, ctx: &mut ExecCtx<'_>, msg: impl std::fmt::Display) {
@@ -2725,6 +2760,7 @@ impl DslFilter {
             Expr::Ip(ip) => Value::Ip(*ip),
             Expr::Net(net) => Value::Net(*net),
             Expr::RoaStatus(st) => Value::Roa(*st),
+            Expr::AspaCheck(direction) => Value::Roa(self.check_path(ctx.route, *direction)),
             Expr::BgpsecCheck => {
                 Value::Roa(match ctx.route.attrs.ext_attrs.get(&ExtAttrKey::BgpsecValid) {
                     Some(ExtAttrValue::Bool(true)) => RoaStatus::Valid,

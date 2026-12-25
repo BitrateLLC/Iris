@@ -3,22 +3,29 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 use iris_auth::IsisAuth;
-use iris_core::{Bandwidths, backoff::Backoff, jitter};
-use iris_types::te::LinkTe;
-use iris_types::{BfdTimers, InterfaceInfo, NetAddr, SpfDelay, interface_matches, is_routable};
+use iris_core::{Bandwidths, LabelTable, Relays, backoff::Backoff, jitter};
+use iris_types::te::{Algorithms, LinkTe, SegmentRouting};
+use iris_types::{
+    BfdTimers, InterfaceInfo, NetAddr, Sid, SpfDelay, interface_matches, is_routable,
+};
 
 use crate::database::{Database, Stored, Way};
+use crate::flex::Plan;
 use crate::originate::Bodies;
 use crate::packet::{
-    Area, BASE, Entry, HEAD_LSP, Handshake, Hello, Levels, Lsp, LspId, Mac, Node, Pdu, Restart,
+    self, Area, BASE, Entry, HEAD_LSP, Handshake, Hello, Levels, Lsp, LspId, Mac, Node, Pdu,
     System, TOPOLOGY_MASK, TOPOLOGY_V6, ThreeWay, Tlv, auth_len, read_tlvs, write_lsp, write_purge,
 };
+use crate::repair::Repairs;
+use crate::restart::Restart;
 use crate::route::Route;
 use crate::spf::{Hop, Network, Path, Start};
+use crate::sr::{Announced, SrState};
 
 /// How long to wait with new LSPs for further changes, and after one until the next
 const GATHER: Duration = Duration::from_millis(50);
@@ -89,6 +96,13 @@ pub struct Settings {
     /// An address of the router that does not depend on an interface, to announce links with
     /// their attributes
     pub traffic_engineering: Option<Ipv4Addr>,
+    /// The router ID, for what this router says about its abilities
+    pub router_id: Ipv4Addr,
+    pub segment_routing: Option<SegmentRouting>,
+    pub algorithms: Algorithms,
+    /// The prefixes for the addresses of our SRv6 segments, and the algorithms that lead to them
+    pub locators: Vec<(Ipv6Net, u8)>,
+    pub fast_reroute: bool,
     pub spf_delay: SpfDelay,
 }
 
@@ -136,7 +150,7 @@ pub(crate) struct Adjacency {
     pub levels: Levels,
     priority: u8,
     /// The network, as it sees it
-    network: Node,
+    pub network: Node,
     /// Its number for a link
     circuit: u32,
     hold: Duration,
@@ -146,19 +160,23 @@ pub(crate) struct Adjacency {
     pub address_v6: Option<Ipv6Addr>,
     pub topologies: Vec<u16>,
     /// It was started again, and asked us to wait (RFC 5306).
-    is_restarting: bool,
+    pub is_restarting: bool,
+    /// It has said that it is about to restart.
+    is_planning: bool,
+    /// It knows that we are about to restart.
+    pub knows_plan: bool,
     /// It asked us not to tell others about it yet.
     pub is_suppressed: bool,
 }
 
 /// What a network or link needs for a level. Links only use the first one.
 #[derive(Debug, Clone)]
-struct Side {
-    adjacencies: BTreeMap<Mac, Adjacency>,
+pub(crate) struct Side {
+    pub adjacencies: BTreeMap<Mac, Adjacency>,
     /// As its designated router calls it
-    network: Option<Node>,
-    next_hello: Instant,
-    next_complete: Instant,
+    pub network: Option<Node>,
+    pub next_hello: Instant,
+    pub next_complete: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -167,7 +185,7 @@ pub(crate) struct Circuit {
     pub name: String,
     pub cfg: InterfaceConfig,
     /// Only of networks is it different for each.
-    id: u8,
+    pub id: u8,
     pub is_lan: bool,
     /// Nobody is talked to.
     pub is_passive: bool,
@@ -181,7 +199,7 @@ pub(crate) struct Circuit {
     pub networks: BTreeSet<IpNet>,
     /// There is no designated router before that.
     elect_at: Instant,
-    sides: [Side; 2],
+    pub sides: [Side; 2],
     /// PDUs that were broken or not authentic
     bad: u64,
 }
@@ -206,6 +224,15 @@ impl Circuit {
         all.filter_map(move |s| s.adjacencies.get(&mac).filter(|a| a.is_up))
     }
 
+    /// All neighbors, no matter in which level
+    pub fn hops(&self) -> BTreeMap<Hop, System> {
+        let all = self.sides.iter().flat_map(|s| &s.adjacencies);
+        let up = all.filter(|(_, a)| a.is_up);
+        let index = self.index;
+        up.map(|(mac, a)| (Hop { index, mac: *mac }, a.system))
+            .collect()
+    }
+
     fn way(&self) -> Way {
         Way {
             index: self.index,
@@ -227,15 +254,18 @@ pub(crate) struct Level {
     /// What we said last
     own: Bodies,
     /// LSPs in our name that we do not know about, from before we were started, with their numbers
-    strange: BTreeMap<LspId, u32>,
+    pub strange: BTreeMap<LspId, u32>,
     /// When to look at our LSPs again
     write_at: Option<Instant>,
     written: Option<Instant>,
-    backoff: Backoff,
+    pub backoff: Backoff,
     /// From the last calculation
     pub network: Network,
     /// By topology
     pub paths: BTreeMap<u16, BTreeMap<Node, Path>>,
+    /// Those by flexible algorithms
+    pub flex: BTreeMap<u8, Plan>,
+    pub announced: Announced,
 }
 
 pub struct Engine {
@@ -245,13 +275,29 @@ pub struct Engine {
     pub(crate) levels: [Option<Level>; 2],
     pub(crate) exports: BTreeMap<IpNet, Export>,
     pub(crate) routes: BTreeMap<IpNet, Route>,
+    /// The ways that labels lead by flexible algorithms
+    pub(crate) flex: BTreeMap<u8, BTreeMap<IpNet, Route>>,
+    pub(crate) sr: SrState,
+    /// The SRv6 segments of this router that belong to its locators
+    pub(crate) sids: Vec<Sid>,
+    pub(crate) repairs: Repairs,
+    /// The labels of LDP that lead to other routers
+    pub(crate) relays: Arc<Relays>,
+    /// For the labels of segment routing, which belong to `name`
+    pub(crate) labels: LabelTable,
+    pub(crate) name: String,
     /// What is left of our links, by name
     pub(crate) free: BTreeMap<String, Bandwidths>,
     outputs: Vec<Output>,
     started: Instant,
-    now: Instant,
+    pub(crate) now: Instant,
     /// Changes whenever routes or anything else that is calculated does.
-    generation: u64,
+    pub(crate) generation: u64,
+    pub(crate) restart: Option<Restart>,
+    /// This process is about to be replaced by another one.
+    pub(crate) is_leaving: bool,
+    /// Others should not send anything through this router for so long.
+    pub(crate) avoid_until: Option<Instant>,
 }
 
 impl Engine {
@@ -266,6 +312,8 @@ impl Engine {
                 backoff: Backoff::new(cfg.spf_delay, now),
                 network: Network::new(),
                 paths: BTreeMap::new(),
+                flex: BTreeMap::new(),
+                announced: Announced::default(),
             })
         };
         Self {
@@ -274,6 +322,16 @@ impl Engine {
             levels: [level(cfg.levels.one), level(cfg.levels.two)],
             exports: BTreeMap::new(),
             routes: BTreeMap::new(),
+            flex: BTreeMap::new(),
+            sr: SrState::default(),
+            sids: Vec::new(),
+            repairs: Repairs::new(),
+            relays: Arc::default(),
+            labels: LabelTable::default(),
+            restart: None,
+            is_leaving: false,
+            avoid_until: None,
+            name: String::new(),
             free: BTreeMap::new(),
             outputs: Vec::new(),
             started: now,
@@ -281,6 +339,12 @@ impl Engine {
             generation: 0,
             cfg,
         }
+    }
+
+    /// Says where labels go, and under which name.
+    pub fn set_labels(&mut self, name: &str, labels: LabelTable) {
+        self.name = name.into();
+        self.labels = labels;
     }
 
     pub fn generation(&self) -> u64 {
@@ -294,7 +358,9 @@ impl Engine {
     }
 
     pub(crate) fn is_overloaded(&self) -> bool {
-        self.cfg.overload || self.now < self.started + self.cfg.overload_at_start
+        self.cfg.overload
+            || self.now < self.started + self.cfg.overload_at_start
+            || self.avoid_until.is_some_and(|at| self.now < at)
     }
 
     /// Whether level 1 should send us what is for other areas: we know a router in one.
@@ -317,7 +383,7 @@ impl Engine {
     }
 
     /// Writes our LSPs again soon, if they are different then.
-    fn write_later(&mut self) {
+    pub(crate) fn write_later(&mut self) {
         for level in self.levels.iter_mut().flatten() {
             let earliest = level.written.map(|at| at + LSP_INTERVAL);
             let at = (self.now + GATHER).max(earliest.unwrap_or(self.now));
@@ -446,6 +512,7 @@ impl Engine {
             let gone = old.keys().filter(|i| !self.circuits.contains_key(i));
             gone.for_each(|index| level.db.forget(*index));
         }
+        self.reroute();
         self.write_later();
         self.calculate_later(0);
         self.calculate_later(1);
@@ -463,7 +530,12 @@ impl Engine {
         self.outputs.push(Output::Send { index, to, pdu });
     }
 
-    fn send_hello(&mut self, index: u32, level: usize, acknowledge: Option<(System, u16)>) {
+    pub(crate) fn send_hello(
+        &mut self,
+        index: u32,
+        level: usize,
+        acknowledge: Option<(System, u16)>,
+    ) {
         let circuit = &self.circuits[&index];
         let side = circuit.side(level);
         let mut tlvs = vec![
@@ -481,10 +553,12 @@ impl Engine {
         if self.cfg.multi_topology {
             tlvs.push(Tlv::Topologies(vec![BASE, TOPOLOGY_V6]));
         }
-        tlvs.push(Tlv::Restart(Restart {
-            acknowledge,
-            ..Restart::default()
-        }));
+        let (mut signal, repeat) = self.signal(circuit, level, acknowledge);
+        // One that both plans to restart and wants an answer to that is not there yet.
+        let mut up = side.adjacencies.values();
+        signal.knows_plan = acknowledge
+            .is_some_and(|(to, _)| up.any(|a| a.system == to && a.is_planning && !a.is_restarting));
+        tlvs.push(Tlv::Restart(signal));
         if circuit.is_lan {
             tlvs.push(Tlv::Neighbors(side.adjacencies.keys().copied().collect()));
         } else {
@@ -503,7 +577,7 @@ impl Engine {
         let hello = Hello {
             levels: cfg.levels,
             system: self.system,
-            hold: cfg.hello_interval.saturating_mul(cfg.multiplier.into()),
+            hold: self.hold(circuit),
             tlvs,
         };
         let pdu = match circuit.is_lan {
@@ -523,6 +597,10 @@ impl Engine {
         };
         let pad_to = if cfg.padding { circuit.mtu } else { 0 };
         let pdu = pdu.write(&cfg.auth, pad_to);
+        if let Some(repeat) = repeat {
+            let side = &mut self.circuits.get_mut(&index).expect("it is there").sides[level];
+            side.next_hello = side.next_hello.min(self.now + repeat);
+        }
         self.send(index, level, pdu);
     }
 
@@ -604,8 +682,13 @@ impl Engine {
                 ..
             } if is_up(level) => {
                 let way = circuit.way();
-                if let Some(level) = &mut self.levels[level] {
-                    level.db.compare_range(way, (first, last), &entries, now);
+                if let Some(Level { db, .. }) = &mut self.levels[level] {
+                    if let Some(restart) = &mut self.restart {
+                        let missing = entries.iter().filter(|e| !db.lsps.contains_key(&e.id));
+                        missing.for_each(|entry| restart.miss(level, entry));
+                        restart.list(index, level, (first, last));
+                    }
+                    db.compare_range(way, (first, last), &entries, now);
                 }
             }
             Pdu::Partial { level, entries, .. } if is_up(level) => {
@@ -641,7 +724,7 @@ impl Engine {
         }
         let mut areas = Vec::new();
         let mut heard = Vec::new();
-        let mut restart = Restart::default();
+        let mut restart = packet::Restart::default();
         let mut three_way = None;
         let mut new = Adjacency {
             system: hello.system,
@@ -657,6 +740,8 @@ impl Engine {
             address_v6: None,
             topologies: Vec::new(),
             is_restarting: false,
+            is_planning: false,
+            knows_plan: false,
             is_suppressed: false,
         };
         for tlv in &hello.tlvs {
@@ -680,6 +765,7 @@ impl Engine {
             new.topologies.push(BASE);
         }
         new.is_suppressed = restart.suppress;
+        new.is_planning = restart.planned;
         let is_same_area = self.is_same_area(&areas);
         let circuit = self.circuits.get_mut(&index).expect("checked before");
         new.levels = match circuit.is_lan {
@@ -709,15 +795,25 @@ impl Engine {
             return;
         }
         let mut answer = None;
+        let is_acknowledged = self.restart.is_some()
+            && restart.acknowledge.is_some_and(|(to, _)| {
+                to == self.system || (!circuit.is_lan && to == System::default())
+            });
+        if let (Some(own), Some((_, seconds))) = (&mut self.restart, restart.acknowledge)
+            && is_acknowledged
+        {
+            own.acknowledged(now, seconds);
+        }
+        let is_going = restart.request || restart.planned;
         if let Some(old) = old
             && old.is_up
-            && restart.request
+            && is_going
         {
             // Whatever else it says, it is still there (RFC 5306 3.2.1).
             new.is_up = true;
-            new.is_restarting = true;
+            new.is_restarting = restart.request;
             new.since = old.since;
-            if old.is_restarting {
+            if old.is_restarting || old.is_planning {
                 new.expires = old.expires;
             }
             if let Some(t) = three_way {
@@ -734,6 +830,7 @@ impl Engine {
                     match (old.map(|a| a.is_up), t.state) {
                         (_, Handshake::Down) => false,
                         (_, Handshake::Initializing) => true,
+                        (None, Handshake::Up) if is_acknowledged => true,
                         // It does not know yet that we were gone.
                         (None, Handshake::Up) => {
                             side.next_hello = now;
@@ -749,7 +846,9 @@ impl Engine {
                 new.since = old.since;
             }
         }
-        if restart.request {
+        new.knows_plan =
+            restart.knows_plan && restart.acknowledge.is_some_and(|(to, _)| to == self.system);
+        if is_going {
             let left = new.expires.saturating_duration_since(now).as_secs();
             answer = Some((new.system, left as u16));
         }
@@ -770,7 +869,8 @@ impl Engine {
         let is_elected_again =
             is_new || old.is_some_and(|a| (a.priority, a.network) != (new.priority, new.network));
         let (is_up, is_lan) = (new.is_up, circuit.is_lan);
-        let starts_again = new.is_restarting && old.is_some_and(|a| !a.is_restarting);
+        // It repeats that until it has the whole list.
+        let starts_again = new.is_restarting && was_up;
         side.adjacencies.insert(mac, new.clone());
         if is_new && answer.is_none() {
             // The neighbor should learn at once that we hear it.
@@ -843,9 +943,10 @@ impl Engine {
         for circuit in self.circuits.values_mut().filter(|c| c.cfg.bfd.is_some()) {
             for side in &mut circuit.sides {
                 let before = side.adjacencies.len();
-                side.adjacencies.retain(
-                    |_, a| !matches!(peer, IpAddr::V4(ip) if a.is_up && a.addresses.contains(&ip)),
-                );
+                side.adjacencies.retain(|_, a| {
+                    let is_it = matches!(peer, IpAddr::V4(ip) if a.addresses.contains(&ip));
+                    !is_it || !a.is_up || a.is_restarting || a.is_planning
+                });
                 if side.adjacencies.len() != before {
                     hit.push(circuit.index);
                 }
@@ -874,11 +975,15 @@ impl Engine {
             self.elect(index, level);
             self.calculate_later(level);
         }
+        self.reroute();
         self.write_later();
     }
 
     /// Finds out who speaks for a network (ISO 10589 8.4.5).
-    fn elect(&mut self, index: u32, level: usize) {
+    pub(crate) fn elect(&mut self, index: u32, level: usize) {
+        if self.is_syncing() {
+            return self.keep_role(index, level);
+        }
         let (now, own) = (self.now, self.system);
         let circuit = self.circuits.get_mut(&index).expect("it is there");
         if !circuit.is_lan || circuit.is_passive || now < circuit.elect_at {
@@ -914,7 +1019,11 @@ impl Engine {
             return;
         };
         let (id, entry) = (lsp.entry.id, lsp.entry);
-        let is_own = id.node.system == self.system;
+        if let Some(restart) = &mut self.restart {
+            restart.received(number, &lsp);
+        }
+        // Until a restart is over, those from before are still valid.
+        let is_own = id.node.system == self.system && self.restart.is_none();
         let known = level.db.lsps.get(&id);
         let mut order = known.map_or(Ordering::Greater, |own| own.compare(&entry));
         if let Some(known) = known
@@ -1014,6 +1123,7 @@ impl Engine {
 
     /// Brings our LSPs up to date.
     fn write(&mut self, number: usize, is_all: bool) {
+        self.label_adjacencies();
         let bodies = self.bodies(number);
         let Some(level) = &mut self.levels[number] else {
             return;
@@ -1063,7 +1173,8 @@ impl Engine {
                 continue;
             };
             let due = level.db.due(&ways, now);
-            if level.backoff.is_due(now) {
+            let is_syncing = self.restart.as_ref().is_some_and(|r| !r.is_synced);
+            if !is_syncing && level.backoff.is_due(now) {
                 self.calculate(number);
             }
             for (index, data) in due {
@@ -1074,26 +1185,29 @@ impl Engine {
 
     fn calculate(&mut self, number: usize) {
         self.run_spf(number);
-        let routes = self.collect_routes();
+        self.update_routes();
         self.generation += 1;
-        if routes != self.routes {
-            self.routes = routes;
-            // They are for the other level as well.
-            if self.cfg.levels == Levels::BOTH {
-                self.write_later();
-            }
-        } else if self.cfg.levels == Levels::BOTH {
-            // The attached bit may be another one.
+        // The routes and the attached bit are for the other level as well, and others have to know
+        // whether we can use an algorithm.
+        if self.cfg.levels == Levels::BOTH || !self.cfg.algorithms.is_empty() {
             self.write_later();
         }
     }
 
-    /// Where paths begin, for each topology
-    pub(crate) fn starts(&self, level: usize, topology: u16) -> Vec<Start> {
+    /// Where paths begin, for a topology and maybe an algorithm
+    pub(crate) fn starts(&self, level: usize, topology: u16, plan: Option<&Plan>) -> Vec<Start> {
         let mut out = Vec::new();
         for circuit in self.circuits.values() {
             let up = circuit.up(level);
             let up = up.filter(|(_, a)| !a.is_suppressed && a.topologies.contains(&topology));
+            let up = up.filter(|(_, a)| plan.is_none_or(|p| p.routers.contains(&a.system)));
+            let metric = match plan {
+                Some(plan) => plan.definition.cost(circuit.metric, &circuit.cfg.te),
+                None => Some(circuit.metric),
+            };
+            let Some(metric) = metric else {
+                continue;
+            };
             let neighbors = up.map(|(mac, a)| {
                 let hop = Hop {
                     index: circuit.index,
@@ -1112,7 +1226,7 @@ impl Engine {
             if let Some(to) = to {
                 out.push(Start {
                     to,
-                    metric: circuit.metric,
+                    metric,
                     index: circuit.index,
                     neighbors,
                 });
@@ -1124,6 +1238,7 @@ impl Engine {
     pub fn tick(&mut self, now: Instant) {
         self.now = now;
         self.expire();
+        self.check_restart();
         let indexes: Vec<u32> = self.active().into_iter().collect();
         for index in indexes {
             for level in 0..2 {
@@ -1140,6 +1255,9 @@ impl Engine {
             let flag = |(flags, _): &(u8, Vec<u8>)| flags & crate::packet::FLAG_OVERLOAD != 0;
             let own = level.own.iter().find(|(id, _)| id.node.circuit == 0);
             let is_other = own.is_some_and(|(_, body)| flag(body) != is_overloaded);
+            if self.restart.is_some() {
+                continue;
+            }
             if is_old || is_other || level.write_at.is_some_and(|at| at <= now) {
                 self.write(number, is_old);
             }
@@ -1180,6 +1298,7 @@ impl Engine {
 
     fn tick_side(&mut self, index: u32, level: usize) {
         let now = self.now;
+        let is_syncing = self.is_syncing();
         let circuit = self
             .circuits
             .get_mut(&index)
@@ -1203,7 +1322,8 @@ impl Engine {
             let interval = if is_ours { interval / 3 } else { interval };
             side.next_hello = now + jitter(interval, 0.75, 1.0);
         }
-        let is_complete = is_ours && now >= side.next_complete;
+        // While restarting, this router does not know yet what there is.
+        let is_complete = is_ours && now >= side.next_complete && !is_syncing;
         if is_complete {
             side.next_complete = now + COMPLETE_INTERVAL;
         }

@@ -1,8 +1,8 @@
 use iris_core::{IrisDaemon, VXLAN};
 use iris_sys::KernelBackend;
-use iris_sys::bridge::{EntryKind, EthernetLink, NeighborEntry};
+use iris_sys::bridge::{EntryKind, EthernetLink, Membership, NeighborEntry};
 use iris_sys::memory::MemoryKernelBackend;
-use iris_types::{AddrFamily, Mac, OverlayInfo};
+use iris_types::{AddrFamily, Esi, Mac, Nexthop, OverlayInfo, Stream};
 
 use super::*;
 
@@ -14,6 +14,7 @@ fn links() -> Ethernet {
         index,
         name: name.into(),
         up: true,
+        has_carrier: true,
         mac: Some([2, 9, 9, 9, 9, index as u8]),
         controller,
         kind,
@@ -21,6 +22,7 @@ fn links() -> Ethernet {
     let vxlan = |vni| LinkKind::Vxlan {
         vni,
         local: HERE.parse().ok(),
+        port: 4789,
         learns: false,
     };
     let vlan = LinkKind::Vlan { parent: 2, id: 10 };
@@ -45,6 +47,7 @@ fn seen(mac: [u8; 6], vlan: u16) -> FdbEntry {
         mac,
         vlan: Some(vlan),
         remote: None,
+        others: Vec::new(),
         kind: EntryKind::Learned,
     }
 }
@@ -56,6 +59,10 @@ struct Net {
 
 impl Net {
     async fn new() -> Self {
+        Self::with(|_| {}).await
+    }
+
+    async fn with(change: impl FnOnce(&mut EvpnConfig)) -> Self {
         let kernel = Arc::new(MemoryKernelBackend::new());
         kernel.change_ethernet(|e| *e = links());
         let d = IrisDaemon::new(HERE.parse().unwrap(), kernel.clone());
@@ -70,14 +77,18 @@ impl Net {
             vlan: Some(10),
             ..NetworkConfig::default()
         };
-        let cfg = EvpnConfig {
+        let mut cfg = EvpnConfig {
             name: "e".into(),
             table: "master4".into(),
             interfaces: vec!["vx*".into()],
             asn: Some(65001),
             networks: [(100, network)].into(),
             advertise_gateway: false,
+            proxy: false,
+            without_tunnels: false,
+            segments: BTreeMap::new(),
         };
+        change(&mut cfg);
         d.spawn_protocol(Box::new(EvpnProtocol::new(cfg)))
             .await
             .unwrap();
@@ -95,6 +106,14 @@ impl Net {
         communities.extend(mobility.map(|m| 6 << 56 | m));
         let route = OverlayRoute::own(router, router.parse().unwrap(), &communities, info);
         self.d.overlay().update(key(router, mac, ip), route);
+    }
+
+    /// Another router says something with these communities and labels.
+    fn tell(&self, router: &str, key: OverlayKey, more: &[u64], info: OverlayInfo) {
+        let mut communities = vec![target(65001, 100)];
+        communities.extend(more);
+        let route = OverlayRoute::own(router, router.parse().unwrap(), &communities, info);
+        self.d.overlay().update(key, route);
     }
 
     /// Waits until some text about the network is what it should be.
@@ -124,7 +143,15 @@ fn key(router: &str, mac: [u8; 6], ip: Option<IpAddr>) -> OverlayKey {
 /// Which hosts the kernel sends to which other routers
 fn elsewhere(eth: &Ethernet, _: &IrisDaemon) -> Vec<String> {
     let all = eth.fdb.iter().filter(|e| e.kind == EntryKind::Foreign);
-    let fdb = all.map(|e| format!("{} {:?} {}", e.mac[5], e.vlan, e.remote.unwrap()));
+    let fdb = all.map(|e| {
+        let routers = e.remote.iter().chain(&e.others);
+        let routers: Vec<_> = routers.map(ToString::to_string).collect();
+        let to = match routers.is_empty() {
+            true => format!("port {}", e.port),
+            false => routers.join(" "),
+        };
+        format!("{} {:?} {to}", e.mac[5], e.vlan)
+    });
     let neighbors = eth.neighbors.iter().filter(|n| n.is_foreign);
     fdb.chain(neighbors.map(|n| format!("{} is {} on {}", n.ip, n.mac[5], n.link)))
         .collect()
@@ -257,4 +284,354 @@ async fn rfc7432_hosts_move() {
 
     net.d.shutdown().await;
     net.expect(elsewhere, &[]).await;
+}
+
+const ESI: Esi = Esi([0, 1, 1, 1, 1, 1, 1, 0, 0, 1]);
+const OTHER_ESI: Esi = Esi([0, 2, 2, 2, 2, 2, 2, 0, 0, 2]);
+
+fn on_link(cfg: &mut EvpnConfig) {
+    let segment = SegmentConfig {
+        esi: ESI,
+        single_active: false,
+        election: Election::Preference(7),
+    };
+    cfg.segments.insert("host".into(), segment);
+}
+
+impl Net {
+    /// Another router is on a link, as if it used VXLAN or, with a label, MPLS.
+    fn join(&self, router: &str, esi: Esi, preference: u64, label: u64) {
+        let ip = router.parse().unwrap();
+        let rd = Rd::of_router(router.parse().unwrap(), 1);
+        let info = |label| OverlayInfo {
+            labels: vec![label],
+            ..OverlayInfo::default()
+        };
+        let member = OverlayKey::EthernetSegment {
+            rd,
+            esi,
+            router: ip,
+        };
+        let election = 0x0606_0200 << 32 | preference;
+        self.tell(router, member, &[esi.target(), election], info(0));
+        let all = OverlayKey::EthernetAd {
+            rd,
+            esi,
+            tag: u32::MAX,
+        };
+        self.tell(router, all, &[0x0601 << 48 | label << 4], info(0));
+        let network = OverlayKey::EthernetAd { rd, esi, tag: 0 };
+        self.tell(router, network, &[], info(100));
+    }
+
+    /// The route of a host behind a link
+    fn say_on_link(&self, router: &str, mac: [u8; 6], esi: Esi) {
+        let info = OverlayInfo {
+            esi,
+            labels: vec![100],
+            ..OverlayInfo::default()
+        };
+        self.tell(router, key(router, mac, None), &[], info);
+    }
+
+    async fn filters(&self, want: BridgeFilter) {
+        for _ in 0..300 {
+            if self.kernel.bridge_filter() == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{:?} instead of {want:?}", self.kernel.bridge_filter());
+    }
+}
+
+/// What this router says about links
+fn told_on_link(_: &Ethernet, d: &IrisDaemon) -> Vec<String> {
+    let ours = d
+        .overlay()
+        .find(|_, route| &*route.route.source.proto_name == "e");
+    let shown = ours.iter().filter_map(|(key, route)| match key {
+        OverlayKey::EthernetAd { tag, .. } => Some(format!("access {tag:x}")),
+        OverlayKey::EthernetSegment { .. } => Some("member".into()),
+        OverlayKey::Mac { mac, .. } => Some(format!("host {} {}", mac.0[5], route.info.esi == ESI)),
+        _ => None,
+    });
+    shown.collect()
+}
+
+#[tokio::test]
+async fn rfc7432_links_are_shared() {
+    let net = Net::with(on_link).await;
+    let ours = ["access 0", "access ffffffff", "member"];
+    net.expect(told_on_link, &ours).await;
+    assert!(net.d.overlay().is_wanted(ESI.target()));
+    net.kernel.change_ethernet(|e| e.fdb.push(seen(HOST, 10)));
+    let with_host = ["access 0", "access ffffffff", "host 1 true", "member"];
+    net.expect(told_on_link, &with_host).await;
+
+    // The other router on the link has seen the same host and another one.
+    let other = [2, 0, 0, 0, 0, 2];
+    net.join("10.0.0.6", ESI, 5, 0);
+    net.say_on_link("10.0.0.6", HOST, ESI);
+    net.say_on_link("10.0.0.6", other, ESI);
+    net.expect(elsewhere, &["2 Some(10) port 5"]).await;
+    net.expect(told_on_link, &with_host).await;
+
+    // A host behind a link elsewhere can be reached through all routers there.
+    let far = [2, 0, 0, 0, 0, 3];
+    net.say_on_link("10.0.0.7", far, OTHER_ESI);
+    net.join("10.0.0.7", OTHER_ESI, 1, 0);
+    net.join("10.0.0.8", OTHER_ESI, 1, 0);
+    let both = ["2 Some(10) port 5", "3 Some(10) 10.0.0.7 10.0.0.8"];
+    net.expect(elsewhere, &both).await;
+    net.d.overlay().release_all("10.0.0.8");
+    let one = ["2 Some(10) port 5", "3 Some(10) 10.0.0.7"];
+    net.expect(elsewhere, &one).await;
+
+    // This router sends packets for everybody to the link, but not those from the other one.
+    let mut filter = BridgeFilter {
+        marks: [(("10.0.0.6".parse().unwrap(), 4789), ROUTER_MARKS)].into(),
+        marked: [(ROUTER_MARKS, 5)].into(),
+        ..BridgeFilter::default()
+    };
+    net.filters(filter.clone()).await;
+    net.join("10.0.0.6", ESI, 9, 0);
+    filter.blocked.insert((4, 5, false));
+    net.filters(filter).await;
+
+    // Without the link the other router is the way.
+    net.kernel.change_ethernet(|e| {
+        e.links[4].has_carrier = false;
+        e.fdb.retain(|entry| entry.kind == EntryKind::Foreign);
+    });
+    net.expect(told_on_link, &[]).await;
+    let one = [
+        "1 Some(10) 10.0.0.6",
+        "2 Some(10) 10.0.0.6",
+        "3 Some(10) 10.0.0.7",
+    ];
+    net.expect(elsewhere, &one).await;
+    net.filters(BridgeFilter::default()).await;
+}
+
+fn stream(source: Option<&str>, group: &str) -> Stream {
+    Stream {
+        source: source.map(|s| s.parse().unwrap()),
+        group: group.parse().ok(),
+    }
+}
+
+fn joined(port: u32, stream: Stream) -> Membership {
+    Membership {
+        bridge: 2,
+        port,
+        vlan: Some(10),
+        stream,
+        has_sources: false,
+        ends_in: Duration::from_secs(200),
+    }
+}
+
+/// Which streams this router wants
+fn told_streams(_: &Ethernet, d: &IrisDaemon) -> Vec<String> {
+    let ours = d
+        .overlay()
+        .find(|_, route| &*route.route.source.proto_name == "e");
+    let shown = ours.iter().filter_map(|(key, _)| match key {
+        OverlayKey::Listener { stream, .. } => Some(format!("wants {stream}")),
+        OverlayKey::SegmentListener {
+            stream, is_leaving, ..
+        } => Some(format!("link {stream} {is_leaving}")),
+        _ => None,
+    });
+    shown.collect()
+}
+
+fn delivered(eth: &Ethernet, _: &IrisDaemon) -> Vec<String> {
+    let all = eth.multicast.iter().map(|e| {
+        let to = e.remote.map_or("-".into(), |r| r.to_string());
+        format!("{} {} {} {to}", e.link, e.port, e.stream)
+    });
+    all.collect()
+}
+
+#[tokio::test]
+async fn rfc9251_streams_go_where_they_are_wanted() {
+    let net = Net::with(|cfg| {
+        on_link(cfg);
+        cfg.proxy = true;
+    })
+    .await;
+    let group = stream(None, "239.1.1.1");
+    let one = stream(Some("10.1.1.9"), "232.1.1.1");
+    net.kernel.change_ethernet(|e| {
+        let other = joined(4, stream(None, "239.9.9.9"));
+        e.memberships = vec![joined(5, group), other];
+    });
+    // Only the leader for the link tells everybody.
+    let on_link = ["link (*, 239.1.1.1) false"];
+    net.expect(told_streams, &on_link).await;
+    let ours = ["link (*, 239.1.1.1) false", "wants (*, 239.1.1.1)"];
+    // The time that others have to say that they are on the link, too
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    net.expect(told_streams, &ours).await;
+
+    // One router wants a stream, one only says what it does not want, one says nothing.
+    let rd = Rd(6);
+    let everybody = |router: &str, more: &[u64]| {
+        let key = OverlayKey::Multicast {
+            rd,
+            tag: 0,
+            router: router.parse().unwrap(),
+        };
+        net.tell(router, key, more, OverlayInfo::default());
+    };
+    let both = multicast::proxy_community(3);
+    everybody("10.0.0.6", &[both]);
+    everybody("10.0.0.7", &[both]);
+    let router = "10.0.0.6".parse().unwrap();
+    let info = OverlayInfo {
+        flags: 4,
+        ..OverlayInfo::default()
+    };
+    let wants = OverlayKey::Listener {
+        rd,
+        tag: 0,
+        stream: one,
+        router,
+    };
+    net.tell("10.0.0.6", wants, &[], info.clone());
+    let only = [
+        "2 4 (10.1.1.9, 232.1.1.1) -",
+        "4 4 (10.1.1.9, 232.1.1.1) 10.0.0.6",
+    ];
+    net.expect(delivered, &only).await;
+    assert_eq!(net.kernel.router_ports(), [(4, Some(false))].into());
+    everybody("10.0.0.8", &[]);
+    let more = [
+        "2 4 (10.1.1.9, 232.1.1.1) -",
+        "4 4 (*, 0.0.0.0) 10.0.0.8",
+        "4 4 (*, ::) 10.0.0.8",
+        "4 4 (10.1.1.9, 232.1.1.1) 10.0.0.6",
+        "4 4 (10.1.1.9, 232.1.1.1) 10.0.0.8",
+    ];
+    net.expect(delivered, &more).await;
+    assert_eq!(net.kernel.router_ports(), [(4, Some(true))].into());
+    net.d.overlay().release_all("10.0.0.8");
+
+    // Somebody has told the other router on the link that they want another stream.
+    let about = 0x060a << 48 | target(65001, 100) & 0xffff_ffff_ffff;
+    let from_link = |stream, is_leaving, info: &OverlayInfo| {
+        let key = OverlayKey::SegmentListener {
+            rd,
+            esi: ESI,
+            tag: 0,
+            stream,
+            router,
+            is_leaving,
+        };
+        net.tell("10.0.0.6", key, &[ESI.target(), about], info.clone());
+    };
+    from_link(one, false, &info);
+    let with_link = [only[0], "2 5 (10.1.1.9, 232.1.1.1) -", only[1]];
+    net.expect(delivered, &with_link).await;
+    let all = [
+        "link (*, 239.1.1.1) false",
+        "wants (*, 239.1.1.1)",
+        "wants (10.1.1.9, 232.1.1.1)",
+    ];
+    net.expect(told_streams, &all).await;
+
+    // Nobody wants the first one any more.
+    net.kernel.change_ethernet(|e| e.memberships.clear());
+    let left = ["link (*, 239.1.1.1) true", "wants (10.1.1.9, 232.1.1.1)"];
+    net.expect(told_streams, &left).await;
+
+    net.d.shutdown().await;
+    net.expect(delivered, &[]).await;
+    assert_eq!(net.kernel.router_ports(), [(4, None)].into());
+}
+
+#[tokio::test]
+async fn rfc7432_frames_have_labels() {
+    let net = Net::with(|cfg| {
+        on_link(cfg);
+        cfg.networks.get_mut(&100).unwrap().mpls = Some("cable".into());
+    })
+    .await;
+    net.d.labels().await.accept_on("test", vec!["core".into()]);
+    let hop = Nexthop {
+        gateway: "10.9.9.9".parse().ok(),
+        interface: Some("core".into()),
+        labels: vec![200],
+        ..Nexthop::default()
+    };
+    let table = net.d.tables().get("master4").await.unwrap();
+    let source = iris_types::RouteSourceId::new("test", 0);
+    let dest = iris_types::RouteDest::Unicast(vec![hop]);
+    let attrs = iris_types::RouteAttrs::new(100, iris_types::RouteSource::Static, dest);
+    let to = "10.0.0.6/32".parse().unwrap();
+    let route = iris_types::RouteEntry::new(to, source, Arc::new(attrs));
+    let channel = table
+        .attach_channel(ChannelConfig::new("test"))
+        .await
+        .unwrap();
+    channel.update(route).await.unwrap();
+    net.kernel.change_ethernet(|e| {
+        let mut cable = e.links[4].clone();
+        (cable.index, cable.name) = (8, "cable".into());
+        cable.kind = LinkKind::Veth { peer: 9 };
+        let mut core = cable.clone();
+        (core.index, core.name, core.controller) = (10, "core".into(), None);
+        core.kind = LinkKind::Other;
+        e.links.extend([cable, core]);
+        e.neighbors.push(NeighborEntry {
+            link: 10,
+            ip: "10.9.9.9".parse().unwrap(),
+            mac: [4; 6],
+            is_foreign: false,
+        });
+    });
+    net.join("10.0.0.6", ESI, 5, 88);
+    net.expect(told_on_link, &["access 0", "access ffffffff", "member"])
+        .await;
+    let info = OverlayInfo {
+        labels: vec![77 << 4],
+        ..OverlayInfo::default()
+    };
+    let rd = Rd(6);
+    let router = "10.0.0.6".parse().unwrap();
+    net.tell("10.0.0.6", key("10.0.0.6", HOST, None), &[], info.clone());
+    let everybody = OverlayKey::Multicast { rd, tag: 0, router };
+    let communities = [target(65001, 100)];
+    let mut route = OverlayRoute::own("10.0.0.6", router, &communities, info);
+    let tunnel = vec![0, 6, 0, 4, 0xe0, 10, 0, 0, 6];
+    route.attributes.push((22, tunnel));
+    net.d.overlay().update(everybody, route);
+    net.expect(elsewhere, &["1 Some(10) port 8"]).await;
+
+    let mut ports = LabelPorts::default();
+    for _ in 0..150 {
+        ports = net.kernel.label_ports();
+        if ports.ports.first().is_some_and(|p| !p.everybody.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(ports.uplinks, [10].into());
+    let port = &ports.ports[0];
+    let labels = |ways: &[iris_sys::bridge::LabelWay]| {
+        let all = ways.iter().map(|w| (w.gateway[0], w.labels.clone()));
+        all.collect::<Vec<_>>()
+    };
+    assert_eq!((port.port, port.peer), (8, 9));
+    assert_eq!(port.hosts[&HOST].labels, [200, 77]);
+    assert_eq!(labels(&port.everybody), [(4, vec![200, 78])]);
+    assert_eq!(labels(&port.from_port["host"]), [(4, vec![200, 78, 88])]);
+    assert_eq!(
+        port.marks.values().copied().collect::<Vec<_>>(),
+        [SEGMENT_MARKS]
+    );
+    let marked = net.kernel.bridge_filter().marked;
+    assert_eq!(marked, [(SEGMENT_MARKS, 5)].into());
 }

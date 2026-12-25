@@ -7,6 +7,7 @@ use ipnet::IpNet;
 
 use crate::db::{DbKey, Scope};
 use crate::engine::{Engine, Interface, LinkKind, Neighbor, Role};
+use crate::flex::Algorithm;
 use crate::lsa::{
     ExternalBody, INFINITY, InterPrefixBody, InterRouterBody, IntraPrefixBody, Kind, Link,
     LinkBody, LinkTo, NetworkBody, NetworkId, PREFIX_LOCAL, PREFIX_NO_UNICAST, ROUTER_BORDER,
@@ -383,10 +384,8 @@ impl Engine {
         self.flex = Vec::new();
         for algorithm in self.algorithms() {
             let tables = self.with_input(|input| {
-                let known = |(area, _): &&(Ipv4Addr, _)| algorithm.areas.contains_key(area);
-                let areas: Vec<_> = input.areas.iter().filter(known).copied().collect();
                 spf::compute(&Input {
-                    areas: &areas,
+                    areas: &Self::areas_of(input, &algorithm),
                     algorithm: Some(&algorithm),
                     ..*input
                 })
@@ -402,10 +401,34 @@ impl Engine {
         self.update_virtual_links();
     }
 
+    /// The areas that have a definition for an algorithm
+    fn areas_of(input: &Input<'_>, algorithm: &Algorithm) -> Vec<(Ipv4Addr, AreaKind)> {
+        let known = |(area, _): &&(Ipv4Addr, _)| algorithm.areas.contains_key(area);
+        input.areas.iter().filter(known).copied().collect()
+    }
+
     /// Finds the backup paths for the routes.
     pub(crate) fn update_backups(&mut self) {
+        self.sr.has_sids = !self.srv6_paths().is_empty();
         self.repairs = if self.cfg.fast_reroute && self.restart.is_none() {
-            self.with_input(|input| self.backups(input))
+            let algorithms = self.algorithms();
+            self.with_input(|input| {
+                let areas = algorithms.iter().map(|a| Self::areas_of(input, a));
+                let areas: Vec<_> = areas.collect();
+                let all = algorithms
+                    .iter()
+                    .zip(&areas)
+                    .map(|(algorithm, areas)| Input {
+                        areas,
+                        algorithm: Some(algorithm),
+                        ..*input
+                    });
+                let all: Vec<_> = all.collect();
+                let tables = self.flex.iter().map(|(_, tables)| tables);
+                let others = all.iter().zip(tables);
+                let main = std::iter::once((input, &self.tables));
+                self.backups(&main.chain(others).collect::<Vec<_>>())
+            })
         } else {
             Repairs::new()
         };

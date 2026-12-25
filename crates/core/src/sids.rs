@@ -1,7 +1,8 @@
 //! This router's SRv6 segments (RFC 8986): addresses that are instructions for the packets sent
-//! to them. They all come from the configuration file, and a task keeps the kernel in line.
+//! to them. They come from the configuration file and from protocols, and a task keeps the kernel in line.
 
 use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
@@ -19,6 +20,21 @@ struct Config {
     /// Patterns for the interfaces that accept packets with a segment routing header
     interfaces: Vec<String>,
     sids: Vec<Sid>,
+    /// Those of protocols, by their names
+    others: BTreeMap<String, Vec<Sid>>,
+}
+
+impl Config {
+    /// The configuration file comes first.
+    fn all(&self) -> Vec<Sid> {
+        let mut out = self.sids.clone();
+        for sid in self.others.values().flatten() {
+            if out.iter().all(|s| s.prefix() != sid.prefix()) {
+                out.push(sid.clone());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Default)]
@@ -33,17 +49,43 @@ impl SidTable {
     }
 
     pub fn configure(&self, interfaces: Vec<String>, sids: Vec<Sid>) {
-        *self.lock() = Config { interfaces, sids };
+        let mut config = self.lock();
+        (config.interfaces, config.sids) = (interfaces, sids);
+        drop(config);
         self.changes.send_replace(());
     }
 
-    /// Tells of new configurations.
+    /// Sets all segments of a protocol.
+    pub fn set(&self, protocol: &str, sids: Vec<Sid>) {
+        let mut config = self.lock();
+        let old = match sids.is_empty() {
+            true => config.others.remove(protocol).unwrap_or_default(),
+            false => {
+                let old = config.others.insert(protocol.into(), sids.clone());
+                old.unwrap_or_default()
+            }
+        };
+        drop(config);
+        if old != sids {
+            self.changes.send_replace(());
+        }
+    }
+
+    /// Whether nobody but this protocol has the address.
+    pub fn is_free_for(&self, protocol: &str, address: Ipv6Addr) -> bool {
+        let config = self.lock();
+        let others = config.others.iter().filter(|(name, _)| *name != protocol);
+        let mut all = config.sids.iter().chain(others.flat_map(|(_, s)| s));
+        all.all(|sid| sid.address != address)
+    }
+
+    /// Tells of changes.
     pub fn subscribe(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
     }
 
     pub fn list(&self) -> Vec<Sid> {
-        self.lock().sids.clone()
+        self.lock().all()
     }
 
     /// Keeps the kernel's routes for segments like this table until `cancel`, then removes them.
@@ -60,7 +102,7 @@ impl SidTable {
                 _ = check.tick() => {}
                 _ = changes.changed() => changes.mark_unchanged(),
             }
-            used |= !self.lock().sids.is_empty();
+            used |= !self.lock().all().is_empty();
             if !used {
                 continue;
             }
@@ -98,7 +140,7 @@ impl SidTable {
                     .any(|p| interface_matches(p, &i.name))
             };
             let accept = interfaces.iter().filter(accepts).map(|i| i.name.clone());
-            (accept.collect::<Vec<_>>(), config.sids.clone())
+            (accept.collect::<Vec<_>>(), config.all())
         };
         // The kernel wants an interface even where it means nothing, and only not `lo`.
         let usable = |i: &&InterfaceInfo| i.up && !i.loopback;
@@ -177,6 +219,7 @@ mod tests {
             address: address.parse().unwrap(),
             action,
             next: None,
+            psp: false,
         };
         let (end, dt6) = (SidAction::End, SidAction::EndDt6(254));
         table.configure(
@@ -191,7 +234,15 @@ mod tests {
             ],
         );
         assert_eq!(installed().await, ["fc00::1/128", "fc00::6/128", "fc00:0:5::/48"]);
+        // A protocol cannot have what the configuration has.
+        let into = SidAction::EndB6(vec!["fc00:0:9::".parse().unwrap()]);
+        let own = vec![sid("fc00::6", into.clone()), sid("fc00::b", into)];
+        table.set("policies", own);
+        assert!(!table.is_free_for("policies", "fc00::6".parse().unwrap()));
+        assert_eq!(table.list().len(), 4);
         table.configure(vec![], vec![sid("fc00::6", dt6)]);
+        assert_eq!(installed().await, ["fc00::6/128", "fc00::b/128"]);
+        table.set("policies", vec![]);
         assert_eq!(installed().await, ["fc00::6/128"]);
         cancel.cancel();
         task.await.unwrap();

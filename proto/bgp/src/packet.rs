@@ -321,6 +321,17 @@ impl OpenMessage {
         None
     }
 
+    /// The same for a single address family
+    pub fn graceful_restart_time_of(&self, afi: u16, safi: u8) -> Option<u16> {
+        self.capabilities.iter().find_map(|c| match c {
+            BgpCapability::GracefulRestart { restart_time, afis, .. } => {
+                let is_listed = afis.iter().any(|&(a, s, _)| (a, s) == (afi, safi));
+                is_listed.then_some(*restart_time)
+            }
+            _ => None,
+        })
+    }
+
     pub fn supports_extended_messages(&self) -> bool {
         self.capabilities
             .contains(&BgpCapability::ExtendedMessages)
@@ -354,7 +365,10 @@ impl OpenMessage {
     /// `None` if the peer does not send an End-of-RIB, else whether it has just restarted.
     pub fn sends_end_of_rib(&self) -> Option<bool> {
         self.capabilities.iter().find_map(|c| match c {
-            BgpCapability::GracefulRestart { restarting, .. } => Some(*restarting),
+            // Without any families, there is nothing that it could wait for.
+            BgpCapability::GracefulRestart { restarting, afis, .. } => {
+                Some(*restarting && !afis.is_empty())
+            }
             _ => None,
         })
     }
@@ -527,6 +541,27 @@ impl UpdateMessage {
     }
 
     /// Returns true if this UPDATE is an RFC 4724 End-of-RIB marker matching `(afi, safi)`.
+    /// The family that this message is the End-of-RIB for, if it is one
+    pub fn end_of_rib(&self) -> Option<(u16, u8)> {
+        if !self.withdrawn_routes.is_empty() || !self.nlri.is_empty() {
+            return None;
+        }
+        match &self.attributes[..] {
+            [] => Some((AFI_IPV4, SAFI_UNICAST)),
+            [PathAttribute::MpUnreachNlri { afi, safi, withdrawn, .. }] => {
+                withdrawn.is_empty().then_some((*afi, *safi))
+            }
+            [PathAttribute::FlowUnreach { v6, rules }] => {
+                let afi = if *v6 { AFI_IPV6 } else { AFI_IPV4 };
+                rules.is_empty().then_some((afi, SAFI_FLOW_SPEC))
+            }
+            [PathAttribute::OverlayUnreach { family, routes }] => {
+                routes.is_empty().then(|| family.afi_safi())
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_end_of_rib_for(&self, expected_afi: u16, expected_safi: u8) -> bool {
         if expected_afi == AFI_IPV4
             && expected_safi == SAFI_UNICAST

@@ -2,7 +2,7 @@
 
 use std::net::Ipv6Addr;
 
-use iris_core::{Candidate, SegmentList, Segments};
+use iris_core::{Binding, Candidate, SegmentList, Segments};
 use iris_types::csid::Segment;
 
 /// The attribute for tunnels
@@ -102,12 +102,14 @@ pub fn read(attribute: &[u8]) -> Option<Candidate> {
     let mut candidate = Candidate {
         name: None,
         preference: Candidate::DEFAULT_PREFERENCE,
-        binding: 0,
+        binding: Binding::Any,
         binding_only: false,
         drop_if_invalid: false,
         lists: Vec::new(),
+        computed: None,
     };
     let mut seen = Vec::new();
+    let (mut label, mut sid) = (None, None);
     while !rest.is_empty() {
         let (kind, value) = next(&mut rest)?;
         // Only the first one counts.
@@ -119,20 +121,38 @@ pub fn read(attribute: &[u8]) -> Option<Candidate> {
             PREFERENCE => candidate.preference = number(value)?,
             BINDING => {
                 let flags = *value.first()?;
-                candidate.binding = number(value).map_or(0, |label| label >> 12);
-                candidate.binding_only = flags & ONLY_THIS != 0;
-                candidate.drop_if_invalid = flags & DROP != 0;
+                match value.get(2..) {
+                    Some(&[a, b, c, d]) => label = Some(u32::from_be_bytes([a, b, c, d]) >> 12),
+                    Some(value) => sid = value.first_chunk::<16>(),
+                    None => {}
+                }
+                candidate.binding_only |= flags & ONLY_THIS != 0;
+                candidate.drop_if_invalid |= flags & DROP != 0;
+            }
+            SID_BINDING => {
+                let flags = *value.first()?;
+                sid = Some(value.get(2..)?.first_chunk::<16>()?);
+                candidate.binding_only |= flags & ONLY_THIS != 0;
+                candidate.drop_if_invalid |= flags & DROP != 0;
             }
             LIST => candidate.lists.extend(read_list(value)),
             PATH_NAME => {
                 let name = value.get(1..)?;
                 candidate.name = Some(String::from_utf8_lossy(name).into_owned());
             }
-            PRIORITY | NULL_LABEL | SID_BINDING | POLICY_NAME => {}
+            PRIORITY | NULL_LABEL | POLICY_NAME => {}
             // Something that other tunnels have (RFC 9830 2.3)
             _ => {}
         }
     }
+    let label = label.filter(|l| *l != 0).map(Binding::Label);
+    let sid = sid.map(|bytes| Binding::Sid(Ipv6Addr::from(*bytes)));
+    let has_sids = |l: &SegmentList| matches!(l.segments, Segments::Sids(_));
+    let binding = match candidate.lists.iter().any(has_sids) {
+        true => sid.or(label),
+        false => label.or(sid),
+    };
+    candidate.binding = binding.unwrap_or_default();
     Some(candidate)
 }
 
@@ -161,10 +181,14 @@ pub fn write(candidate: &Candidate) -> Vec<u8> {
     if candidate.drop_if_invalid {
         flags |= DROP;
     }
-    if candidate.binding != 0 {
-        put_number(&mut value, BINDING, flags, candidate.binding << 12);
-    } else if flags != 0 {
-        put(&mut value, BINDING, &[flags, 0]);
+    match candidate.binding {
+        Binding::Label(label) => put_number(&mut value, BINDING, flags, label << 12),
+        Binding::Sid(sid) => {
+            let sid = [&[flags, 0], &sid.octets()[..]].concat();
+            put(&mut value, SID_BINDING, &sid);
+        }
+        Binding::Any if flags != 0 => put(&mut value, BINDING, &[flags, 0]),
+        Binding::Any => {}
     }
     if let Some(name) = &candidate.name {
         put(&mut value, PATH_NAME, &[&[0], name.as_bytes()].concat());
@@ -211,7 +235,7 @@ mod tests {
         let candidate = Candidate {
             name: Some("west".into()),
             preference: 200,
-            binding: 900,
+            binding: Binding::Label(900),
             binding_only: true,
             drop_if_invalid: true,
             lists: vec![
@@ -230,12 +254,18 @@ mod tests {
                     ]),
                 },
             ],
+            computed: None,
         };
         let bytes = write(&candidate);
-        assert_eq!(read(&bytes), Some(candidate));
+        assert_eq!(read(&bytes).as_ref(), Some(&candidate));
         for len in 0..bytes.len() {
             assert_eq!(read(&bytes[..len]), None);
         }
+        let candidate = Candidate {
+            binding: Binding::Sid("fc00:0:1:b::".parse().unwrap()),
+            ..candidate
+        };
+        assert_eq!(read(&write(&candidate)), Some(candidate));
         // Two policies in one route, and another kind of tunnel
         assert_eq!(read(&[&bytes[..], &bytes].concat()), None);
         assert_eq!(read(&[0, 8, 0, 0]), None);

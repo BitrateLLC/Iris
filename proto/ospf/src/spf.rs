@@ -235,7 +235,7 @@ impl<'a> Area<'a> {
     }
 
     /// Whether paths can lead through or to a vertex
-    fn takes_part(&self, vertex: Vertex) -> bool {
+    pub fn takes_part(&self, vertex: Vertex) -> bool {
         match (vertex, &self.plan) {
             (Vertex::Router(id), Some((plan, _))) => plan.routers.contains(&id),
             _ => true,
@@ -243,7 +243,7 @@ impl<'a> Area<'a> {
     }
 
     /// What it costs to use a link, if that is possible
-    fn cost(&self, router: Ipv4Addr, link: &Link) -> Option<u32> {
+    pub fn cost(&self, router: Ipv4Addr, link: &Link) -> Option<u32> {
         let Some((plan, links)) = &self.plan else {
             return Some(link.metric.into());
         };

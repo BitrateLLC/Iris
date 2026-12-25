@@ -7,7 +7,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Serialize};
 
-use crate::NetAddr;
+use crate::aspa::{self, AspaRecord, Aspas, Direction};
+use crate::{AsPathSegment, NetAddr};
 
 /// RPKI Route Origin Authorization (ROA) record (RFC 6811).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -134,6 +135,7 @@ impl Inner {
 #[derive(Debug, Default, Clone)]
 pub struct RoaTable {
     inner: Arc<RwLock<Inner>>,
+    aspas: Arc<RwLock<BTreeMap<String, Aspas>>>,
     generation: Arc<AtomicU64>,
 }
 
@@ -204,6 +206,74 @@ impl RoaTable {
         let inner = self.read();
         let all: BTreeSet<_> = inner.sources.values().flat_map(|s| &s.records).collect();
         all.into_iter().copied().collect()
+    }
+
+    fn read_aspas(&self) -> RwLockReadGuard<'_, BTreeMap<String, Aspas>> {
+        self.aspas.read().expect("aspa table lock poisoned")
+    }
+
+    pub fn replace_aspas(&self, source: &str, next: impl IntoIterator<Item = AspaRecord>) {
+        let next = next.into_iter().map(|r| (r.customer, r.providers));
+        self.change_aspas(source, |all| *all = next.collect());
+    }
+
+    /// Replaces records, and removes those without providers.
+    pub fn update_aspas(&self, source: &str, changes: impl IntoIterator<Item = AspaRecord>) {
+        self.change_aspas(source, |all| {
+            for record in changes {
+                match record.providers.is_empty() {
+                    true => all.remove(&record.customer),
+                    false => all.insert(record.customer, record.providers),
+                };
+            }
+        });
+    }
+
+    fn change_aspas(&self, source: &str, change: impl FnOnce(&mut Aspas)) {
+        let mut sources = self.aspas.write().expect("aspa table lock poisoned");
+        let old = sources.remove(source).unwrap_or_default();
+        let mut new = old.clone();
+        change(&mut new);
+        let changed = new != old;
+        if !new.is_empty() {
+            sources.insert(source.to_string(), new);
+        }
+        drop(sources);
+        self.count_change(changed);
+    }
+
+    /// The providers that all sources know of for each AS
+    pub fn aspas(&self) -> Vec<AspaRecord> {
+        let mut out = Aspas::new();
+        for (customer, providers) in self.read_aspas().values().flatten() {
+            out.entry(*customer).or_default().extend(providers);
+        }
+        let mut all: Vec<_> = out
+            .into_iter()
+            .map(|(customer, providers)| AspaRecord {
+                customer,
+                providers,
+            })
+            .collect();
+        for record in all.iter_mut().filter(|r| r.providers.len() > 1) {
+            record.providers.remove(&0);
+        }
+        all
+    }
+
+    pub fn aspas_of(&self, source: &str) -> usize {
+        self.read_aspas().get(source).map_or(0, BTreeMap::len)
+    }
+
+    /// Whether every AS on a path was allowed to pass the route on. `neighbor` is the AS that
+    /// the path has to begin with, if there is one.
+    pub fn check_path(
+        &self,
+        path: &[AsPathSegment],
+        neighbor: Option<u32>,
+        direction: Direction,
+    ) -> RoaStatus {
+        aspa::check_path(&self.read_aspas(), path, neighbor, direction)
     }
 
     /// How many records there are. Several sources may have the same ones.

@@ -22,7 +22,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use iris_auth::{BabelAuth, BfdAuth, OspfAuth, TcpAuth};
 use iris_filter::{AcceptAllFilter, DslFilter, FilterAction, RejectAllFilter, RouteFilter};
 use iris_rib::ChannelLimit;
-use iris_types::te::{AlgorithmDefinition, LinkTe};
+use iris_types::te::{Algorithms, LinkTe, SegmentRouting};
 use iris_types::{
     AddrFamily, AdvertisementConfig, AigpMode, BfdTimers, BgpRole, BgpsecConfig, DampingConfig,
     DelayCost, FlowActions, FlowRule, FlowSpecMode, GracefulRestart, NetAddr, NextHopScope,
@@ -294,6 +294,7 @@ impl StaticNexthopConfig {
             onlink: self.onlink,
             labels: self.labels.clone(),
             segments: self.segments.clone(),
+            inserted: false,
         }
     }
 }
@@ -480,6 +481,11 @@ pub struct BgpProtoConfig {
     /// RFC 8277: exchange routes with MPLS labels instead of plain ones.
     pub labeled: bool,
     pub secondary_labeled: bool,
+    /// RFC 8669: labels from a global block for the labeled routes, for neighbors in the same
+    /// segment routing domain
+    pub segment_routing: Option<SegmentRouting>,
+    /// RFC 4364 10 b: become the next hop of the routes into VPNs that are passed on.
+    pub vpn_next_hop_self: bool,
     /// RFC 9252: use the SRv6 segments of routes, and pass them on.
     pub srv6: bool,
     /// The segment for the packets of the routes that this router announces as its own
@@ -626,21 +632,8 @@ pub struct OspfAreaConfig {
     pub virtual_links: Vec<(Ipv4Addr, OspfInterfaceConfig)>,
 }
 
-/// What the router before the last one does with the label of a prefix
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SrLastHop {
-    Pop,
-    Keep,
-    ExplicitNull,
-}
-
-#[derive(Debug, Clone)]
-pub struct OspfSrConfig {
-    /// The first and the last label for prefixes, usually the same ones on all routers
-    pub global_block: (u32, u32),
-    /// The indexes of our own prefixes in the global block, with their algorithms
-    pub prefix_sids: Vec<(NetAddr, u32, u8, SrLastHop)>,
-}
+/// The labels for prefixes if nothing else is set
+pub(crate) const SR_LABELS: (u32, u32) = (16_000, 23_999);
 
 #[derive(Debug, Clone)]
 pub struct OspfProtoConfig {
@@ -657,9 +650,9 @@ pub struct OspfProtoConfig {
     /// Has a backup path ready for every route (RFC 5286, RFC 7490, RFC 9855).
     pub fast_reroute: bool,
     /// RFC 8665, RFC 8666
-    pub segment_routing: Option<OspfSrConfig>,
+    pub segment_routing: Option<SegmentRouting>,
     /// RFC 9350: those that this router takes part in, and what it says about them
-    pub algorithms: Vec<(u8, Option<AlgorithmDefinition>)>,
+    pub algorithms: Algorithms,
     /// RFC 3630, RFC 5329: an address of this router that is always there
     pub traffic_engineering: Option<IpAddr>,
     /// RFC 8405
@@ -780,16 +773,18 @@ pub struct RpkiProtoConfig {
     /// Names by which filters can refer to just these ROAs
     pub roa_tables: Vec<String>,
     pub static_roas: Vec<StaticRoaEntryConfig>,
+    /// ASes with their providers
+    pub static_aspas: Vec<(u32, Vec<u32>)>,
     /// The keys that routers sign with: the AS and the file with the public key
     pub router_keys: Vec<(u32, String)>,
 }
 
 /// The newest version of the RTR protocol that Iris speaks
-pub const RTR_VERSION: u8 = 1;
+pub const RTR_VERSION: u8 = 2;
 
-/// Whether the text of a filter checks ROAs, itself or in a function it calls.
+/// Whether the text of a filter checks ROAs or ASPAs, itself or in a function it calls.
 fn uses_roa(functions: &[String], script: &str) -> bool {
-    let mut names = vec!["roa_check"];
+    let mut names = vec!["roa_check", "aspa_check"];
     // Functions are defined before they are used, so one pass finds all of them.
     for function in functions {
         if names.iter().any(|n| function.contains(n)) {
@@ -1301,6 +1296,15 @@ impl IrisConfig {
                         )));
                     }
                 }
+                if let Some(sr) = &bgp.segment_routing {
+                    if !bgp.labeled && !bgp.secondary_labeled {
+                        return Err(ConfigError::Validation(format!(
+                            "bgp '{}' `segment-routing` is for `labeled` routes",
+                            bgp.name
+                        )));
+                    }
+                    self.validate_global_block(&bgp.name, sr)?;
+                }
                 if bgp.send_validation_state && bgp.local_as != bgp.peer_as {
                     return Err(ConfigError::Validation(format!(
                         "bgp '{}' `send-validation-state` only works with iBGP; other networks \
@@ -1402,7 +1406,7 @@ impl IrisConfig {
                 }
                 validate_ospf_areas(ospf, table_fam)?;
                 if let Some(sr) = &ospf.segment_routing {
-                    self.validate_global_block(&ospf.name, sr.global_block)?;
+                    self.validate_global_block(&ospf.name, sr)?;
                 }
             }
             ProtocolConfig::Aggregator(agg) => {
@@ -1456,8 +1460,21 @@ impl IrisConfig {
             | ProtocolConfig::Bfd(_)
             | ProtocolConfig::Mrt(_)
             | ProtocolConfig::Bmp(_)
-            | ProtocolConfig::Babel(_)
-            | ProtocolConfig::More(_) => {}
+            | ProtocolConfig::Babel(_) => {}
+            ProtocolConfig::More(m) => {
+                if let more::MoreKind::Isis(isis) = &m.kind {
+                    if let Some(sr) = &isis.segment_routing {
+                        self.validate_global_block(&m.name, sr)?;
+                    }
+                    let has_v6 = m.channels.iter().any(|c| c.family == AddrFamily::Ipv6);
+                    if !isis.locators.is_empty() && !has_v6 {
+                        return Err(ConfigError::Protocol {
+                            name: m.name.clone(),
+                            msg: "a `locator` needs an `ipv6` block".into(),
+                        });
+                    }
+                }
+            }
             ProtocolConfig::Vrrp(v) => self.validate_vrrp(v)?,
             ProtocolConfig::Radv(r) => self.validate_radv(r)?,
             ProtocolConfig::Flowspec(_) => {
@@ -1680,11 +1697,8 @@ impl IrisConfig {
     }
 
     /// Checks that nothing else uses the labels of a global block.
-    fn validate_global_block(
-        &self,
-        name: &str,
-        (first, last): (u32, u32),
-    ) -> Result<(), ConfigError> {
+    fn validate_global_block(&self, name: &str, sr: &SegmentRouting) -> Result<(), ConfigError> {
+        let (first, last) = (*sr.global_block.start(), *sr.global_block.end());
         let error = |msg| {
             Err(ConfigError::Protocol {
                 name: name.to_string(),
@@ -1692,6 +1706,10 @@ impl IrisConfig {
             })
         };
         let overlaps = |(a, b): (u32, u32)| a <= last && first <= b;
+        let is_bgp = self
+            .protocols
+            .iter()
+            .any(|p| p.name() == name && matches!(p, ProtocolConfig::Bgp(_)));
         let mpls = self.mpls.as_ref();
         let (a, b) = mpls.map_or(DEFAULT_LABELS, |m| m.labels);
         if overlaps((a, b)) {
@@ -1708,14 +1726,23 @@ impl IrisConfig {
             ));
         }
         for p in &self.protocols {
-            if let ProtocolConfig::Ospf(o) = p
-                && o.name != name
-                && let Some(sr) = &o.segment_routing
-                && overlaps(sr.global_block)
+            let other = match p {
+                ProtocolConfig::Ospf(o) => &o.segment_routing,
+                // Labeled routes have the same labels in all sessions.
+                ProtocolConfig::Bgp(b) if !is_bgp => &b.segment_routing,
+                ProtocolConfig::More(m) => match &m.kind {
+                    more::MoreKind::Isis(i) => &i.segment_routing,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if p.name() != name
+                && let Some(sr) = other
+                && overlaps((*sr.global_block.start(), *sr.global_block.end()))
             {
                 return error(format!(
                     "its global block overlaps with that of `{}`",
-                    o.name
+                    p.name()
                 ));
             }
         }

@@ -8,6 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout};
 
+use crate::lsp::Abilities;
 use crate::packet::{CLOSE, ERROR, HEADER, Kind, Message, OPEN, Object, Open};
 
 /// How long the other side has for its Open and Keepalive
@@ -33,7 +34,7 @@ const NO_KEEPALIVE: u8 = 7;
 const NOT_SUPPORTED: u8 = 2;
 
 pub enum Event {
-    Up,
+    Up(Abilities),
     Message(Message),
     Down(String),
 }
@@ -138,10 +139,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             match (kind, message) {
                 (Some(Ok(Kind::Open)), Some(message)) if theirs.is_none() => {
                     let is_single = message.objects.iter().filter(|o| o.class == OPEN).count() == 1;
-                    let open = message.find(OPEN).and_then(Open::read);
-                    let Some(open) = open.filter(|_| is_single) else {
-                        let error = Message::error(SETUP, INVALID_OPEN);
-                        return Err(self.end(error, "bad Open message").await);
+                    let bad = (SETUP, INVALID_OPEN);
+                    let open = message.find(OPEN).filter(|_| is_single).ok_or(bad);
+                    let open = match open.and_then(Open::read) {
+                        Ok(open) => open,
+                        Err((kind, value)) => {
+                            let error = Message::error(kind, value);
+                            return Err(self.end(error, "bad Open message").await);
+                        }
                     };
                     theirs = Some(open);
                     let keepalive = Message::new(Kind::Keepalive, Vec::new());
@@ -152,7 +157,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     let error = message
                         .find(ERROR)
                         .map(|e| e.body.get(2..4) == Some(&[SETUP, IS_NEGOTIABLE]));
-                    let proposal = message.find(OPEN).and_then(Open::read);
+                    let proposal = message.find(OPEN).and_then(|o| Open::read(o).ok());
                     let proposal = proposal.filter(|_| error == Some(true));
                     let Some(proposal) = proposal else {
                         return Err(describe(&message));
@@ -174,7 +179,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     return Err(self.end(error, "bad message instead of Open").await);
                 }
             }
-            if let Some(theirs) = theirs.filter(|_| is_accepted) {
+            if let Some(theirs) = theirs.take_if(|_| is_accepted) {
                 return Ok(theirs);
             }
         }
@@ -190,7 +195,7 @@ async fn talk<S: AsyncRead + AsyncWrite + Unpin>(
     let mut session = Session {
         stream,
         reader: Reader::default(),
-        open: p.open,
+        open: p.open.clone(),
         sent_at: Instant::now(),
     };
     let theirs = tokio::select! {
@@ -203,7 +208,9 @@ async fn talk<S: AsyncRead + AsyncWrite + Unpin>(
             return "closed before it was up".into();
         }
     };
-    let _ = events.send((p.peer, p.id, Event::Up)).await;
+    let _ = events
+        .send((p.peer, p.id, Event::Up(theirs.abilities)))
+        .await;
     let seconds = |n: u8| Duration::from_secs(n.into());
     let far = Duration::from_secs(86_400);
     let has_dead = theirs.keepalive != 0 && theirs.dead != 0;

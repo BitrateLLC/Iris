@@ -2,6 +2,9 @@
 //!
 //! The router where a tunnel begins finds a path with the help of what OSPF or IS-IS know about
 //! the links. It asks the routers there for labels, one after the other.
+//!
+//! Messages have numbers, so that they arrive and need not be repeated in full (RFC 2961,
+//! RFC 8370). Routers on the way have bypasses for tunnels that want them (RFC 4090, RFC 9705).
 
 mod engine;
 mod packet;
@@ -20,7 +23,7 @@ use iris_core::{
 };
 use iris_rib::ChannelConfig;
 use iris_sys::SockFilter;
-use iris_sys::link::PacketSocket;
+use iris_sys::link::{PacketSocket, send_labeled};
 use iris_sys::raw::{Packet, RawSocket};
 use iris_types::{ProtoClass, RouteAttrs, RouteDest, RouteSource};
 use tokio::sync::{mpsc, watch};
@@ -29,7 +32,7 @@ use tokio::time::{Interval, MissedTickBehavior, interval};
 use tracing::{debug, warn};
 
 use crate::engine::{Engine, prefix};
-pub use crate::engine::{Settings, TunnelConfig};
+pub use crate::engine::{ProtectionConfig, Settings, TunnelConfig};
 pub use crate::packet::Step;
 
 /// Timers are not more exact than that.
@@ -62,8 +65,10 @@ struct Speaker<'a> {
     problem: String,
     next_hops: NextHops,
     /// Questions that others are working on
-    questions: JoinSet<(usize, PathAnswer)>,
+    questions: JoinSet<(u16, PathAnswer)>,
     links: watch::Receiver<()>,
+    /// What servers want from our tunnels
+    orders: watch::Receiver<()>,
     events: Option<mpsc::Receiver<()>>,
     tick: Interval,
     publisher: Publisher,
@@ -77,8 +82,9 @@ enum Event {
     Interfaces,
     Ways,
     Network,
+    Orders,
     /// For one of our tunnels
-    Path(usize, PathAnswer),
+    Path(u16, PathAnswer),
 }
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -153,7 +159,6 @@ impl Speaker<'_> {
     /// Does what follows from any change.
     async fn follow(&mut self) -> anyhow::Result<()> {
         for _ in 0..4 {
-            let wanted = self.engine.wanted_ways().len();
             self.engine.poll(Instant::now());
             self.send();
             for (tunnel, question) in self.engine.take_questions() {
@@ -161,7 +166,7 @@ impl Speaker<'_> {
                 self.questions
                     .spawn(async move { (tunnel, paths.ask(question).await) });
             }
-            if self.engine.wanted_ways().len() == wanted {
+            if !self.engine.lacks_ways() {
                 break;
             }
             self.find_ways().await;
@@ -170,6 +175,8 @@ impl Speaker<'_> {
         if !bandwidths.is_empty() {
             self.ctx.te.set_free(bandwidths);
         }
+        let states = self.engine.states();
+        self.ctx.tunnels.publish(&self.cfg.name, states);
         let preference = self.cfg.channel.preference;
         let mut wanted = BTreeMap::new();
         for route in self.engine.routes() {
@@ -189,7 +196,19 @@ impl Speaker<'_> {
             let Some((socket, _)) = &self.sockets else {
                 return;
             };
-            if let Err(error) = socket.pass(&output.packet, &output.device, output.neighbor) {
+            let (packet, neighbor) = (&output.packet, output.neighbor);
+            let sent = if output.labels.is_empty() {
+                socket.pass(packet, &output.device, neighbor)
+            } else {
+                let data = packet.with_header(packet::IP_PROTOCOL);
+                send_labeled(
+                    (packet.interface, &output.device),
+                    &data,
+                    &output.labels,
+                    neighbor,
+                )
+            };
+            if let Err(error) = sent {
                 debug!(protocol = %self.cfg.name, neighbor = %output.neighbor, %error, "cannot send");
             }
         }
@@ -221,6 +240,7 @@ impl Worker for Speaker<'_> {
             () = interfaces => Event::Interfaces,
             () = self.next_hops.changed() => Event::Ways,
             Ok(()) = self.links.changed() => Event::Network,
+            Ok(()) = self.orders.changed() => Event::Orders,
             Some(Ok((tunnel, answer))) = self.questions.join_next() => Event::Path(tunnel, answer),
         }
     }
@@ -248,6 +268,10 @@ impl Worker for Speaker<'_> {
             }
             Event::Path(tunnel, answer) => {
                 self.engine.set_path(tunnel, answer, Instant::now());
+            }
+            Event::Orders => {
+                let orders = self.ctx.tunnels.orders(&self.cfg.name);
+                self.engine.set_orders(&orders, Instant::now());
             }
             Event::Network => {
                 let networks = self.ctx.te.networks();
@@ -320,6 +344,8 @@ impl Protocol for RsvpProtocol {
         let labels = ctx.labels.clone();
         let mut links = ctx.te.subscribe();
         links.mark_changed();
+        let mut orders = ctx.tunnels.subscribe_orders();
+        orders.mark_changed();
         let mut speaker = Speaker {
             engine: Engine::new(cfg.settings.clone(), &name, labels, Instant::now()),
             sockets: None,
@@ -327,6 +353,7 @@ impl Protocol for RsvpProtocol {
             next_hops: NextHops::open(&ctx).await,
             questions: JoinSet::new(),
             links,
+            orders,
             events: ctx.kernel.subscribe_interface_events(),
             tick,
             publisher: Publisher::default(),

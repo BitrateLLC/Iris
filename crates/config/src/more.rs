@@ -1,13 +1,13 @@
 //! Protocols whose settings have the same frame: a name, a VRF, and up to a channel per family
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use iris_auth::{IsisAuth, MacAlgorithm, RipAuth, TcpAuth};
 use iris_types::csid::Segment;
-use iris_types::te::{Groups, LinkTe};
-use iris_types::{AddrFamily, BfdTimers, NetAddr, Rd, Sid, SpfDelay, Vrf};
+use iris_types::te::{Algorithms, Groups, LinkTe, SegmentRouting};
+use iris_types::{AddrFamily, BfdTimers, Esi, NetAddr, Rd, Sid, SpfDelay, Vrf};
 
 #[derive(Debug, Clone)]
 pub struct MoreProtoConfig {
@@ -58,8 +58,30 @@ pub struct EvpnSettings {
     pub interfaces: Vec<String>,
     pub asn: Option<u32>,
     pub advertise_gateway: bool,
-    /// By VNI
+    /// Send labeled packets to neighbors even if no tunnel leads there.
+    pub without_tunnels: bool,
+    /// Tell others who wants which packets for many receivers.
+    pub proxy: bool,
+    /// By VNI, or any other number for networks over MPLS
     pub networks: BTreeMap<u32, EvpnNetwork>,
+    /// Links that other routers share, by interface
+    pub segments: BTreeMap<String, EvpnSegment>,
+}
+
+/// How the router is found that sends packets for everybody to a shared link
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EvpnElection {
+    #[default]
+    Modulo,
+    HighestWeight,
+    Preference(u16),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct EvpnSegment {
+    pub esi: Esi,
+    pub single_active: bool,
+    pub election: EvpnElection,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -68,6 +90,8 @@ pub struct EvpnNetwork {
     pub import_targets: BTreeSet<u64>,
     pub export_targets: BTreeSet<u64>,
     pub vlan: Option<u16>,
+    /// The interface to use with MPLS instead of VXLAN
+    pub mpls: Option<String>,
 }
 
 /// A path of an SR policy
@@ -80,12 +104,36 @@ pub struct PolicyPath {
     pub number: u32,
     pub name: Option<String>,
     pub preference: u32,
-    pub binding: u32,
+    pub binding: Option<PolicyBinding>,
     pub binding_only: bool,
     pub drop_if_invalid: bool,
     /// With their weights
     pub lists: Vec<(u32, PolicySegments)>,
+    /// What a PCE should look for instead
+    pub computed: Option<PolicyComputation>,
     pub headends: Vec<Ipv4Addr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyComputation {
+    /// With SRv6 segments, and not with labels
+    pub srv6: bool,
+    pub groups: LinkGroups,
+}
+
+/// The groups of the links that a path takes
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkGroups {
+    pub exclude: Groups,
+    pub include_any: Groups,
+    pub include_all: Groups,
+}
+
+/// What leads packets into a policy
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyBinding {
+    Label(u32),
+    Sid(Ipv6Addr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +151,19 @@ pub struct RsvpSettings {
     /// In seconds
     pub refresh: u32,
     pub hello: Option<u32>,
+    /// Whether to use RFC 2961 and RFC 8370 with neighbors that know them
+    pub refresh_reduction: bool,
+    /// How often to check whether routers with their own addresses are there
+    pub node_hello: u32,
     pub tunnels: Vec<RsvpTunnel>,
+}
+
+/// What a tunnel should have in case that something on its path fails
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RsvpProtection {
+    /// Ways around the next router, and not only around the link to it
+    pub node: bool,
+    pub bandwidth: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -120,6 +180,7 @@ pub struct RsvpTunnel {
     pub exclude: Groups,
     pub include_any: Groups,
     pub include_all: Groups,
+    pub protection: Option<RsvpProtection>,
     pub routes: Vec<Ipv4Net>,
 }
 
@@ -138,6 +199,36 @@ pub struct PcepSettings {
     pub clients: Vec<(NetAddr, TcpAuth)>,
     /// In seconds
     pub keepalive: u8,
+    /// Whether servers can create LSPs that begin here
+    pub accept_initiated: bool,
+    /// What clients should have
+    pub lsps: Vec<PcepLsp>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PcepLspKind {
+    #[default]
+    Rsvp,
+    Labels,
+    Srv6,
+}
+
+/// An LSP that a server creates on one of its clients
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcepLsp {
+    pub name: String,
+    pub client: IpAddr,
+    pub from: Option<IpAddr>,
+    pub to: IpAddr,
+    pub kind: PcepLspKind,
+    /// In megabits per second
+    pub bandwidth: u64,
+    pub setup: u8,
+    pub hold: u8,
+    pub groups: LinkGroups,
+    pub via: Vec<IpAddr>,
+    pub color: Option<u32>,
+    pub preference: Option<u32>,
 }
 
 /// The times are in seconds.
@@ -191,6 +282,15 @@ pub struct IsisSettings {
     /// Networks of level 2 that level 1 gets to know
     pub leak: Vec<NetAddr>,
     pub traffic_engineering: Option<Ipv4Addr>,
+    /// RFC 8667
+    pub segment_routing: Option<SegmentRouting>,
+    /// RFC 9350: those that this router takes part in, and what it says about them
+    pub algorithms: Algorithms,
+    /// RFC 9352: prefixes for the addresses of the segments in the `srv6` block, with their
+    /// algorithms
+    pub locators: Vec<(Ipv6Net, u8)>,
+    /// Has a backup path ready for every route (RFC 5286, RFC 7490, RFC 9855).
+    pub fast_reroute: bool,
     pub spf_delay: SpfDelay,
 }
 

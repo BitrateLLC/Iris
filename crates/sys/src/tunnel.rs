@@ -6,13 +6,13 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use futures::{StreamExt, TryStreamExt};
 use netlink_packet_core::{NLM_F_CREATE, NLM_F_REPLACE, NetlinkPayload};
-use netlink_packet_route::link::{LinkAttribute, LinkFlag, LinkMessage};
+use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourMessage, NeighbourState,
 };
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{AsyncSocket, Socket, SocketAddr as NetlinkAddr};
-use rtnetlink::{Handle, new_connection};
+use rtnetlink::{Handle, LinkUnspec, new_connection};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -62,13 +62,13 @@ fn outside(bytes: &[u8]) -> Option<Ipv4Addr> {
 pub async fn look_at(name: &str) -> io::Result<TunnelInfo> {
     let (connection, handle, _) = new_connection()?;
     let task = tokio::spawn(connection);
-    let request = handle.link().get().match_name(name.into());
+    let request = handle.link().get().match_name(name);
     let link = request.execute().try_next().await;
     task.abort();
     let link: LinkMessage = link.map_err(other)?.ok_or(io::ErrorKind::NotFound)?;
     let mut info = TunnelInfo {
         index: link.header.index,
-        up: link.header.flags.contains(&LinkFlag::Up),
+        up: link.header.flags.contains(LinkFlags::Up),
         mtu: 0,
         local: None,
         remote: None,
@@ -123,7 +123,8 @@ impl TunnelPort {
                 debug!(path, %error, "cannot set");
             }
         }
-        let request = handle.link().set(index).arp(true);
+        let change = LinkUnspec::new_with_index(index).arp(true).build();
+        let request = handle.link().change(change);
         request.execute().await.map_err(other)?;
 
         let (sender, questions) = mpsc::channel(256);
@@ -186,7 +187,7 @@ impl TunnelPort {
         message.attributes.push(NeighbourAttribute::Destination(ip));
         if let Some(router) = router {
             let address = router.octets().to_vec();
-            let address = NeighbourAttribute::LinkLocalAddress(address);
+            let address = NeighbourAttribute::LinkLayerAddress(address);
             message.attributes.push(address);
         }
         let flags = NLM_F_CREATE | NLM_F_REPLACE;

@@ -1,6 +1,7 @@
 //! In-memory `KernelBackend` for dry-run execution and unit/integration testing.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use std::sync::Mutex;
 
@@ -10,7 +11,9 @@ use iris_types::{AddrFamily, FlowRule, InterfaceInfo, NetAddr, Sid};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::bridge::{EntryKind, Ethernet, FdbEntry, NeighborEntry};
+use crate::bridge::{
+    BridgeFilter, EntryKind, Ethernet, FdbEntry, LabelPorts, MdbEntry, NeighborEntry,
+};
 
 use crate::{FlowFilter, KernelBackend, KernelRoute, MplsRoute, RTPROT_IRIS, Steering, SysError};
 
@@ -37,6 +40,10 @@ pub struct MemoryKernelBackend {
     steering: Mutex<Vec<Steering>>,
     ethernet: Mutex<Ethernet>,
     ethernet_changes: Mutex<Vec<mpsc::Sender<()>>>,
+    frames: Mutex<Vec<(u32, Vec<u8>)>>,
+    filter: Mutex<BridgeFilter>,
+    label_ports: Mutex<LabelPorts>,
+    router_ports: Mutex<BTreeMap<u32, Option<bool>>>,
 }
 
 impl MemoryKernelBackend {
@@ -87,6 +94,25 @@ impl MemoryKernelBackend {
         }
     }
 
+    /// The frames that were sent, with their interfaces
+    pub fn frames(&self) -> Vec<(u32, Vec<u8>)> {
+        self.frames.lock().expect("memory backend lock poisoned").clone()
+    }
+
+    pub fn bridge_filter(&self) -> BridgeFilter {
+        self.filter.lock().expect("memory backend lock poisoned").clone()
+    }
+
+    pub fn label_ports(&self) -> LabelPorts {
+        let ports = self.label_ports.lock();
+        ports.expect("memory backend lock poisoned").clone()
+    }
+
+    pub fn router_ports(&self) -> BTreeMap<u32, Option<bool>> {
+        let ports = self.router_ports.lock();
+        ports.expect("memory backend lock poisoned").clone()
+    }
+
     pub fn snapshot_routes(&self) -> Vec<KernelRoute> {
         self.routes
             .lock()
@@ -102,6 +128,13 @@ impl KernelBackend for MemoryKernelBackend {
     async fn ethernet(&self) -> Result<Ethernet, SysError> {
         let ethernet = self.ethernet.lock().expect("memory backend lock poisoned");
         Ok(ethernet.clone())
+    }
+
+    async fn neighbor_mac(&self, index: u32, ip: IpAddr) -> Result<Option<[u8; 6]>, SysError> {
+        let ethernet = self.ethernet.lock().expect("memory backend lock poisoned");
+        let mut all = ethernet.neighbors.iter();
+        let found = all.find(|n| (n.link, n.ip) == (index, ip));
+        Ok(found.map(|n| n.mac))
     }
 
     async fn set_fdb(&self, entry: &FdbEntry, is_there: bool) -> Result<(), SysError> {
@@ -125,6 +158,39 @@ impl KernelBackend for MemoryKernelBackend {
             e.neighbors.retain(|old| (old.link, old.ip) != (entry.link, entry.ip));
             e.neighbors.extend(is_there.then(|| entry.clone()));
         });
+        Ok(())
+    }
+
+    async fn set_multicast(&self, entry: &MdbEntry, is_there: bool) -> Result<(), SysError> {
+        self.change_ethernet(|e| {
+            if is_there {
+                e.multicast.insert(entry.clone());
+            } else {
+                e.multicast.remove(entry);
+            }
+        });
+        Ok(())
+    }
+
+    async fn set_router_port(&self, port: u32, gets_all: Option<bool>) -> Result<(), SysError> {
+        let mut ports = self.router_ports.lock().expect("memory backend lock poisoned");
+        ports.insert(port, gets_all);
+        Ok(())
+    }
+
+    async fn send_frame(&self, port: u32, frame: &[u8]) -> Result<(), SysError> {
+        let mut frames = self.frames.lock().expect("memory backend lock poisoned");
+        frames.push((port, frame.to_vec()));
+        Ok(())
+    }
+
+    async fn filter_bridges(&self, _owner: &str, new: &BridgeFilter) -> Result<(), SysError> {
+        *self.filter.lock().expect("memory backend lock poisoned") = new.clone();
+        Ok(())
+    }
+
+    async fn set_label_ports(&self, new: &LabelPorts) -> Result<(), SysError> {
+        *self.label_ports.lock().expect("memory backend lock poisoned") = new.clone();
         Ok(())
     }
 

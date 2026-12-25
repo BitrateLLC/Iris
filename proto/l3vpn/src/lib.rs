@@ -125,6 +125,7 @@ impl Vpn {
             ExtAttrKey::BgpClusterList,
             ExtAttrKey::BgpPeerRouterId,
             ExtAttrKey::BgpPeerAs,
+            ExtAttrKey::BgpOwnRole,
             ExtAttrKey::BgpIsEbgp,
             ExtAttrKey::BgpFromRrClient,
             ExtAttrKey::BgpLabel,

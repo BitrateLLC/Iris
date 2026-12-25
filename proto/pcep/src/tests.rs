@@ -6,6 +6,7 @@ use iris_core::{Constraints, PathQuestion, TeEnd, TeLink, TeNetwork};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+use crate::lsp::Abilities;
 use crate::packet::{
     ERROR, INCLUDE, Kind, LOAD_BALANCING, METRIC, Message, NO_PATH, Object, Open, TOGETHER,
     write_route,
@@ -13,12 +14,12 @@ use crate::packet::{
 use crate::request::{answers, ask, serve};
 use crate::session::{self, Event, Parameters};
 
-fn ip(s: &str) -> IpAddr {
+pub fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
 /// 1 - 2 - 4 costs 2, and 1 - 3 - 4 costs 4. Router 1 has the address 10.0.12.1 towards 2.
-fn network() -> Vec<Arc<TeNetwork>> {
+pub fn network() -> Vec<Arc<TeNetwork>> {
     let id = |n: u8| [9, 9, 9, n].into();
     let links = [(1, 2, 1), (2, 4, 1), (1, 3, 2), (3, 4, 2)];
     let links = links.into_iter().flat_map(|(a, b, metric)| {
@@ -40,6 +41,7 @@ fn network() -> Vec<Arc<TeNetwork>> {
         own: Some(id(9)),
         routers: (1..=4).map(|n| (id(n), IpAddr::from(id(n)))).collect(),
         links: links.collect(),
+        segments: Default::default(),
     })]
 }
 
@@ -61,7 +63,10 @@ fn send(message: &Message) -> Vec<Message> {
         assert_eq!(len + 4, bytes.len());
         Message::read(bytes[1], &bytes[4..]).unwrap()
     };
-    serve(&network(), &read(message)).iter().map(read).collect()
+    serve(&network(), &read(message), None)
+        .iter()
+        .map(read)
+        .collect()
 }
 
 fn paths(message: &Message) -> Vec<(u32, Result<Vec<String>, String>)> {
@@ -177,6 +182,7 @@ fn start(stream: tokio::io::DuplexStream, keepalive: u8, dead: u8) -> End {
         keepalive,
         dead,
         number: 1,
+        abilities: Abilities::own(true),
     };
     let parameters = Parameters {
         peer: ip("9.9.9.9"),
@@ -196,8 +202,8 @@ async fn next(end: &mut End) -> Event {
 async fn rfc5440_sessions() {
     let (a, b) = tokio::io::duplex(4096);
     let (mut a, mut b) = (start(a, 1, 4), start(b, 30, 120));
-    assert!(matches!(next(&mut a).await, Event::Up));
-    assert!(matches!(next(&mut b).await, Event::Up));
+    assert!(matches!(next(&mut a).await, Event::Up(_)));
+    assert!(matches!(next(&mut b).await, Event::Up(_)));
     // Keepalives keep it up.
     tokio::time::sleep(Duration::from_secs(500)).await;
     let message = ask(3, &question("9.9.9.4")).unwrap();
@@ -228,6 +234,7 @@ async fn rfc5440_sessions() {
         keepalive: 2,
         dead: 8,
         number: 0,
+        abilities: Abilities::default(),
     };
     for message in [
         Message::new(Kind::Open, vec![open.object()]),
@@ -237,7 +244,7 @@ async fn rfc5440_sessions() {
             .await
             .unwrap();
     }
-    assert!(matches!(next(&mut a).await, Event::Up));
+    assert!(matches!(next(&mut a).await, Event::Up(_)));
     let Event::Down(reason) = next(&mut a).await else {
         panic!("still up");
     };
@@ -249,7 +256,7 @@ fn garbage_is_no_message() {
     let bytes = ask(1, &question("9.9.9.4")).unwrap().write();
     for len in 4..bytes.len() {
         if let Some(message) = Message::read(3, &bytes[4..len]) {
-            serve(&network(), &message);
+            serve(&network(), &message, None);
         }
     }
     for at in 4..bytes.len() {
@@ -257,7 +264,7 @@ fn garbage_is_no_message() {
             let mut bytes = bytes.clone();
             bytes[at] = value;
             if let Some(message) = Message::read(3, &bytes[4..]) {
-                serve(&network(), &message);
+                serve(&network(), &message, None);
                 answers(&message);
             }
         }

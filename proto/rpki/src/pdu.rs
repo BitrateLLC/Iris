@@ -1,11 +1,12 @@
-//! RPKI-to-Router (RTR) binary PDU encoder & decoder (RFC 6810 v0 / RFC 8210 v1).
+//! RPKI-to-Router (RTR) binary PDU encoder & decoder (RFC 6810 v0, RFC 8210 v1,
+//! draft-ietf-sidrops-8210bis-32 v2).
 //!
 //! Analogous to BIRD's `proto/rpki/packets.c`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use ipnet::{Ipv4Net, Ipv6Net};
-use iris_types::{NetAddr, RoaRecord};
+use iris_types::{AspaRecord, NetAddr, RoaRecord};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -19,6 +20,7 @@ pub const PDU_END_OF_DATA: u8 = 7;
 pub const PDU_CACHE_RESET: u8 = 8;
 pub const PDU_ROUTER_KEY: u8 = 9;
 pub const PDU_ERROR_REPORT: u8 = 10;
+pub const PDU_ASPA: u8 = 11;
 
 #[derive(Debug, Error)]
 pub enum RtrError {
@@ -28,6 +30,10 @@ pub enum RtrError {
     InvalidLength(u32),
     #[error("malformed RTR PDU: {0}")]
     Malformed(String),
+    #[error("unknown RTR PDU type {0}")]
+    UnknownType(u8),
+    #[error("wrong list of providers for AS {0}")]
+    Providers(u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +85,11 @@ pub enum RtrPdu {
         asn: u32,
         spki: Vec<u8>,
     },
+    /// The providers of an AS. Without any, there is no longer a record.
+    Aspa {
+        version: u8,
+        record: AspaRecord,
+    },
     ErrorReport {
         version: u8,
         error_code: u16,
@@ -98,6 +109,7 @@ impl RtrPdu {
             | Self::EndOfData { version, .. }
             | Self::CacheReset { version }
             | Self::RouterKey { version, .. }
+            | Self::Aspa { version, .. }
             | Self::ErrorReport { version, .. } => *version,
         }
     }
@@ -224,6 +236,18 @@ pub fn encode_pdu(pdu: &RtrPdu) -> Vec<u8> {
             out.extend_from_slice(&asn.to_be_bytes());
             out.extend_from_slice(spki);
         }
+        RtrPdu::Aspa { version, record } => {
+            let total_len = (12 + 4 * record.providers.len()) as u32;
+            out.push(*version);
+            out.push(PDU_ASPA);
+            out.push(u8::from(!record.providers.is_empty()));
+            out.push(0);
+            out.extend_from_slice(&total_len.to_be_bytes());
+            out.extend_from_slice(&record.customer.to_be_bytes());
+            for provider in &record.providers {
+                out.extend_from_slice(&provider.to_be_bytes());
+            }
+        }
         RtrPdu::ErrorReport {
             version,
             error_code,
@@ -261,7 +285,7 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, Rt
     let session_or_code = u16::from_be_bytes([header[2], header[3]]);
     let total_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
 
-    if !(8..=65536).contains(&total_len) {
+    if !(8..=65535).contains(&total_len) {
         return Err(RtrError::InvalidLength(total_len));
     }
 
@@ -411,6 +435,34 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<RtrPdu, Rt
                 text: String::from_utf8_lossy(&body[text_start..text_end]).to_string(),
             })
         }
+        PDU_ASPA if version >= 2 && body.len() >= 4 && body.len() % 4 == 0 => {
+            let (numbers, _) = body.as_chunks::<4>();
+            let mut numbers = numbers.iter().map(|n| u32::from_be_bytes(*n));
+            let customer = numbers.next().unwrap_or_default();
+            let list: Vec<u32> = numbers.collect();
+            let is_right = match header[2] & 1 {
+                0 => list.is_empty(),
+                _ => {
+                    !list.is_empty()
+                        && list.is_sorted_by(|a, b| a < b)
+                        && (list[0] != 0 || list.len() == 1)
+                        && !list.contains(&customer)
+                }
+            };
+            if !is_right {
+                return Err(RtrError::Providers(customer));
+            }
+            let providers = list.into_iter().collect();
+            Ok(RtrPdu::Aspa {
+                version,
+                record: AspaRecord {
+                    customer,
+                    providers,
+                },
+            })
+        }
+        PDU_ASPA if version < 2 => Err(RtrError::UnknownType(pdu_type)),
+        5 | 12.. => Err(RtrError::UnknownType(pdu_type)),
         other => Err(RtrError::Malformed(format!(
             "unexpected RTR PDU type {other} len={total_len}"
         ))),
@@ -449,6 +501,32 @@ mod tests {
         let rk_bytes = encode_pdu(&rk);
         let mut rk_cur = std::io::Cursor::new(rk_bytes);
         assert_eq!(read_pdu(&mut rk_cur).await.unwrap(), rk);
+
+        let aspa = |customer, providers: &[u32]| RtrPdu::Aspa {
+            version: 2,
+            record: AspaRecord {
+                customer,
+                providers: providers.iter().copied().collect(),
+            },
+        };
+        for (pdu, is_right) in [
+            (aspa(1, &[2, 3]), true),
+            (aspa(1, &[0]), true),
+            (aspa(1, &[]), true),
+            (aspa(1, &[0, 2]), false),
+            (aspa(1, &[1, 2]), false),
+        ] {
+            let bytes = encode_pdu(&pdu);
+            match read_pdu(&mut &bytes[..]).await {
+                Ok(read) => assert!(is_right && read == pdu, "{pdu:?}"),
+                Err(RtrError::Providers(1)) => assert!(!is_right, "{pdu:?}"),
+                Err(error) => panic!("{error}"),
+            }
+        }
+        // The providers have to be in order.
+        let mut bytes = encode_pdu(&aspa(1, &[2, 3]));
+        bytes[15] = 9;
+        assert!(read_pdu(&mut &bytes[..]).await.is_err());
 
         // Reject invalid max_len < prefix_len
         let mut bad = encode_pdu(&pdu);

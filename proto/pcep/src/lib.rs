@@ -1,12 +1,18 @@
 //! PCEP (RFC 5440): asks another router or server for paths through the network, or computes
 //! them for others
 //!
-//! As a client, it answers the questions of RSVP for tunnels. As a server, it uses what OSPF
-//! or IS-IS know about the links.
+//! As a client, it answers the questions of RSVP for tunnels, and tells servers about tunnels
+//! and SR policies, so that they can move them (RFC 8231) and add more (RFC 8281). As a server,
+//! it uses what OSPF or IS-IS know about the links.
 
+mod client;
+mod controller;
+mod lsp;
 mod packet;
 mod request;
 mod session;
+#[cfg(test)]
+mod stateful_tests;
 #[cfg(test)]
 mod tests;
 
@@ -18,18 +24,23 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use iris_auth::TcpAuth;
 use iris_core::{
-    Identity, PathAnswer, PathRequest, ProtoCmd, Protocol, ProtocolContext, Section, Worker,
-    jitter, work,
+    Candidate, CandidateId, Identity, PathAnswer, PathRequest, PolicyKey, ProtoCmd, Protocol,
+    ProtocolContext, Section, Worker, jitter, work,
 };
 use iris_rib::ChannelConfig;
 use iris_sys::tcp;
 use iris_types::{NetAddr, ProtoClass};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Interval, MissedTickBehavior, interval};
 use tracing::{debug, info, warn};
 
+use crate::client::Client;
+use crate::controller::Controller;
+pub use crate::controller::Wanted;
+use crate::lsp::Abilities;
+pub use crate::lsp::Setup;
 use crate::packet::{Kind, Message, Open};
 use crate::session::{Event as SessionEvent, Parameters, Report};
 
@@ -41,6 +52,8 @@ const LAST_RETRY: Duration = Duration::from_secs(60);
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How many replies may come that nobody has asked for, within a minute
 const MAX_UNKNOWN: u32 = 5;
+/// How many messages a neighbor may leave unread
+const MAX_WAITING: usize = 1024;
 const MAX_SESSIONS: usize = 1000;
 
 #[derive(Debug, Clone)]
@@ -55,6 +68,12 @@ pub struct PcepConfig {
     pub clients: Vec<(NetAddr, TcpAuth)>,
     /// How often to say that we are there, in seconds
     pub keepalive: u8,
+    /// Of this router, for SR policies if there is no address
+    pub router_id: Ipv4Addr,
+    /// Whether servers can create LSPs
+    pub accept_initiated: bool,
+    /// The LSPs that clients should have
+    pub wanted: Vec<Wanted>,
 }
 
 pub struct PcepProtocol {
@@ -103,12 +122,23 @@ struct Speaker<'a> {
     next_id: u64,
     next_request: u32,
     unknown: (u32, Instant),
+    /// Our LSPs, and those of our clients
+    client: Client,
+    /// The paths of policies that servers have created
+    candidates: BTreeMap<(PolicyKey, CandidateId), Candidate>,
+    controller: Controller,
+    tunnels: watch::Receiver<()>,
+    policies: watch::Receiver<()>,
+    links: watch::Receiver<()>,
 }
 
 enum Event {
     Session(Report),
     Question(PathRequest),
     Connection(TcpStream, SocketAddr),
+    Tunnels,
+    Policies,
+    Links,
     Tick,
 }
 
@@ -175,7 +205,7 @@ impl Speaker<'_> {
 
     fn start(&mut self, peer: IpAddr, is_server: bool, stream: Option<TcpStream>) {
         self.next_id += 1;
-        let (outgoing, messages) = mpsc::channel(64);
+        let (outgoing, messages) = mpsc::channel(MAX_WAITING);
         let keepalive = self.cfg.keepalive;
         let parameters = Parameters {
             peer,
@@ -184,6 +214,8 @@ impl Speaker<'_> {
                 keepalive,
                 dead: keepalive.saturating_mul(4),
                 number: self.next_id as u8,
+                // A server does not need to know what we could do as a client.
+                abilities: Abilities::own(!is_server || self.cfg.accept_initiated),
             },
         };
         let session = Session {
@@ -243,6 +275,10 @@ impl Speaker<'_> {
             pause: FIRST_RETRY,
         });
         if session.is_up {
+            match session.is_server {
+                true => self.client.down(peer, Instant::now()),
+                false => self.controller.down(peer),
+            }
             info!(protocol = %self.cfg.name, neighbor = %peer, reason, "PCEP session closed");
             waiting.pause = FIRST_RETRY;
         } else {
@@ -264,15 +300,33 @@ impl Speaker<'_> {
         let Some(session) = self.sessions.get_mut(&peer) else {
             return;
         };
+        debug!(protocol = %self.cfg.name, neighbor = %peer, lsps = ?lsp::read(message), "received {:?}", message.kind);
         match message.kind {
             Ok(Kind::Request) if !session.is_server => {
                 let networks = self.ctx.te.networks();
-                for answer in request::serve(&networks, message) {
+                let depth = self.controller.depth(peer);
+                for answer in request::serve(&networks, message, depth) {
                     session.paths += u64::from(answer.kind == Ok(Kind::Reply));
                     if session.outgoing.try_send(answer).is_err() {
                         warn!(protocol = %self.cfg.name, neighbor = %peer, "a client does not take its answers");
                     }
                 }
+            }
+            Ok(Kind::Report) if !session.is_server => {
+                if let Err(error) = self.controller.report(peer, message) {
+                    let _ = session.outgoing.try_send(error);
+                    let _ = session.outgoing.try_send(session::cease());
+                }
+            }
+            Ok(Kind::Update | Kind::Initiate) if session.is_server => {
+                self.client.networks = self.ctx.te.networks();
+                self.client.receive(peer, message, Instant::now());
+            }
+            Ok(Kind::Error) if !session.is_server => {
+                let names = self.controller.failed(peer, message, Instant::now());
+                let (_, (kind, value)) = lsp::read_error(message);
+                warn!(protocol = %self.cfg.name, neighbor = %peer, lsps = names.join(" "),
+                    "the client reports error {kind}/{value}");
             }
             Ok(Kind::Reply | Kind::Error) => {
                 for (number, answer) in request::answers(message) {
@@ -338,8 +392,34 @@ impl Speaker<'_> {
         self.pending.insert(number, pending);
     }
 
+    /// Does what follows from any change to LSPs.
+    fn follow(&mut self) {
+        self.controller
+            .compute(&self.ctx.te.networks(), Instant::now());
+        let messages = self.client.take_messages().into_iter();
+        for (peer, message) in messages.chain(self.controller.take_messages()) {
+            debug!(protocol = %self.cfg.name, neighbor = %peer, lsps = ?lsp::read(&message), "sending {:?}", message.kind);
+            if let Some(session) = self.sessions.get(&peer)
+                && session.outgoing.try_send(message).is_err()
+            {
+                warn!(protocol = %self.cfg.name, neighbor = %peer, "does not take our messages, starting again");
+                // Nothing may be missing. The session ends without its channel.
+                self.down(peer, "too many messages");
+            }
+        }
+        let name = &self.cfg.name;
+        let orders = self.client.orders();
+        self.ctx.tunnels.order(name, orders.changed, orders.created);
+        self.ctx.policies.set_computed(name, orders.segments);
+        if orders.candidates != self.candidates {
+            self.ctx.policies.propose(name, orders.candidates.clone());
+            self.candidates = orders.candidates;
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
+        self.client.tick(now);
         self.listen();
         for index in 0..self.cfg.servers.len() {
             let server = self.cfg.servers[index].0;
@@ -365,12 +445,25 @@ impl Worker for Speaker<'_> {
             Some(request) = self.requests.recv() => Event::Question(request),
             (stream, from) = accept(&self.listeners) => Event::Connection(stream, from),
             _ = self.tick.tick() => Event::Tick,
+            Ok(()) = self.tunnels.changed() => Event::Tunnels,
+            Ok(()) = self.policies.changed() => Event::Policies,
+            Ok(()) = self.links.changed() => Event::Links,
         }
     }
 
     async fn handle(&mut self, event: Event) -> anyhow::Result<()> {
         match event {
             Event::Tick => self.tick(),
+            Event::Tunnels => {
+                let states = self.ctx.tunnels.states();
+                self.client.set_tunnels(&states, Instant::now());
+            }
+            Event::Policies => {
+                let entries = self.ctx.policies.list();
+                self.client.set_policies(&entries, Instant::now());
+            }
+            // The paths are looked at below.
+            Event::Links => {}
             Event::Question(request) => self.ask(request),
             Event::Connection(stream, from) => self.accept(stream, from.ip()),
             Event::Session((peer, id, event)) => {
@@ -379,8 +472,12 @@ impl Worker for Speaker<'_> {
                     return Ok(());
                 };
                 match event {
-                    SessionEvent::Up => {
+                    SessionEvent::Up(abilities) => {
                         session.is_up = true;
+                        match session.is_server {
+                            true => self.client.up(peer, abilities, Instant::now()),
+                            false => self.controller.up(peer, abilities),
+                        }
                         info!(protocol = %self.cfg.name, neighbor = %peer, "PCEP session is up");
                     }
                     SessionEvent::Message(message) => self.message(peer, &message),
@@ -388,6 +485,7 @@ impl Worker for Speaker<'_> {
                 }
             }
         }
+        self.follow();
         Ok(())
     }
 
@@ -420,7 +518,20 @@ impl Worker for Speaker<'_> {
             ]
         });
         let header = ["Neighbor", "Role", "State", "Answers"];
-        vec![Section::new("Sessions", &header, sessions)]
+        let lsps = [self.client.rows(), self.controller.rows()].concat();
+        let columns = [
+            "Begins at",
+            "Number",
+            "Name",
+            "To",
+            "Path",
+            "State",
+            "Server",
+        ];
+        vec![
+            Section::new("Sessions", &header, sessions),
+            Section::new("LSPs", &columns, lsps),
+        ]
     }
 
     async fn stop(&mut self) {
@@ -472,7 +583,19 @@ impl Protocol for PcepProtocol {
             class: ProtoClass::Pcep,
             table: cfg.table.clone(),
         };
+        let mut tunnels = ctx.tunnels.subscribe();
+        let mut policies = ctx.policies.subscribe_entries();
+        tunnels.mark_changed();
+        policies.mark_changed();
+        let servers = cfg.servers.iter().map(|(ip, _)| *ip).collect();
+        let own = cfg.address.unwrap_or(cfg.router_id.into());
         let mut speaker = Speaker {
+            client: Client::new(servers, own, cfg.accept_initiated),
+            candidates: BTreeMap::new(),
+            controller: Controller::new(cfg.wanted.clone()),
+            tunnels,
+            policies,
+            links: ctx.te.subscribe(),
             is_listening: cfg.clients.is_empty(),
             requests,
             listeners: Vec::new(),
