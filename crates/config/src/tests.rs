@@ -131,7 +131,7 @@ fn every_option_survives_being_written_out_and_read_back() {
     assert_eq!(cfg.protocols.len(), 28);
     let text = emit::emit(&cfg);
     let again = IrisConfig::from_text(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-    assert_eq!(convert::differences(&cfg, &again), [""; 0], "{text}");
+    assert_eq!(changed(&cfg, &again), [""; 0], "{text}");
 
     let ProtocolConfig::Bgp(up) = &cfg.protocols[4] else {
         panic!("expected bgp")
@@ -353,7 +353,6 @@ bgp b { local as 1; neighbor fe80::1%b as 1; ipv6; }"
             "expected `key <id> \"password\"`",
         ),
         ("static s {\nipv4;".into(), 2, "never closed"),
-        ("protocol static { ipv4; }".into(), 2, "irisd convert"),
     ] {
         let e = IrisConfig::from_text(&format!("router-id 10.0.0.1;\n{text}")).expect_err(&text);
         let msg = e.to_string();
@@ -403,268 +402,6 @@ fn templates_defines_and_includes_combine() {
     );
 }
 
-fn try_convert(name: &str, text: &str) -> Result<Conversion, ConfigError> {
-    let path = std::env::temp_dir().join(format!("iris-{name}-{}.conf", std::process::id()));
-    std::fs::write(&path, text).unwrap();
-    let result = convert_bird_file(&path);
-    std::fs::remove_file(&path).unwrap();
-    result
-}
-
-/// What was not converted, as `line text`.
-fn lossy(c: &Conversion) -> Vec<String> {
-    let lossy = c.notes.iter().filter(|n| n.lossy);
-    lossy
-        .map(|n| format!("{} {}", n.at.rsplit(':').next().unwrap(), n.text))
-        .collect()
-}
-
-/// Options that are not written must do what they do in BIRD, not take Iris's own defaults.
-#[test]
-fn converting_keeps_bird_defaults() {
-    let out = try_convert(
-        "defaults",
-        r#"router id 10.0.0.1;
-ipv4 table cust;
-define limit = 24;
-roa4 table r4;
-roa6 table r6;
-roa4 table fixed;
-function valid(int limit) { return net.len <= limit && roa_check(r4, net, bgp_path.last) = ROA_VALID; }
-filter checked { if valid(limit) then accept; reject; }
-protocol pipe p { table master4; peer table cust; }
-protocol kernel k { ipv4 { import none; export filter checked; }; }
-protocol rpki r { roa4 { table r4; }; remote "rpki.example.net" port 3323; expire keep 1000; }
-protocol rpki s { remote 2001:db8::9; min version 1; ignore max length; roa4 { table r4; };
-    transport ssh { bird private key "/k"; remote public key "/h"; user "u"; }; }
-protocol static f { roa4 { table fixed; }; route 10.0.0.0/8 max 24 as 5; }
-protocol bfd b { neighbor 10.0.0.2; }
-template bgp t { local as 1; ipv4 { import limit 10; }; } # last { comment
-protocol bgp ebgp from t {
-    neighbor 10.0.0.2 as 2;
-    ipv4 { import limit off; import filter checked; export where net ~ [ 10.0.0.0/8 ] # why
-    ; };
-}
-protocol bgp ibgp from t { neighbor 10.0.0.3 as 1; ipv4 { table cust; import limit 20 action block; }; }
-protocol bgp direct_ibgp from t { neighbor 10.0.0.4 as 1; direct; ipv4 { import limit 10 action warn; }; graceful restart; # end
-}
-protocol bgp ll1 { local as 1; neighbor fe80::1%wg1 as 2; ipv4 { import all; export all; }; }
-protocol bgp ll2 { local as 1; neighbor fe80::1 as 2; interface "wg2"; ipv4 { import all; export all; }; }
-protocol ospf o {
-    area 7 {
-        nssa; networks { 10.1.0.0/16 hidden; }; default cost 5; translator on;
-        interface "eth0", "wg*" { password "x"; dead count 3; type ptp; };
-    };
-    area 0 { interface "eth*" { stub; }; stubnet 10.2.0.0/16 { cost 3; }; };
-    area 8 { interface "eth8"; virtual link 10.0.0.9 { hello 5; authentication simple; password "x"; }; };
-}
-protocol ospf v3 o6 { ipv6 { export none; }; area 0 { interface "eth0" instance 3; }; }
-"#,
-    )
-    .unwrap();
-    let cfg = IrisConfig::from_text(&out.text).unwrap_or_else(|e| panic!("{e}\n{}", out.text));
-    let notes = lossy(&out);
-    assert!(notes.is_empty(), "{notes:?}");
-    assert!(
-        cfg.functions[0].contains("(int limit)") && cfg.filters["checked"].script.contains("(24)")
-    );
-
-    let mut bgp = Vec::new();
-    let mut rpki = Vec::new();
-    for p in &cfg.protocols {
-        match p {
-            ProtocolConfig::Pipe(p) => assert_eq!(p.export_filter.as_deref(), Some("all")),
-            ProtocolConfig::Kernel(k) => assert_eq!(k.scan_time_secs, 60),
-            ProtocolConfig::Rpki(r) => {
-                rpki.push(format!(
-                    "{:?} {:?} {:?}",
-                    r.server, r.roa_tables, r.static_roas
-                ));
-                assert_eq!((r.refresh.secs, r.retry.secs), (3600, 600));
-                assert_eq!(r.expire.keep, r.expire.secs == 1000);
-                assert_eq!(
-                    (r.ssh.is_some(), r.ignore_max_length),
-                    (r.name == "s", r.name == "s")
-                );
-            }
-            ProtocolConfig::Bfd(b) => {
-                let n = &b.neighbors[0];
-                let t = n.timers;
-                assert_eq!((t.min_tx_ms, t.min_rx_ms, t.multiplier), (100, 10, 5));
-            }
-            ProtocolConfig::Ospf(o) => {
-                let nssa = o.areas.iter().find(|a| a.kind == OspfAreaKind::Nssa);
-                if o.version == 3 {
-                    assert_eq!(o.areas[0].interfaces[0].instance, 3);
-                } else if let Some(area) = nssa {
-                    assert!(!area.summary && area.always_translate && area.ranges[0].hide);
-                    assert_eq!(area.default_cost, Some(5));
-                    let [eth0, wg] = area.interfaces.as_slice() else {
-                        panic!("{area:?}")
-                    };
-                    assert_eq!((eth0.dead_interval_secs, &*wg.name), (30, "wg*"));
-                    assert!(
-                        eth0.network_type == Some(OspfNetworkType::PointToPoint)
-                            && eth0.auth == OspfAuth::None
-                    );
-                    let backbone = &o.areas[1];
-                    assert!(backbone.interfaces[0].passive && backbone.networks[0].1 == 3);
-                }
-            }
-            ProtocolConfig::Bgp(b) => bgp.push(b),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-    let expected = [
-        r#"Some(("rpki.example.net", 3323)) ["r4"] []"#,
-        r#"Some(("2001:db8::9", 22)) ["r4"] []"#,
-        r#"None ["fixed"] [StaticRoaEntryConfig { prefix: "10.0.0.0/8", max_len: 24, asn: 5 }]"#,
-        r#"None ["r6"] []"#,
-    ];
-    assert_eq!(rpki, expected);
-    let [ebgp, ibgp, direct, ll1, ll2] = bgp[..] else {
-        panic!("expected five bgp")
-    };
-    assert_eq!(ebgp.hold_time, 240);
-    assert_eq!(ebgp.graceful_restart, GracefulRestart::Aware);
-    assert!(ebgp.import_limit.is_none() && ebgp.rpki_reload);
-    assert!(ebgp.igp_table.is_none() && ebgp.multihop.is_none());
-    assert!(ibgp.import_limit.is_some() && !ibgp.rpki_reload);
-    assert_eq!(ibgp.multihop, Some(64));
-    assert!(direct.multihop.is_none());
-    assert_eq!(direct.graceful_restart, GracefulRestart::On);
-    assert_eq!(ll1.peer_interface.as_deref(), Some("wg1"));
-    assert_eq!(ll2.peer_interface.as_deref(), Some("wg2"));
-}
-
-#[test]
-fn refuses_to_convert_a_file_with_unbalanced_braces() {
-    for (text, want) in [
-        ("router id 1.1.1.1;\n}", ":2: unexpected `}`"),
-        (
-            "router id 1.1.1.1;\nprotocol device {\n",
-            ":2: `{` is never closed",
-        ),
-        (
-            "router id 1.1.1.1;\nlog \"x;\n",
-            ":2: string is never closed",
-        ),
-    ] {
-        let e = try_convert("unbalanced", text).unwrap_err().to_string();
-        assert!(e.contains(want), "{text}\ngave: {e}");
-    }
-    // Braces that balance overall can still leave a statement at a `}`.
-    let c = try_convert(
-        "misplaced",
-        "router id 1.1.1.1;
-protocol static s { ipv4 { import where net.len > 8 }; route 10.0.0.0/8 blackhole; }",
-    )
-    .unwrap();
-    assert!(lossy(&c)[0].contains("missing ';'"), "{:?}", c.notes);
-    assert!(c.text.contains("route 10.0.0.0/8"), "{}", c.text);
-}
-
-#[test]
-fn converts_bird_and_lists_what_it_cannot() {
-    let convert = |name: &str, text: &str| try_convert(name, text).unwrap();
-
-    let clean = convert(
-        "clean",
-        r#"router id 10.0.0.1;
-define MY_AS = 65001;
-filter f {
-    # don't break define expansion
-    if bgp_path.last = MY_AS then reject;
-    accept;
-}
-protocol device { }
-template bgp t { vrf "blue"; local as MY_AS; ipv4 { next hop self; import keep filtered; }; }
-protocol bgp up from t {
-    neighbor 10.0.0.2 as 65002;
-    authentication md5; password "s3cret";
-    enable extended messages; confederation 65000; prefer older; long lived stale time 60;
-    ipv4 { aigp originate; import filter f; export where source = RTS_STATIC; };
-    ipv6 { import all; export none; };
-}
-protocol direct { ipv4; ipv6; }
-protocol static s { ipv6; route 2001:db8::/32 via fe80::1 % eth0; }
-"#,
-    );
-    assert_eq!(lossy(&clean), [""; 0]);
-    let cfg = IrisConfig::from_text(&clean.text).unwrap();
-    assert_eq!(cfg.protocols.len(), 4);
-    let ProtocolConfig::Bgp(up) = &cfg.protocols[0] else {
-        panic!("expected bgp")
-    };
-    assert!(up.next_hop_self == NextHopScope::Always && up.keep_filtered);
-    assert_eq!(up.secondary_next_hop_self, Some(NextHopScope::Never));
-    assert_eq!(up.tcp_auth, TcpAuth::Md5("s3cret".into()));
-    assert!(up.extended_messages && up.prefer_older);
-    assert_eq!(up.confederation, Some(65000));
-    assert_eq!(up.vrf, Vrf::Named("blue".into()));
-    assert_eq!(up.aigp, Some(AigpMode::Originate));
-    assert_eq!(up.long_lived_gr, GracefulRestart::Aware);
-    assert_eq!(up.long_lived_gr_time, 60);
-    assert!(cfg.filters["f"].script.contains("65001"));
-
-    let partial = convert(
-        "partial",
-        r#"router id 10.0.0.1;
-protocol bgp up {
-    local as 1; neighbor 10.0.0.2 as 1;
-    authentication ao; keys {
-        key { id 1; secret "old"; deprecated; };
-        key { send id 2; recv id 3; algorithm cmac aes128; secret "new"; };
-    };
-    ipv4 {
-        import all; import limit 5 action restart; receive limit 7; export limit 9 action block;
-        next hop self ebgp;
-    };
-}
-protocol static s { ipv4;
-    route 10.1.0.0/16 blackhole { bgp_med = 5; };
-    route 10.2.0.0/16 blackhole;
-}
-protocol rip r { ipv4; }
-filter broken {
-    nonsense;
-}"#,
-    );
-    let notes = lossy(&partial);
-    for want in ["14 this route", "17 uns"] {
-        assert!(
-            notes.iter().any(|n| n.starts_with(want)),
-            "no {want:?} in {notes:?}"
-        );
-    }
-    for want in [
-        "route 10.2.0.0/16",
-        "import-limit 5 action restart;",
-        "receive-limit 7 action disable;",
-        "export-limit 9;",
-        "next-hop-self ebgp;",
-    ] {
-        assert!(partial.text.contains(want), "{want}\n{}", partial.text);
-    }
-    let first = partial
-        .text
-        .find("tcp-ao aes-128-cmac key 2 \"new\" receive-id 3;");
-    assert!(first.unwrap() < partial.text.find("tcp-ao hmac-sha1 key 1").unwrap());
-    // The last note points at a line of the output.
-    let at = partial
-        .notes
-        .last()
-        .unwrap()
-        .at
-        .strip_prefix("output line ")
-        .unwrap();
-    let line: usize = at.parse().unwrap();
-    assert_eq!(
-        partial.text.lines().nth(line - 1).unwrap().trim(),
-        "nonsense;"
-    );
-}
-
 #[test]
 fn differences_are_shown_like_a_file() {
     let config = |hold: &str, rest: &str| {
@@ -705,64 +442,6 @@ bgp a {{ local as 1; neighbor 10.0.0.2 as 2; hold-time {hold}; password "secret 
 + }
 "#;
     assert_eq!(differences(&old, &new), expected);
-}
-
-#[test]
-fn converts_bird_expressions_and_the_smaller_protocols() {
-    let dir = std::env::temp_dir().join(format!("iris-convert-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("bird.conf");
-    let text = r#"
-router id 10.0.0.1;
-define A = 1 + 2;
-define B = A * 2;
-define PEER = 10.0.0.2;
-define LAN = "eth*";
-define FAST = 4242420000 + B;
-filter f { if bgp_local_pref = B && net.len * 2 < 40 then accept; reject; }
-protocol bfd { interface "*" { min rx interval 200 ms; }; multihop { interval 1 s; multiplier A; }; }
-protocol bgp one { local as FAST; neighbor PEER internal; hold time (B * 10);
-  bfd { min tx interval 500 ms; }; ipv4 { import filter f; export none; }; }
-protocol bgp two { local as 1; neighbor 10.0.0.3 external; multihop A; bfd on;
-  ipv6 { import all; export none; }; }
-protocol babel { interface LAN, "wg0" { type tunnel; hello interval 2 s; rxcost (B * 50); rtt cost 50; rtt max 1 s;
-    authentication mac; password "x" { algorithm blake2s128; }; };
-  interface "tun1" { hello interval 2 s; authentication mac; password "x" { algorithm blake2s128; }; };
-  ipv4 { import all; export all; }; ipv6 { import all; }; }
-protocol mrt { table "master*"; filename "/tmp/%N"; period (60 * 5); }
-protocol bmp m { station address ip 10.0.0.9 port 1790; monitoring rib in pre_policy; }
-protocol aggregator { table master4; }
-protocol radv { interface "lan*" { max ra interval 60; managed; prefix ::/0 { preferred lifetime 600; }; };
-  rdnss { ns 2001:db8::53; lifetime 90; }; dnssl "example.org"; prefix 2001:db8:1::/64 { autonomous off; }; }
-"#;
-    std::fs::write(&path, text).unwrap();
-    let out = convert_bird_file(&path).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-    let lossy: Vec<_> = out.notes.iter().filter(|n| n.lossy).collect();
-    assert_eq!(lossy.len(), 1, "{lossy:?}");
-    for wanted in [
-        "if bgp_local_pref = 6 && net.len * 2 < 40",
-        "local as 4242420006;",
-        "neighbor 10.0.0.2 as 4242420006;",
-        "neighbor 10.0.0.3 external;",
-        "hold-time 60;",
-        "min-tx 500ms;\n        min-rx 1000ms;",
-        "min-tx 1000ms;\n        min-rx 1000ms;",
-        "interface eth* {\n        rx-cost 300;",
-        "interface wg0 {\n        rx-cost 300;\n        delay-cost 50 min 10ms max 1000ms;",
-        "interface tun1;",
-        "hello-interval 2;\n    update-interval 8;\n    authentication blake2s128 \"x\";",
-        "mrt mrt1 {\n    table master4;",
-        "mrt mrt1_master6 {\n    table master6;",
-        "collector 10.0.0.9 port 1790;",
-        "adj-rib-in;",
-        "bmp m_master6 {",
-        "interface lan* {\n        max-interval 60;\n        managed;\n        valid-lifetime 86400s;\n        preferred-lifetime 600s;",
-        "prefix 2001:db8:1::/64 {\n            preferred-lifetime 14400;\n            autonomous off;",
-        "dns-server 2001:db8::53;\n        dns-search example.org;\n        dns-lifetime 90;",
-    ] {
-        assert!(out.text.contains(wanted), "no `{wanted}` in:\n{}", out.text);
-    }
 }
 
 #[test]
@@ -1167,4 +846,45 @@ fn vpns_have_targets_and_belong_to_a_vrf() {
         assert!(text.contains(line), "{text}");
     }
     assert_eq!(IrisConfig::from_text(&text).unwrap().to_text(), text);
+}
+
+/// Names what `loaded` does differently from `wanted`.
+fn changed(wanted: &IrisConfig, loaded: &IrisConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    let globals = |c: &IrisConfig| {
+        let mut tables: Vec<String> = c.tables.iter().map(|t| format!("{t:?}")).collect();
+        tables.sort();
+        let functions: Vec<String> = c.functions.iter().map(|f| words(f)).collect();
+        format!(
+            "{} {} {:?} {:?} {tables:?} {functions:?}",
+            c.router_id, c.control_socket, c.mpls, c.srv6
+        )
+    };
+    if globals(wanted) != globals(loaded) {
+        out.push("a global setting".to_string());
+    }
+    if wanted.protocols.len() != loaded.protocols.len() {
+        out.push("the list of protocols".to_string());
+    }
+    for (a, b) in wanted.protocols.iter().zip(&loaded.protocols) {
+        if with_scripts(wanted, a) != with_scripts(loaded, b) {
+            out.push(format!("'{}'", a.name()));
+        }
+    }
+    out
+}
+
+/// A protocol with its filters written out, since inline filters are named differently.
+fn with_scripts(cfg: &IrisConfig, protocol: &ProtocolConfig) -> String {
+    let mut protocol = protocol.clone();
+    for filter in protocol.filter_refs_mut() {
+        if let Some(f) = filter.as_ref().and_then(|name| cfg.filters.get(name)) {
+            *filter = Some(words(&f.script));
+        }
+    }
+    format!("{protocol:?}")
+}
+
+fn words(script: &str) -> String {
+    script.split_whitespace().collect::<Vec<_>>().join(" ")
 }

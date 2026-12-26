@@ -1,4 +1,4 @@
-//! Operating system kernel abstraction layer (analogous to BIRD's `sysdep/`).
+//! Operating system kernel abstraction layer.
 //!
 //! Primary target is Linux via Netlink (`netlink` module). Also includes an in-memory
 //! backend (`memory` module) for dry-run mode and automated testing.
@@ -44,12 +44,13 @@ use thiserror::Error;
 use bridge::{BridgeFilter, Ethernet, FdbEntry, LabelPorts, MdbEntry, NeighborEntry};
 
 /// Custom Linux `rtm_protocol` value assigned to routes installed by Iris.
-/// Distinct from `RTPROT_BIRD` (12) and FRR's protocol range (186..=197, including `bgp`=186
-/// and `pbr`=195) so Iris never collides with or purges routes owned by FRR/BIRD/kernel (KRT-3 / REV-8).
+/// Distinct from the values that `linux/rtnetlink.h` assigns to others and from FRR's range
+/// (186..=197, including `bgp`=186 and `pbr`=195), so Iris never collides with or purges routes
+/// owned by the kernel or another routing daemon (KRT-3 / REV-8).
 pub const RTPROT_IRIS: u8 = 199;
 
-/// Default Linux route metric (`RTA_PRIORITY`) for Iris-installed routes, matching BIRD2's
-/// default kernel metric of 32 so Iris routes coexist safely alongside `proto kernel` (metric 0)
+/// Default Linux route metric (`RTA_PRIORITY`) for Iris-installed routes. It is not 0, so
+/// that Iris routes coexist safely alongside `proto kernel` (metric 0)
 /// connected subnet routes (P0-1 / KRT-6).
 pub const KRT_DEFAULT_METRIC: u32 = 32;
 

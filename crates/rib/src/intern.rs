@@ -1,4 +1,4 @@
-//! Route attribute interning pool (analogous to BIRD's `rta_lookup` cache).
+//! Route attribute interning pool.
 //!
 //! Ensures that millions of routes sharing the same attributes (e.g. identical BGP
 //! AS_PATH + NextHop + Communities) point to a single `Arc<RouteAttrs>` allocation.
@@ -97,7 +97,7 @@ impl AttrInterner {
         attrs
     }
 
-    /// Reclaim dead weak entries (analogous to BIRD's periodic table GC).
+    /// Reclaim dead weak entries.
     pub fn prune_dead(&self) -> usize {
         let mut pool = self.pool.lock().expect("attr interner lock poisoned");
         let mut removed = 0usize;

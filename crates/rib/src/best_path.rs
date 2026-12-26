@@ -1,4 +1,4 @@
-//! Best-path comparison & ECMP merging rules (analogous to BIRD's `rte_better` / `bgp_rte_better` / `rte_mergable`).
+//! Best-path comparison & ECMP merging rules.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -34,16 +34,16 @@ fn compare_best_path_ordered(
         _ => {}
     }
 
-    // Note (RIB-1 / BIRD2): The `stale` flag is strictly a refresh/GR sweep marker and MUST NOT
+    // Note (RIB-1): The `stale` flag is strictly a refresh/GR sweep marker and MUST NOT
     // override `preference` or alter best-path selection during periodic scans or Graceful Restart.
 
-    // 2. Higher preference wins (BIRD convention: Direct=240 > Static=200 > OSPF=150 > BGP=100)
+    // 2. Higher preference wins (Direct=240 > Static=200 > OSPF=150 > BGP=100)
     match b.attrs.preference.cmp(&a.attrs.preference) {
         Ordering::Equal => {}
         ord => return ord,
     }
 
-    // 4. Resolvable next-hop beats unreachable at the same preference (BIRD `rte_resolvable`)
+    // 4. Resolvable next-hop beats unreachable at the same preference
     match (a.attrs.is_reachable(), b.attrs.is_reachable()) {
         (true, false) => return Ordering::Less,
         (false, true) => return Ordering::Greater,
@@ -193,7 +193,7 @@ pub fn compare_best_path(a: &RouteEntry, b: &RouteEntry) -> Ordering {
     compare_best_path_ordered(a, b, false, prefer_older)
 }
 
-/// Sorts all routes for a single prefix using BIRD `bgp_rte_recalculate` deterministic MED semantics
+/// Sorts all routes for a single prefix using deterministic MED semantics
 /// while guaranteeing a mathematically strict total order (zero `slice::sort_by` non-transitivity
 /// panics regardless of input permutation).
 ///
@@ -316,7 +316,7 @@ pub fn sort_prefix_routes<T>(list: &mut [T], entry_of: impl Fn(&T) -> &RouteEntr
 }
 
 /// Returns true if `a` and `b` are equal-cost valid unicast paths from the SAME protocol class
-/// eligible for ECMP merging (`RA_MERGED`, matching BIRD's `rte_mergable`).
+/// eligible for ECMP merging (`RA_MERGED`).
 pub fn is_ecmp_equal(a: &RouteEntry, b: &RouteEntry) -> bool {
     if !a.is_valid() || !b.is_valid() {
         return false;
@@ -324,7 +324,7 @@ pub fn is_ecmp_equal(a: &RouteEntry, b: &RouteEntry) -> bool {
     if a.flags.stale != b.flags.stale {
         return false;
     }
-    // BIRD `rte_mergable`: never merge routes from different routing protocols (e.g. Static + BGP)
+    // Never merge routes from different routing protocols (e.g. Static + BGP)
     if a.attrs.source != b.attrs.source {
         return false;
     }

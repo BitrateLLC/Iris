@@ -1,7 +1,5 @@
-//! Configuration loader, schema, validation, and protocol fingerprinting (analogous to BIRD's `conf/`).
+//! Configuration loader, schema, validation, and protocol fingerprinting.
 
-mod bird_conf;
-mod convert;
 mod diff;
 mod emit;
 mod include;
@@ -9,7 +7,6 @@ pub mod more;
 mod native;
 mod syntax;
 
-pub use convert::{Conversion, Note, convert_bird_file};
 pub use diff::differences;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -46,8 +43,6 @@ pub enum ConfigError {
         line: usize,
         msg: String,
     },
-    #[error("{0}")]
-    BirdConfParse(String),
     #[error("{0}")]
     Validation(String),
     /// A validation error in one protocol; the parser uses the name to point at its line.
@@ -102,7 +97,7 @@ pub struct TableConfig {
 
 #[derive(Debug, Clone)]
 pub struct FilterConfig {
-    /// Filter DSL source. A route that reaches the end without `accept` is rejected, as in BIRD.
+    /// Filter DSL source. A route that reaches the end without `accept` is rejected.
     pub script: String,
 }
 
@@ -128,6 +123,52 @@ pub enum ProtocolConfig {
 }
 
 impl ProtocolConfig {
+    /// The word that its block begins with
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Static(_) => "static",
+            Self::Direct(_) => "direct",
+            Self::Pipe(_) => "pipe",
+            Self::Bgp(_) => "bgp",
+            Self::Ospf(_) => "ospf",
+            Self::Bfd(_) => "bfd",
+            Self::Rpki(_) => "rpki",
+            Self::Mrt(_) => "mrt",
+            Self::Bmp(_) => "bmp",
+            Self::Aggregator(_) => "aggregate",
+            Self::Babel(_) => "babel",
+            Self::Vrrp(_) => "vrrp",
+            Self::Radv(_) => "radv",
+            Self::Ldp(_) => "ldp",
+            Self::Flowspec(_) => "flowspec",
+            Self::More(c) => c.kind.name(),
+            Self::Kernel(_) => "kernel",
+        }
+    }
+
+    /// Whether it asks for BFD sessions with its neighbors.
+    pub fn uses_bfd(&self) -> bool {
+        match self {
+            Self::Bgp(c) => c.bfd.is_some(),
+            Self::Ospf(c) => {
+                let links = |a: &OspfAreaConfig| {
+                    let virtual_links = a.virtual_links.iter().map(|(_, i)| i);
+                    a.interfaces
+                        .iter()
+                        .chain(virtual_links)
+                        .any(|i| i.bfd.is_some())
+                };
+                c.areas.iter().any(links)
+            }
+            Self::More(c) => match &c.kind {
+                more::MoreKind::Isis(c) => c.interfaces.iter().any(|i| i.bfd.is_some()),
+                more::MoreKind::Rift(c) => c.interfaces.iter().any(|i| i.bfd.is_some()),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Static(c) => &c.name,
@@ -314,7 +355,7 @@ impl StaticRouteConfig {
         let prefix = NetAddr::from_str(&self.prefix).map_err(|e| {
             ConfigError::Validation(format!("invalid static prefix '{}': {e}", self.prefix))
         })?;
-        // CFG-15: Reject non-zero host bits (e.g. `10.0.0.1/24`), matching BIRD2
+        // CFG-15: Reject non-zero host bits (e.g. `10.0.0.1/24`)
         let has_host_bits = if let Ok(v4) = Ipv4Net::from_str(&self.prefix) {
             v4.addr() != v4.network()
         } else if let Ok(v6) = Ipv6Net::from_str(&self.prefix) {
@@ -413,11 +454,11 @@ pub struct BgpProtoConfig {
     pub hold_time: u16,
     pub preference: u16,
     pub next_hop_self: NextHopScope,
-    /// Keep original NEXT_HOP on export (BIRD2 `next hop keep`).
+    /// Keep original NEXT_HOP on export.
     pub next_hop_keep: NextHopScope,
-    /// Route Server client mode (BIRD2 `rs client`, implies `next_hop_keep`, no own AS prepend).
+    /// Route Server client mode (implies `next_hop_keep`, no own AS prepend).
     pub rs_client: bool,
-    /// Enforce first AS in eBGP AS_PATH matches peer AS (BIRD2 `enforce first as`, default false — BGP-1).
+    /// Enforce first AS in eBGP AS_PATH matches peer AS (default false — BGP-1).
     pub enforce_first_as: bool,
     pub igp_table: Option<String>,
     pub rr_client: bool,
@@ -474,7 +515,7 @@ pub struct BgpProtoConfig {
     pub send_hold_time: Option<u16>,
     /// RFC 8326 Graceful Shutdown: tag exported routes with `(65535, 0)`.
     pub graceful_shutdown: bool,
-    /// Opt-in automatic `LOCAL_PREF = 0` on ingress when `(65535, 0)` is received (default false, matching BIRD2 — BGP-18).
+    /// Opt-in automatic `LOCAL_PREF = 0` on ingress when `(65535, 0)` is received (default false — BGP-18).
     pub graceful_shutdown_auto_lp: bool,
     /// Optional CIDR range for dynamic passive BGP peering (`neighbor range <prefix>`).
     pub peer_range: Option<String>,
@@ -514,7 +555,7 @@ pub struct BgpProtoConfig {
 }
 
 impl BgpProtoConfig {
-    /// Address to accept inbound sessions on. Like BIRD, defaults to the wildcard address of the
+    /// Address to accept inbound sessions on. Defaults to the wildcard address of the
     /// peer's family on port 179, so two speakers with plain configs can reach each other.
     pub fn effective_listen_addr(&self) -> SocketAddr {
         self.listen_addr.unwrap_or_else(|| {
@@ -850,7 +891,7 @@ pub struct AggregatorProtoConfig {
 
 /// `TCP_MD5SIG_MAXKEYLEN` of Linux.
 const MAX_TCP_PASSWORD: usize = 80;
-/// Default of `long-lived-stale-time` in seconds, the same as in BIRD.
+/// Default of `long-lived-stale-time` in seconds
 const LONG_LIVED_STALE_TIME: u32 = 3600;
 
 /// So that an advertisement fits into one packet.
@@ -973,7 +1014,7 @@ pub struct KernelProtoConfig {
     pub vrf: Vrf,
     pub kernel_table: u32,
     pub preference: u16,
-    /// Fixed Linux route metric (`RTA_PRIORITY`), defaulting to 32 like BIRD2 (P0-1 / KRT-6).
+    /// Fixed Linux route metric (`RTA_PRIORITY`), defaulting to 32 (P0-1 / KRT-6).
     pub metric: u32,
     /// Periodic kernel table scan interval in seconds (`scan time`).
     pub scan_time_secs: u64,
@@ -1209,7 +1250,7 @@ impl IrisConfig {
                         bgp.name
                     )));
                 }
-                // P0-2 / BIRD2 `proto/bgp/bgp.c:3002,3009`: eBGP requires explicit import & export policies
+                // P0-2: eBGP requires explicit import & export policies
                 // A range without a peer AS takes peers from any AS, so it is not iBGP either.
                 // Confederation members are one network, too.
                 let is_ebgp = bgp.local_as != bgp.peer_as && !bgp.confederation_member;
@@ -1782,7 +1823,7 @@ impl IrisConfig {
             .map_err(|e| ConfigError::Validation(format!("filter '{name}': {e}")))
     }
 
-    /// Compiles an import filter (defaults to `AcceptAllFilter` when unspecified, matching BIRD2).
+    /// Compiles an import filter (defaults to `AcceptAllFilter` when unspecified).
     pub fn build_filter(
         &self,
         name: Option<&str>,
@@ -1791,7 +1832,7 @@ impl IrisConfig {
         self.build_filter_with_default(name, roa_table, true)
     }
 
-    /// Compiles an export filter (defaults to `RejectAllFilter` when unspecified, matching BIRD2 — P0-2).
+    /// Compiles an export filter (defaults to `RejectAllFilter` when unspecified — P0-2).
     pub fn build_export_filter(
         &self,
         name: Option<&str>,

@@ -1,6 +1,4 @@
 //! BGP-4 Finite State Machine, iBGP Split-Horizon, RR, Graceful Restart, BFD, RPKI & Reactive IGP NHU.
-//!
-//! Analogous to BIRD's `proto/bgp/bgp.c` and `proto/bgp/attrs.c`.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -119,11 +117,11 @@ pub struct BgpPeerConfig {
     pub hold_time: u16,
     pub preference: u16,
     pub next_hop_self: NextHopScope,
-    /// Keep original NEXT_HOP on export (BIRD2 `next hop keep`).
+    /// Keep original NEXT_HOP on export.
     pub next_hop_keep: NextHopScope,
-    /// Route Server client mode (BIRD2 `rs client`: no own AS prepend, preserve NEXT_HOP).
+    /// Route Server client mode (no own AS prepend, preserve NEXT_HOP).
     pub rs_client: bool,
-    /// Enforce leftmost AS in eBGP AS_PATH matches peer_as (BIRD2 default = false, BGP-1).
+    /// Enforce leftmost AS in eBGP AS_PATH matches peer_as (default false, BGP-1).
     pub enforce_first_as: bool,
     pub igp_table: Option<String>,
     pub rr_client: bool,
@@ -172,7 +170,7 @@ pub struct BgpPeerConfig {
     pub prefer_older: bool,
     /// RFC 9234 BGP Role (Provider, Customer, Peer, RsServer, RsClient) enforcing OTC leak prevention.
     pub local_role: Option<BgpRole>,
-    /// Maximum allowed occurrences of `local_as` in received `AS_PATH` (BIRD `allow local as`).
+    /// Maximum allowed occurrences of `local_as` in received `AS_PATH`.
     pub allow_local_as: u8,
     /// RFC 9774: accept and send paths with AS_SETs all the same.
     pub allow_as_sets: bool,
@@ -2020,7 +2018,7 @@ impl BgpProtocol {
         };
         attrs.extend(aigp.map(PathAttribute::Aigp));
 
-        // BGP-8 / REV-29 / BIRD2 `attrs.c:2020`: On regular eBGP (neither iBGP nor RS client),
+        // BGP-8 / REV-29: On regular eBGP (neither iBGP nor RS client),
         // ONLY send MED if it was freshly set in the EXPORT filter (`BgpMedExplicit == true`)!
         // MED learned from peers or set in import filters / on static routes is stripped on eBGP.
         if let Some(ExtAttrValue::U32(med)) = route.attrs.ext_attrs.get(&ExtAttrKey::BgpMed) {
@@ -2440,7 +2438,7 @@ impl BgpProtocol {
 
     /// The table that resolves next hops of `nh_family` for routes of `pfx_family`, or `None` if
     /// they are not resolved recursively. The families differ with RFC 8950 (IPv4 routes via
-    /// IPv6); the order is that of BIRD's `bgp_default_igp_table`.
+    /// IPv6).
     fn igp_table_for(&self, pfx_family: AddrFamily, nh_family: AddrFamily) -> Option<&str> {
         let first = (Some(&self.cfg.table), self.cfg.igp_table.as_deref());
         let second = (
@@ -2707,13 +2705,13 @@ impl BgpProtocol {
                 PathAttribute::Ipv6ExtCommunities(all) => ipv6_ext_communities = all,
                 PathAttribute::LargeCommunities(lc) => large_communities = lc,
                 PathAttribute::OriginatorId(id) => {
-                    // BGP-7: Ignore ORIGINATOR_ID received on eBGP sessions (matches BIRD2)
+                    // BGP-7: Ignore ORIGINATOR_ID received on eBGP sessions
                     if is_internal {
                         originator_id = Some(id);
                     }
                 }
                 PathAttribute::ClusterList(cl) => {
-                    // BGP-7: Ignore CLUSTER_LIST received on eBGP sessions (matches BIRD2)
+                    // BGP-7: Ignore CLUSTER_LIST received on eBGP sessions
                     if is_internal {
                         cluster_list = cl;
                     }
@@ -2913,7 +2911,7 @@ impl BgpProtocol {
             return Ok(received);
         }
 
-        // BGP-1: Enforce leftmost AS == peer_as ONLY when `enforce_first_as` is enabled (BIRD2 default = false)
+        // BGP-1: Enforce leftmost AS == peer_as ONLY when `enforce_first_as` is enabled (default false)
         if is_ebgp
             && self.cfg.enforce_first_as
             && session_peer_as != 0
@@ -2928,7 +2926,7 @@ impl BgpProtocol {
             return Ok(received);
         }
 
-        // BGP-20 / BIRD2: AS_PATH loop detection applies on BOTH eBGP and iBGP sessions!
+        // BGP-20: AS_PATH loop detection applies on BOTH eBGP and iBGP sessions!
         // RFC 5065 §4: outside of confederation segments, it is the confederation that counts.
         let local_as_occurrences: usize = as_path
             .iter()
@@ -2953,7 +2951,7 @@ impl BgpProtocol {
             return Ok(received);
         }
 
-        // BGP-18: Auto LOCAL_PREF=0 on GRACEFUL_SHUTDOWN is opt-in (default false, matching BIRD2)
+        // BGP-18: Auto LOCAL_PREF=0 on GRACEFUL_SHUTDOWN is opt-in (default false)
         if self.cfg.graceful_shutdown_auto_lp && communities.contains(&COMM_GRACEFUL_SHUTDOWN) {
             local_pref = Some(0);
         }
@@ -3575,7 +3573,7 @@ impl BgpProtocol {
         }
     }
 
-    /// Re-resolves all Adj-RIB-In routes against `igp_table` / `secondary_igp_table` (BIRD `rt_schedule_nhu`, P0-4 / BGP-22).
+    /// Re-resolves all Adj-RIB-In routes against `igp_table` / `secondary_igp_table` (P0-4 / BGP-22).
     #[allow(clippy::too_many_arguments)]
     async fn refresh_recursive_nexthops(
         &self,
@@ -3649,7 +3647,7 @@ impl BgpProtocol {
         }
     }
 
-    /// BGP-15 / BIRD2 `attrs.c:1899`: Pre-filter well-known RFC 1997 communities (`NO_ADVERTISE`,
+    /// BGP-15: Pre-filter well-known RFC 1997 communities (`NO_ADVERTISE`,
     /// `NO_EXPORT`, `NO_EXPORT_SUBCONFED`) on BGP-sourced routes BEFORE the export filter executes.
     fn make_export_pre_filter(&self) -> ExportPreFilter {
         let is_internal = self.cfg.local_as == self.cfg.peer_as;
@@ -3896,7 +3894,7 @@ impl Protocol for BgpProtocol {
                 None
             };
 
-        // Subscribe to IGP table changes for reactive Next-Hop Updates (BIRD `rt_schedule_nhu`)
+        // Subscribe to IGP table changes for reactive Next-Hop Updates
         let igp_tables = self.igp_tables();
         let mut policy_changes = ctx.policies.subscribe();
         let mut igp_changes = match igp_tables.first() {

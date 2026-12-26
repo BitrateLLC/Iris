@@ -1,6 +1,4 @@
-//! BIRD-inspired Filter DSL lexer, parser, and evaluator.
-//!
-//! Analogous to BIRD's `filter/config.Y` + `filter/f-inst.c`.
+//! Filter DSL lexer, parser, and evaluator.
 //!
 //! Supported features:
 //! - Prefix sets with `+`, `-`, `{lo,hi}` modifiers
@@ -1249,11 +1247,6 @@ impl Parser {
                     let expr = self.parse_expr()?;
                     self.expect(Token::Semi)?;
                     Ok(Stmt::SetLocal(other.to_string(), expr))
-                } else if other == "krt_prefsrc" {
-                    Err(DslError::Parse(
-                        "filters cannot set 'krt_prefsrc'; use `preferred-source` in the `kernel` block"
-                            .into(),
-                    ))
                 } else {
                     Err(DslError::Parse(format!("unknown statement '{other}'")))
                 }
@@ -1273,7 +1266,7 @@ impl Parser {
     }
 
     /// Parses a `case` arm body: either `{ ... }` or one or more statements up to the next
-    /// case label (`<label>:`, `else:`) or closing `}` (matching BIRD2 grammar).
+    /// case label (`<label>:`, `else:`) or closing `}`.
     fn parse_case_arm_body(&mut self) -> Result<Vec<Stmt>, DslError> {
         if self.peek() == Some(&Token::LBrace) {
             return self.parse_block_or_single();
@@ -1338,7 +1331,7 @@ impl Parser {
         self.parse_logical()
     }
 
-    /// BIRD2 grammar (`conf/confbase.Y:166`): `&&` and `||` have equal precedence and are left-associative.
+    /// `&&` and `||` have equal precedence and are left-associative.
     fn parse_logical(&mut self) -> Result<Expr, DslError> {
         let mut left = self.parse_unary()?;
         loop {
@@ -1531,7 +1524,7 @@ impl Parser {
                         NetAddr::V6(_) | NetAddr::V6From(..) => 128,
                     };
                     let plen = net.prefix_len();
-                    // BIRD2 `filter/config.Y:759-767`:
+                    // Prefix lengths that a modifier allows:
                     //   px/len+        => {len, max}
                     //   px/len-        => {0, len}
                     //   px/len{lo, hi} => 0 <= lo <= hi <= max
@@ -2072,7 +2065,7 @@ enum StmtOutcome {
     Terminated(FilterAction),
 }
 
-/// Compiled BIRD-like DSL filter ready for fast execution on every route.
+/// Compiled filter ready for fast execution on every route.
 pub struct DslFilter {
     name: String,
     functions: HashMap<String, FunctionDef>,
@@ -2908,7 +2901,7 @@ impl DslFilter {
                 }
             }
             Expr::RoaCheck(table, args_opt) => {
-                // RFC 6811/6907/7607 & BIRD2: indeterminate origin AS (empty AS_PATH or trailing AS_SET)
+                // RFC 6811/6907/7607: indeterminate origin AS (empty AS_PATH or trailing AS_SET)
                 // validates with origin_asn = 0, returning ROA_INVALID whenever a covering VRP exists.
                 let (pfx, origin_asn) = if let Some((net_expr, asn_expr)) = args_opt {
                     let nv = self.eval_expr(net_expr, ctx, env);
@@ -3215,7 +3208,7 @@ mod tests {
         );
         assert_eq!(filter.evaluate(&mut set_rt), FilterAction::Reject);
 
-        // BIRD2 allows `/32-` (`{0,32}`) and rejects inverted/out-of-range `{lo,hi}` modifiers
+        // `/32-` (`{0,32}`) is allowed; reject inverted/out-of-range `{lo,hi}` modifiers
         assert!(
             DslFilter::compile(
                 "ok_host_minus",
@@ -3417,7 +3410,7 @@ accept;
         assert_eq!(minus_filter.evaluate(&mut make_rt("10.50.1.0/24")), FilterAction::Reject);
         assert_eq!(minus_filter.evaluate(&mut make_rt("11.0.0.0/8")), FilterAction::Reject);
 
-        // P0-6: `{lo, hi}` with lo < plen is allowed in BIRD2
+        // P0-6: `{lo, hi}` with lo < plen is allowed
         let range_filter = DslFilter::compile(
             "p0_6_range",
             "if net ~ [ 10.50.0.0/16{8,24} ] then accept; reject;",

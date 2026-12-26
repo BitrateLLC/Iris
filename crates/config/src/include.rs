@@ -1,4 +1,4 @@
-//! `include` path expansion, shared by the native parser and the BIRD converter.
+//! `include` path expansion.
 
 use std::path::{Path, PathBuf};
 

@@ -1,7 +1,7 @@
 //! RFC 7854 BGP Monitoring Protocol (BMP v3) streaming exporter.
 //!
-//! Analogous to BIRD's `proto/bmp`. Connects to an external BMP collector (e.g. OpenBMP,
-//! GoBMP, pmacct) and streams live RIB/BGP Route Monitoring frames wrapped in BMP v3 headers.
+//! Connects to an external BMP collector (e.g. OpenBMP, GoBMP, pmacct) and streams live
+//! RIB/BGP Route Monitoring frames wrapped in BMP v3 headers.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -770,7 +770,7 @@ impl Protocol for BmpProtocol {
                         *sent_events += 1;
                     }
                 }
-                // RFC 7854 §5 / REV-37: Always emit End-of-RIB after Peer Up (matching BIRD),
+                // RFC 7854 §5 / REV-37: Always emit End-of-RIB after Peer Up,
                 // even on an initial Peer Up when no routes are present yet for this peer.
                 if replayed_families.is_empty() {
                     let default_fam = match peer_addr {

@@ -1,6 +1,5 @@
 //! Binary radix / prefix trie for fast IPv4 & IPv6 LPM and subnet queries.
 //!
-//! Analogous to BIRD's `filter/trie.c` + `nest/rt-fib.c` prefix index.
 //! Lookup complexity is O(W) where W <= 32 for IPv4 and W <= 128 for IPv6.
 
 use std::collections::BTreeMap;
@@ -247,7 +246,7 @@ impl<T> PrefixTrie<T> {
         out
     }
 
-    /// Returns all entries contained within `supernet` (analogous to BIRD `show route in <prefix>`).
+    /// Returns all entries contained within `supernet`.
     pub fn iter_in_prefix(&self, supernet: NetAddr) -> Vec<(NetAddr, &T)> {
         let supernet = supernet.trunc();
         let (bits, plen, width) = net_to_bits(supernet);

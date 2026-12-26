@@ -1,6 +1,8 @@
 /target
-/bird
 *.ctl
 *.pid
 .DS_Store
 frr/
+/docs/node_modules
+/docs/.vitepress/cache
+/docs/.vitepress/dist

@@ -1,4 +1,4 @@
-//! Kernel FIB synchronization protocol (analogous to BIRD's `sysdep/unix/krt.c`).
+//! Kernel FIB synchronization protocol.
 //!
 //! Features:
 //! - Installs/replaces/deletes optimal RIB routes in Linux kernel tagged with `RTPROT_IRIS`
@@ -443,7 +443,7 @@ impl Protocol for KernelProtocol {
                             inherited.remove(&prefix);
                             match new {
                                 // KRT-7: Only suppress exporting routes learned by THIS kernel
-                                // protocol instance (`bird/sysdep/unix/krt.c:942`), allowing
+                                // protocol instance, allowing
                                 // cross-table export between distinct kernel protocols.
                                 Some(route) if route.source.proto_name == self.name => {
                                     // Optimal route reverted to our own learned kernel route: remove our RTPROT_IRIS copy!
@@ -457,8 +457,8 @@ impl Protocol for KernelProtocol {
                                         }
                                 }
                                 Some(route) => {
-                                    // P0-1 / KRT-6: Use fixed configured kernel metric (default 32,
-                                    // matching BIRD2) so Iris routes never overwrite `proto kernel`
+                                    // P0-1 / KRT-6: Use fixed configured kernel metric (default 32)
+                                    // so Iris routes never overwrite `proto kernel`
                                     // metric-0 connected routes and never flap on IGP cost changes.
                                     let dest = route.attrs.dest.clone();
                                     // A route that discards packets has no use for a source.

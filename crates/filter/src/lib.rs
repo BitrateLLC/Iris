@@ -1,8 +1,7 @@
 //! Route policy & filtering engine.
 //!
-//! Analogous to BIRD's `filter/` subsystem. Evaluates routes entering or leaving
-//! a routing table channel, supporting COW mutation of `RouteAttrs` before returning
-//! `Accept` or `Reject`.
+//! Evaluates routes entering or leaving a routing table channel, supporting COW mutation of
+//! `RouteAttrs` before returning `Accept` or `Reject`.
 
 use std::sync::Arc;
 
@@ -12,7 +11,7 @@ use serde::{Deserialize, Serialize};
 pub mod dsl;
 pub use dsl::{DslError, DslFilter, PrefixMatcher};
 
-/// Outcome of running a filter on a route (analogous to BIRD's `F_ACCEPT` / `F_REJECT`).
+/// Outcome of running a filter on a route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FilterAction {
@@ -26,7 +25,7 @@ pub trait RouteFilter: Send + Sync {
     fn evaluate(&self, route: &mut RouteEntry) -> FilterAction;
 }
 
-/// Always accepts routes without modification (analogous to BIRD's `FILTER_ACCEPT`).
+/// Always accepts routes without modification.
 #[derive(Debug, Default)]
 pub struct AcceptAllFilter;
 
@@ -40,7 +39,7 @@ impl RouteFilter for AcceptAllFilter {
     }
 }
 
-/// Always rejects routes (analogous to BIRD's `FILTER_REJECT`).
+/// Always rejects routes.
 #[derive(Debug, Default)]
 pub struct RejectAllFilter;
 

@@ -1,6 +1,4 @@
 //! Core protocol orchestration, multi-table registry, and hot-reload lifecycle manager.
-//!
-//! Analogous to BIRD's `nest/proto.c`.
 
 pub mod backoff;
 mod channels;
@@ -101,7 +99,7 @@ pub enum CoreError {
     Rib(#[from] iris_rib::RibError),
 }
 
-/// Protocol lifecycle state machine (analogous to BIRD's `PS_DOWN/START/UP/STOP`).
+/// Protocol lifecycle state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProtoState {
@@ -195,8 +193,7 @@ pub struct BfdEvent {
     pub up: bool,
 }
 
-/// Dynamic BFD session request registered by client protocols (e.g. BGP/OSPF with `bfd on`),
-/// analogous to BIRD's `bfd_request_session()`.
+/// Dynamic BFD session request registered by client protocols (e.g. BGP/OSPF with `bfd on`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BfdSessionRequest {
     pub peer: IpAddr,
@@ -234,7 +231,7 @@ pub struct BfdDetails {
     pub demand: bool,
 }
 
-/// Daemon-wide BFD liveness & dynamic session registry (analogous to BIRD's `nest/bfd.h`).
+/// Daemon-wide BFD liveness & dynamic session registry.
 #[derive(Clone)]
 pub struct BfdRegistry {
     tx: broadcast::Sender<BfdEvent>,
@@ -589,7 +586,6 @@ impl ProtocolContext {
 }
 
 /// Trait implemented by every routing protocol crate under `proto/`.
-/// Analogous to BIRD's `struct protocol`.
 #[async_trait]
 pub trait Protocol: Send + 'static {
     fn name(&self) -> &str;

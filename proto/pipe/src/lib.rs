@@ -1,4 +1,4 @@
-//! Transparent / Opaque Inter-table Pipe protocol (analogous to BIRD's `proto/pipe`).
+//! Transparent / Opaque Inter-table Pipe protocol.
 //!
 //! Features:
 //! - Transparent mode (`ExportMode::All`) mirrors ALL valid paths (including backups) across tables

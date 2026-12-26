@@ -1,6 +1,4 @@
 //! Core routing primitives shared across all Iris crates.
-//!
-//! Analogous to BIRD's `lib/net.h`, `nest/route.h`, and `nest/attrs.h`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -42,7 +40,7 @@ pub enum TypeError {
     InvalidPrefix(String),
 }
 
-/// Address family supported by a routing table (analogous to BIRD's `NET_*`).
+/// Address family supported by a routing table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AddrFamily {
@@ -59,7 +57,7 @@ impl fmt::Display for AddrFamily {
     }
 }
 
-/// Typed network prefix key stored in a routing table (analogous to BIRD's `net_addr`).
+/// Typed network prefix key stored in a routing table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum NetAddr {
@@ -179,7 +177,7 @@ impl fmt::Display for NetAddr {
     }
 }
 
-/// Protocol class (analogous to BIRD's `enum protocol_class`).
+/// Protocol class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProtoClass {
@@ -249,7 +247,7 @@ impl fmt::Display for ProtoClass {
     }
 }
 
-/// Route origin source type (analogous to BIRD's `RTS_*`).
+/// Route origin source type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RouteSource {
@@ -289,7 +287,7 @@ impl fmt::Display for RouteSource {
     }
 }
 
-/// Unique identifier for the origin of a route within a table (analogous to BIRD's `rte_src`).
+/// Unique identifier for the origin of a route within a table.
 /// At most one route entry exists per `(NetAddr, RouteSourceId)` pair in a routing table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RouteSourceId {
@@ -316,7 +314,7 @@ impl fmt::Display for RouteSourceId {
     }
 }
 
-/// Single next-hop target (analogous to BIRD's `struct nexthop`).
+/// Single next-hop target.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Nexthop {
     pub gateway: Option<IpAddr>,
@@ -581,7 +579,7 @@ pub fn interface_matches(pattern: &str, name: &str) -> bool {
     name.ends_with(end)
 }
 
-/// Route forwarding action (analogous to BIRD's `RTD_*`).
+/// Route forwarding action.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RouteDest {
@@ -696,7 +694,7 @@ pub fn as_path_prepend_confed(segs: &mut Vec<AsPathSegment>, member_as: u32) {
     }
 }
 
-/// Extended protocol-specific attribute key (analogous to BIRD's `eattr.id`).
+/// Extended protocol-specific attribute key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExtAttrKey {
     BgpLocalPref,
@@ -708,7 +706,7 @@ pub enum ExtAttrKey {
     /// distinguishes export-filter overrides from received BGP NEXT_HOP on eBGP).
     BgpNextHopExplicit,
     /// Marker set when a filter explicitly assigns `bgp_med` (cleared on RIB import so only
-    /// export-filter assignments send MED on regular eBGP, matching BIRD2 `attrs.c:2020`).
+    /// export-filter assignments send MED on regular eBGP).
     BgpMedExplicit,
     BgpMedExternal,
     /// Marker set on RIB import for BGP routes that carry RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED`,
@@ -765,7 +763,7 @@ pub enum ExtAttrKey {
     Custom(String),
 }
 
-/// Extended attribute value (analogous to BIRD's `eattr.u`).
+/// Extended attribute value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExtAttrValue {
     Bool(bool),
@@ -818,7 +816,7 @@ pub fn encode_ext_comm_as4(sub_type: u8, asn: u32, local_admin: u16) -> u64 {
         | u64::from(local_admin)
 }
 
-/// Formats an RFC 4360 8-octet extended community in BIRD-like human-readable form.
+/// Formats an RFC 4360 8-octet extended community in human-readable form.
 pub fn format_ext_community(ec: u64) -> String {
     if let Some((scope, color)) = as_color(ec) {
         return format!("(color, {scope}, {color})");
@@ -1034,7 +1032,7 @@ impl fmt::Display for BgpRole {
     }
 }
 
-/// Shared, immutable route attribute block (analogous to BIRD's `struct rta`).
+/// Shared, immutable route attribute block.
 /// Interned in `iris-rib` and shared across routes via `Arc<RouteAttrs>` with COW semantics.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RouteAttrs {
@@ -1058,7 +1056,7 @@ impl RouteAttrs {
         }
     }
 
-    /// Returns `true` if this route has a resolvable forwarding action (BIRD `rte_resolvable`).
+    /// Returns `true` if this route has a resolvable forwarding action.
     ///
     /// `Blackhole` and `Prohibit` are valid, resolvable actions; only `Unreachable` or an empty
     /// `Unicast` next-hop list is considered unreachable.
@@ -1076,14 +1074,14 @@ impl RouteAttrs {
     }
 }
 
-/// Route entry flags (analogous to BIRD's `REF_*`).
+/// Route entry flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RouteFlags {
     pub filtered: bool,
     pub stale: bool,
 }
 
-/// A single route entry inside a routing table (analogous to BIRD's `struct rte`).
+/// A single route entry inside a routing table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteEntry {
     pub prefix: NetAddr,
@@ -1109,13 +1107,13 @@ impl RouteEntry {
         !self.flags.filtered
     }
 
-    /// Copy-on-write mutable access to route attributes (analogous to BIRD's `rte_cow_rta`).
+    /// Copy-on-write mutable access to route attributes.
     pub fn attrs_mut(&mut self) -> &mut RouteAttrs {
         Arc::make_mut(&mut self.attrs)
     }
 }
 
-/// Network interface metadata discovered from the OS (analogous to BIRD's `struct iface`).
+/// Network interface metadata discovered from the OS.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InterfaceInfo {
     pub index: u32,
@@ -1219,7 +1217,7 @@ mod tests {
         assert!(rec.has_valid_bounds());
         roa.insert(rec);
 
-        // RFC 7607 / BIRD2: AS0 must NEVER match as Valid, even when querying with origin_asn=0
+        // RFC 7607: AS0 must NEVER match as Valid, even when querying with origin_asn=0
         assert_eq!(
             roa.validate(NetAddr::from_str("203.0.113.0/24").unwrap(), 0),
             RoaStatus::Invalid

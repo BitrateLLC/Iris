@@ -1,4 +1,4 @@
-//! `irisctl` - Command-line & interactive REPL control client for `irisd` (analogous to `birdc`).
+//! `irisctl` - Command-line & interactive REPL control client for `irisd`.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
@@ -23,7 +23,7 @@ struct Cli {
     #[arg(short = 's', long = "socket", default_value = "/run/iris/iris.ctl")]
     socket: PathBuf,
 
-    /// Subcommand to execute (omit to launch interactive `iris>` REPL shell like `birdc`)
+    /// Subcommand to execute (omit to launch interactive `iris>` REPL shell)
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -50,22 +50,22 @@ enum Command {
         /// Protocol instance name
         name: String,
     },
-    /// Enable an administratively disabled protocol (like `birdc enable <proto>`)
+    /// Enable an administratively disabled protocol
     Enable {
         /// Protocol instance name
         name: String,
     },
-    /// Disable a running protocol (like `birdc disable <proto>`)
+    /// Disable a running protocol
     Disable {
         /// Protocol instance name
         name: String,
     },
-    /// Restart a protocol instance (like `birdc restart <proto>`)
+    /// Restart a protocol instance
     Restart {
         /// Protocol instance name
         name: String,
     },
-    /// Hot-reload configuration without restarting unaffected protocols (like `birdc configure`)
+    /// Hot-reload configuration without restarting unaffected protocols
     Configure {
         /// Optional alternative config file path
         #[arg(short = 'c', long = "config")]
@@ -153,13 +153,13 @@ enum ShowTarget {
         /// Filter by exact prefix (e.g. 10.10.0.0/16)
         #[arg(short = 'p', long = "prefix")]
         prefix: Option<String>,
-        /// Show all subnets contained inside supernet (like `birdc show route in <prefix>`)
+        /// Show all subnets contained inside supernet
         #[arg(long = "in")]
         in_subnet: Option<String>,
-        /// Longest Prefix Match lookup for an IP (like `birdc show route for <ip>`)
+        /// Longest Prefix Match lookup for an IP
         #[arg(long = "for")]
         for_ip: Option<IpAddr>,
-        /// Show full BIRD-style extended route attributes (AS_PATH, communities, OSPF metrics, etc.)
+        /// Show all extended route attributes (AS_PATH, communities, OSPF metrics, etc.)
         #[arg(short = 'a', long = "all")]
         all: bool,
     },

@@ -1,6 +1,4 @@
 //! BGP-4 / MP-BGP wire protocol encoder & decoder (RFC 4271, RFC 4456, RFC 4724, RFC 4760, RFC 6793, RFC 8092).
-//!
-//! Analogous to BIRD's `proto/bgp/packets.c` and `proto/bgp/attrs.c`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -2154,7 +2152,7 @@ fn decode_mp_reach(data: &[u8], opts: BgpCodecOpts) -> Result<PathAttribute, Bgp
             global.copy_from_slice(&nh_slice[0..16]);
             ll.copy_from_slice(&nh_slice[16..32]);
             let (global, ll) = (Ipv6Addr::from(global), Ipv6Addr::from(ll));
-            // BIRD sends this if it only has a link-local address.
+            // Some speakers send this if they only have a link-local address.
             if global.is_unspecified() && ll.is_unicast_link_local() {
                 (IpAddr::V6(ll), None)
             } else {

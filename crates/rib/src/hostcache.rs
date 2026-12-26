@@ -1,6 +1,5 @@
 //! Recursive Next-Hop Resolution Cache (`HostCache`).
 //!
-//! Analogous to BIRD's `struct hostcache` / `struct hostentry` in `nest/rt-table.c`.
 //! Supports multi-hop invalidation across the full dependency chain, IGP ECMP preservation,
 //! and strict `onlink` handling.
 
@@ -282,7 +281,7 @@ fn resolve_branch<T, E>(
         return;
     };
 
-    // RIB-3 + REV-4 / BIRD2:
+    // RIB-3 + REV-4:
     // - Never resolve through a route that is ITSELF recursive (e.g. iBGP or recursive multihop BGP),
     //   and never chain BGP -> BGP at depth > 0.
     // - DO allow resolving a multihop BGP next-hop through a non-recursive direct eBGP route

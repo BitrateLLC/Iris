@@ -1,4 +1,4 @@
-//! Route Aggregator protocol (analogous to BIRD's `proto/aggregator`).
+//! Route Aggregator protocol.
 //!
 //! Monitors contributing more-specific routes inside a routing table and automatically
 //! originates (or withdraws) configured summary aggregate prefixes, optionally

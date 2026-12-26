@@ -1,6 +1,4 @@
 //! Control-plane RPC protocol between `irisd` and `irisctl` over Linux Unix Domain Sockets.
-//!
-//! Analogous to BIRD's `nest/cli.c` + `client/` control socket.
 
 mod yang;
 
@@ -91,19 +89,19 @@ pub enum RpcRequest {
     ReloadProtocol {
         name: String,
     },
-    /// Enable an administratively disabled protocol instance (like `birdc enable <proto>`).
+    /// Enable an administratively disabled protocol instance.
     EnableProtocol {
         name: String,
     },
-    /// Disable a running protocol instance (like `birdc disable <proto>`).
+    /// Disable a running protocol instance.
     DisableProtocol {
         name: String,
     },
-    /// Restart a protocol instance (like `birdc restart <proto>`).
+    /// Restart a protocol instance.
     RestartProtocol {
         name: String,
     },
-    /// Triggers live diff-based reconfiguration (analogous to `birdc configure`).
+    /// Triggers live diff-based reconfiguration.
     Configure {
         path: Option<String>,
         /// The configuration itself, instead of a file

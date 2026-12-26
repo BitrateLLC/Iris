@@ -1,4 +1,4 @@
-//! Direct interface route protocol (analogous to BIRD's `proto/direct` + `nest/rt-dev.c`).
+//! Direct interface route protocol.
 //!
 //! Discovers active OS network interfaces and imports directly connected subnet routes
 //! into a routing table, automatically withdrawing routes when interfaces go down.
@@ -80,7 +80,7 @@ impl DirectProtocol {
                 if addr.family() != self.family {
                     continue;
                 }
-                // DEV-3 / BIRD2 direct protocol: skip loopback (127.0.0.0/8, ::1/128) and IPv6
+                // DEV-3: Skip loopback (127.0.0.0/8, ::1/128) and IPv6
                 // link-local (fe80::/10) addresses while importing non-loopback addresses on `lo`.
                 match addr {
                     iris_types::NetAddr::V4(v4) if v4.network().is_loopback() => continue,

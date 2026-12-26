@@ -1,6 +1,4 @@
 //! Iris Routing Information Base (RIB) engine.
-//!
-//! Analogous to BIRD's `nest/rt-table.c`, `nest/rt-attr.c`, and `filter/trie.c`.
 
 pub mod best_path;
 pub mod hostcache;

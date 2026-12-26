@@ -1,4 +1,4 @@
-//! Static routing protocol (analogous to BIRD's `proto/static`).
+//! Static routing protocol.
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -31,7 +31,7 @@ pub struct StaticProtocol {
     routes: Vec<StaticRouteSpec>,
 }
 
-/// DEV-1 / BIRD2 `static`: Validates whether a static route destination is reachable via active OS interfaces.
+/// DEV-1: Validates whether a static route destination is reachable via active OS interfaces.
 /// When `ifaces` is empty (e.g. unpopulated in-memory dry-run backend), routes pass through unmodified.
 fn resolve_static_dest(dest: &RouteDest, ifaces: &[InterfaceInfo]) -> Option<RouteDest> {
     if ifaces.is_empty() {
@@ -151,7 +151,7 @@ impl StaticProtocol {
                 resolved_dest,
             ));
             // DEV-2: Distinct path_id per configured route entry so multiple static routes for
-            // the same prefix coexist in the RIB (matching BIRD2) instead of overwriting each other!
+            // the same prefix coexist in the RIB instead of overwriting each other!
             let entry = RouteEntry::new(
                 spec.prefix,
                 RouteSourceId::new(self.name.clone(), idx as u64),

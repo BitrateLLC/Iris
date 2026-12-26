@@ -1,7 +1,5 @@
 //! Actor-driven Routing Table backed by `PrefixTrie`, `HostCache`, and deadlock-free coalescing mailboxes.
 //!
-//! Analogous to BIRD's `rtable` + `channel` state machine in `nest/rt-table.c`.
-//!
 //! Key concurrency guarantees:
 //! - Initial feed NEVER deadlocks regardless of table size (uses non-blocking per-channel `ExportMailbox`).
 //! - Slow consumers (e.g. disconnected BMP collectors or busy Pipes) NEVER block `RoutingTableActor`.
@@ -70,7 +68,7 @@ impl LimitAction {
     }
 }
 
-/// Prefix count limit on a RIB channel (analogous to BIRD's `struct channel_limit`).
+/// Prefix count limit on a RIB channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelLimit {
     pub max_routes: usize,
@@ -78,7 +76,7 @@ pub struct ChannelLimit {
 }
 
 /// Optional protocol-level pre-export predicate evaluated BEFORE `out_filter`
-/// (e.g. BIRD2's `NO_EXPORT` / `NO_ADVERTISE` check on BGP-sourced routes, BGP-15).
+/// (e.g. the `NO_EXPORT` / `NO_ADVERTISE` check on BGP-sourced routes, BGP-15).
 pub type ExportPreFilter = Arc<dyn Fn(&RouteEntry) -> bool + Send + Sync>;
 
 /// Configuration for attaching a protocol channel to a routing table.
@@ -184,7 +182,7 @@ pub struct TableChangeEvent {
 // Nearly all events are changes of routes.
 #[allow(clippy::large_enum_variant)]
 pub enum RouteEvent {
-    /// Signals start of initial table feed (analogous to BIRD's `feed_begin`).
+    /// Signals start of initial table feed.
     FeedBegin,
     /// Optimal exported route changed for `prefix`. `new: None` means withdraw.
     RouteChanged {
@@ -192,7 +190,7 @@ pub enum RouteEvent {
         new: Option<RouteEntry>,
         old: Option<RouteEntry>,
     },
-    /// Signals end of initial table feed (analogous to BIRD's `feed_end`).
+    /// Signals end of initial table feed.
     FeedEnd,
     /// The channel has imported so many routes that its session has to end.
     ImportLimit,
@@ -411,7 +409,7 @@ impl ChannelHandle {
             .map_err(|_| RibError::TableClosed(self.table_name.clone()))
     }
 
-    /// Marks all routes imported by this channel as `stale` (BIRD `rt_refresh_begin`).
+    /// Marks all routes imported by this channel as `stale`.
     pub async fn begin_refresh(&self) -> Result<(), RibError> {
         self.cmd_tx
             .send(TableCmd::BeginRefresh {
@@ -421,7 +419,7 @@ impl ChannelHandle {
             .map_err(|_| RibError::TableClosed(self.table_name.clone()))
     }
 
-    /// Sweeps any remaining `stale` routes from this channel (BIRD `rt_refresh_end`).
+    /// Sweeps any remaining `stale` routes from this channel.
     pub async fn end_refresh(&self) -> Result<(), RibError> {
         self.cmd_tx
             .send(TableCmd::EndRefresh {
@@ -610,7 +608,7 @@ impl RoutingTableHandle {
     }
 
     /// Atomically swaps `in_filter` and/or `out_filter` on an attached channel without detaching it
-    /// (hitless filter reload, analogous to BIRD2 `channel_reconfigure`).
+    /// (hitless filter reload).
     pub async fn update_channel_filters(
         &self,
         channel_name: impl Into<String>,
@@ -727,7 +725,7 @@ struct StoredRoute {
     raw_attrs: Option<Arc<RouteAttrs>>,
 }
 
-/// RIB-4 / BIRD2 `rte_validate`: Reject loopback (`127/8`, `::1/128`) and multicast
+/// RIB-4: Reject loopback (`127/8`, `::1/128`) and multicast
 /// (`224/4`, `ff00::/8`) prefixes learned from dynamic routing protocols.
 fn is_valid_dynamic_prefix(prefix: NetAddr, source: RouteSource) -> bool {
     if !matches!(
@@ -806,7 +804,6 @@ pub fn spawn_routing_table(
 
 /// REV-41: Prefixes removed per actor turn while flushing a channel's routes, so a large flush
 /// (BGP session down, channel detach) never blocks other table commands for long.
-/// BIRD's `rt_prune_table()` similarly works in bounded steps and reschedules itself.
 const FLUSH_CHUNK_PREFIXES: usize = 1024;
 /// How many prefixes a query gets at once
 const PAGE_PREFIXES: usize = 1000;
@@ -1262,7 +1259,7 @@ impl RoutingTableActor {
         };
 
         let prefix = route.prefix;
-        // RIB-7 / BIRD2: If an identical route from the same channel & source already exists,
+        // RIB-7: If an identical route from the same channel & source already exists,
         // clear its stale flag and exit without re-sorting, resetting timestamps, invalidating
         // hostcache, or triggering downstream NHU/export churn!
         if let Some(list) = self.trie.get_mut(&prefix)
@@ -1366,7 +1363,7 @@ impl RoutingTableActor {
 
     fn handle_begin_refresh(&mut self, channel_id: ChannelId) {
         let is_v4 = self.is_v4();
-        // RIB-1 / BIRD2: Marking routes `stale` does NOT change best-path ordering, so we must NOT
+        // RIB-1: Marking routes `stale` does NOT change best-path ordering, so we must NOT
         // re-sort, invalidate hostcache, or broadcast churn during periodic scans or GR start.
         for (_, list) in self.trie.iter_mut(is_v4) {
             for r in list.iter_mut() {
@@ -1777,7 +1774,7 @@ impl RoutingTableActor {
 
 /// REV-10 / REV-11 / REV-29: Normalize internal BGP export helper flags after `in_filter` runs on RIB import:
 /// - Clear `BgpNextHopExplicit` and `BgpMedExplicit` so only `out_filter` assignments override
-///   eBGP `next_hop_self` or emit MED on regular eBGP (matching BIRD2 `attrs.c:2020`).
+///   eBGP `next_hop_self` or emit MED on regular eBGP.
 /// - Record `BgpHasNoExport` on BGP-sourced routes carrying RFC 1997 `NO_EXPORT` / `NO_EXPORT_SUBCONFED`
 ///   so dynamic `neighbor range` sessions (`peer_as == 0`) still block eBGP leakage once peer AS is known.
 fn finalize_imported_bgp_flags(route: &mut RouteEntry) {
@@ -1871,7 +1868,7 @@ fn weigh_by_bandwidth(routes: &mut [RouteEntry]) {
 
 /// Selects and filters export routes for a channel:
 /// - `ExportMode::Optimal`: filters the single optimal valid route.
-/// - `ExportMode::Merged`: filters EACH equal-cost candidate BEFORE merging nexthops (RIB-6 / BIRD2).
+/// - `ExportMode::Merged`: filters EACH equal-cost candidate BEFORE merging nexthops (RIB-6).
 /// - `ExportMode::All`: filters every valid candidate independently (Add-Path TX).
 fn select_and_filter_export_routes(
     list: &[StoredRoute],

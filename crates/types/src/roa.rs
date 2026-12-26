@@ -33,7 +33,7 @@ impl RoaRecord {
     }
 }
 
-/// Result of RFC 6811 ROA validation (analogous to BIRD's `ROA_UNKNOWN` / `ROA_VALID` / `ROA_INVALID`).
+/// Result of RFC 6811 ROA validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RoaStatus {

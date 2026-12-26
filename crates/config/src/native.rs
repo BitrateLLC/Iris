@@ -113,9 +113,9 @@ const LABELS: RangeInclusive<u32> = 16..=0xf_ffff;
 type Result<T> = std::result::Result<T, ConfigError>;
 
 pub(crate) fn parse(text: &str, path: &Path) -> Result<IrisConfig> {
-    parse_config(text, path).map_err(|e| match (foreign_format(text), e) {
+    parse_config(text, path).map_err(|e| match (old_format(text), e) {
         (Some(hint), ConfigError::Syntax { file, line, msg }) => ConfigError::Syntax {
-            msg: format!("{msg}\n{}", hint.replace("FILE", &file)),
+            msg: format!("{msg}\n{hint}"),
             file,
             line,
         },
@@ -123,12 +123,10 @@ pub(crate) fn parse(text: &str, path: &Path) -> Result<IrisConfig> {
     })
 }
 
-/// Recognizes the formats Iris used to load, to say what to do instead of only what is wrong.
-fn foreign_format(text: &str) -> Option<&'static str> {
+/// Recognizes the format that Iris used to load, to say what to do instead of only what is wrong.
+fn old_format(text: &str) -> Option<&'static str> {
     text.lines().map(str::trim_start).find_map(|l| {
-        if l.starts_with("router id") || l.starts_with("protocol ") {
-            Some("this looks like a BIRD config; convert it with: irisd convert FILE -o iris.conf")
-        } else if l.starts_with("router_id") || l.starts_with("[[") {
+        if l.starts_with("router_id") || l.starts_with("[[") {
             Some("this looks like the old TOML format, which Iris no longer reads; see the README")
         } else {
             None

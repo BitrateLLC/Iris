@@ -1,4 +1,4 @@
-//! Linux Netlink `KernelBackend` implementation (analogous to BIRD's `sysdep/linux/netlink.c`).
+//! Linux Netlink `KernelBackend` implementation.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -211,10 +211,9 @@ impl LinuxNetlinkBackend {
         {
             let prefix_len = addr_msg.header.prefix_len;
             let ifidx = addr_msg.header.index;
-            // DEV-4 / BIRD2 `sysdep/linux/netlink.c:1264`:
-            // On point-to-point interfaces (`10.1.1.1 peer 10.1.1.2/32`), IFA_LOCAL is the local IP
-            // and IFA_ADDRESS is the remote peer IP. For host-length prefixes (/32 or /128), BIRD
-            // imports the peer address (`IFA_ADDRESS`), falling back to `IFA_LOCAL` when absent.
+            // DEV-4: On point-to-point interfaces (`10.1.1.1 peer 10.1.1.2/32`), IFA_LOCAL is the local IP
+            // and IFA_ADDRESS is the remote peer IP. For host-length prefixes (/32 or /128),
+            // import the peer address (`IFA_ADDRESS`), falling back to `IFA_LOCAL` when absent.
             let mut local_ip: Option<IpAddr> = None;
             let mut addr_ip: Option<IpAddr> = None;
             for attr in addr_msg.attributes {
@@ -419,7 +418,7 @@ impl LinuxNetlinkBackend {
                         let Some((msg, _)) = item else {
                             break;
                         };
-                        // BIRD `sysdep/linux/netlink.c` behavior: ignore kernel echoes of our own RTPROT_IRIS
+                        // Ignore kernel echoes of our own RTPROT_IRIS
                         // route additions/deletions so `learn = true` never enters a self-triggering scan loop.
                         if ignore_iris_route_echo
                             && let NetlinkPayload::InnerMessage(
@@ -525,7 +524,7 @@ impl KernelBackend for LinuxNetlinkBackend {
         debug!(table_id, %prefix, ?metric, "deleting route via netlink");
         let mut msg = RouteMessage::default();
         msg.header.protocol = RouteProtocol::from(RTPROT_IRIS);
-        // BIRD `sysdep/linux/netlink.c`: use RT_SCOPE_NOWHERE wildcard so both RT_SCOPE_UNIVERSE
+        // Use RT_SCOPE_NOWHERE wildcard so both RT_SCOPE_UNIVERSE
         // and RT_SCOPE_LINK (device-only) routes are matched and deleted cleanly on Linux IPv4.
         msg.header.scope = RouteScope::NoWhere;
         msg.attributes.push(RouteAttribute::Table(table_id));

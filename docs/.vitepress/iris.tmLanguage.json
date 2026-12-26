@@ -1,0 +1,17 @@
+{
+  "name": "iris",
+  "scopeName": "source.iris",
+  "patterns": [
+    { "name": "comment.line.number-sign", "match": "#.*$" },
+    { "name": "comment.line.double-slash", "match": "(?<![:\\w])//.*$" },
+    { "name": "comment.block", "begin": "/\\*", "end": "\\*/" },
+    { "name": "string.quoted.double", "begin": "\"", "end": "\"" },
+    { "name": "variable.other", "match": "\\$[A-Za-z_][A-Za-z0-9_]*" },
+    { "name": "keyword.control", "match": "(?<![\\w-])(if|then|else|case|return|accept|reject|print|import|export|include|define|filter|function|template|from|where)(?![\\w-])" },
+    { "name": "constant.language", "match": "\\b(RTS|RTD|ROA|ASPA|BGPSEC|ORIGIN)_[A-Z]+\\b|(?<![\\w-])(on|off|all|none|true|false)(?![\\w-])" },
+    { "name": "variable.language", "match": "\\b(net|preference|source|proto|gw|ifname|dest|igp_metric|(bgp|ospf|rip|isis|rift)_[a-z0-9_]+)\\b(?![-(])" },
+    { "name": "support.function", "match": "\\b[a-z_][a-z0-9_]*(?=\\()" },
+    { "name": "constant.numeric", "match": "(?<![\\w-])([0-9a-fA-F]*:[0-9a-fA-F:.]+(/[0-9]+)?|[0-9]+(\\.[0-9]+)+(/[0-9]+)?|[0-9]+(ms|s|m|h|d)?)(?![\\w-])" },
+    { "name": "entity.name.type", "match": "^\\s*([a-z][a-z0-9-]*)" }
+  ]
+}

@@ -8,6 +8,56 @@ license.workspace = true
 name = "irisd"
 path = "src/main.rs"
 
+# A protocol is compiled in if its feature is on, which has the name of its block in the
+# configuration. `static`, `direct`, `kernel` and `pipe` are always there.
+[features]
+default = [
+    "aggregate",
+    "babel",
+    "bfd",
+    "bgp",
+    "bmp",
+    "evpn",
+    "flowspec",
+    "isis",
+    "l3vpn",
+    "ldp",
+    "mrt",
+    "nhrp",
+    "ospf",
+    "pcep",
+    "pim",
+    "radv",
+    "rift",
+    "rip",
+    "rpki",
+    "rsvp",
+    "sr-policy",
+    "vrrp",
+]
+aggregate = ["dep:iris-aggregator"]
+babel = ["dep:iris-babel"]
+bfd = ["dep:iris-bfd"]
+bgp = ["dep:iris-bgp"]
+bmp = ["dep:iris-bmp", "bgp"]
+evpn = ["dep:iris-evpn", "bgp"]
+flowspec = ["dep:iris-flow"]
+isis = ["dep:iris-isis"]
+l3vpn = ["dep:iris-l3vpn", "bgp"]
+ldp = ["dep:iris-ldp"]
+mrt = ["dep:iris-mrt", "bgp"]
+nhrp = ["dep:iris-nhrp"]
+ospf = ["dep:iris-ospf"]
+pcep = ["dep:iris-pcep"]
+pim = ["dep:iris-pim"]
+radv = ["dep:iris-radv"]
+rift = ["dep:iris-rift"]
+rip = ["dep:iris-rip"]
+rpki = ["dep:iris-rpki"]
+rsvp = ["dep:iris-rsvp"]
+sr-policy = ["dep:iris-srpolicy"]
+vrrp = ["dep:iris-vrrp"]
+
 [dependencies]
 iris-auth.workspace = true
 iris-types.workspace = true
@@ -19,29 +69,29 @@ iris-rpc.workspace = true
 iris-static.workspace = true
 iris-direct.workspace = true
 iris-pipe.workspace = true
-iris-bgp.workspace = true
-iris-ospf.workspace = true
-iris-bfd.workspace = true
-iris-rpki.workspace = true
-iris-mrt.workspace = true
-iris-bmp.workspace = true
-iris-aggregator.workspace = true
-iris-babel.workspace = true
-iris-ldp.workspace = true
+iris-bgp = { workspace = true, optional = true }
+iris-ospf = { workspace = true, optional = true }
+iris-bfd = { workspace = true, optional = true }
+iris-rpki = { workspace = true, optional = true }
+iris-mrt = { workspace = true, optional = true }
+iris-bmp = { workspace = true, optional = true }
+iris-aggregator = { workspace = true, optional = true }
+iris-babel = { workspace = true, optional = true }
+iris-ldp = { workspace = true, optional = true }
 iris-kernel.workspace = true
-iris-vrrp.workspace = true
-iris-radv.workspace = true
-iris-flow.workspace = true
-iris-l3vpn.workspace = true
-iris-evpn.workspace = true
-iris-pcep.workspace = true
-iris-rsvp.workspace = true
-iris-rip.workspace = true
-iris-isis.workspace = true
-iris-nhrp.workspace = true
-iris-rift.workspace = true
-iris-pim.workspace = true
-iris-srpolicy.workspace = true
+iris-vrrp = { workspace = true, optional = true }
+iris-radv = { workspace = true, optional = true }
+iris-flow = { workspace = true, optional = true }
+iris-l3vpn = { workspace = true, optional = true }
+iris-evpn = { workspace = true, optional = true }
+iris-pcep = { workspace = true, optional = true }
+iris-rsvp = { workspace = true, optional = true }
+iris-rip = { workspace = true, optional = true }
+iris-isis = { workspace = true, optional = true }
+iris-nhrp = { workspace = true, optional = true }
+iris-rift = { workspace = true, optional = true }
+iris-pim = { workspace = true, optional = true }
+iris-srpolicy = { workspace = true, optional = true }
 ipnet.workspace = true
 async-trait.workspace = true
 clap.workspace = true

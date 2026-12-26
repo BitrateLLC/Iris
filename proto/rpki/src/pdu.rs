@@ -1,7 +1,5 @@
 //! RPKI-to-Router (RTR) binary PDU encoder & decoder (RFC 6810 v0, RFC 8210 v1,
 //! draft-ietf-sidrops-8210bis-32 v2).
-//!
-//! Analogous to BIRD's `proto/rpki/packets.c`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 

@@ -110,7 +110,7 @@ main() {
     fi
     say "Next steps:"
     if [ ! -e "$CONF" ]; then
-        say "  1. Write $CONF, see $URL/blob/$version/docs/config.md"
+        say "  1. Write $CONF, see https://bitratellc.github.io/Iris/guide/first-session"
     else
         say "  1. Review $CONF"
     fi

@@ -1,6 +1,4 @@
 //! RFC 8966 Babel binary packet & TLV encoder/decoder.
-//!
-//! Analogous to BIRD's `proto/babel/packets.c`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

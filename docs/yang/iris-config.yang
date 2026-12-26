@@ -9,7 +9,7 @@ module iris-config {
     "https://github.com/BitrateLLC/Iris";
   description
     "The configuration of Iris for NETCONF and RESTCONF. It is a text in the format that
-     docs/config.md describes, not a tree of YANG nodes.";
+     the manual describes, not a tree of YANG nodes.";
 
   revision 2026-12-25 {
     description

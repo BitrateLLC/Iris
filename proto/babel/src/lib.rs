@@ -1,8 +1,7 @@
 //! RFC 8966 Babel loop-free distance-vector routing protocol.
 //!
-//! Analogous to BIRD's `proto/babel/babel.c`. Implements Hello/IHU neighbor liveness,
-//! Babel feasibility distance tracking (seqno + metric loop avoidance), Updates with
-//! split-horizon, Route/Seqno requests, and RIB synchronization.
+//! Implements Hello/IHU neighbor liveness, Babel feasibility distance tracking (seqno + metric
+//! loop avoidance), Updates with split-horizon, Route/Seqno requests, and RIB synchronization.
 
 pub mod packet;
 mod delay;

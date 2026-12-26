@@ -44,6 +44,16 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy with no protocol and with each one alone
+        shell: bash
+        run: |
+          features=$(sed -n '/^default = \[/,/^\]/s/^ *"\(.*\)",$/\1/p' crates/irisd/Cargo.toml)
+          test -n "$features"
+          for feature in "" $features; do
+            echo "features: $feature"
+            cargo clippy -p irisd --no-default-features --features "$feature" -- -D warnings
+          done
+
       - name: Run full workspace test suite
         run: cargo test --workspace
 

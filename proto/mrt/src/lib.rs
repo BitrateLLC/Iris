@@ -1,7 +1,6 @@
 //! RFC 6396 MRT (`TABLE_DUMP_V2`) binary routing table snapshot exporter.
 //!
-//! Analogous to BIRD's `proto/mrt`. Produces standard binary MRT dump files
-//! compatible with `bgpdump` and `mrtparse`.
+//! Produces standard binary MRT dump files compatible with `bgpdump` and `mrtparse`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -277,7 +276,7 @@ fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Option<Vec<u8>> 
     None
 }
 
-/// MRT-2: Expands BIRD-style MRT filename templates (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%N`, `%%`)
+/// MRT-2: Expands MRT filename templates (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%N`, `%%`)
 /// using pure-Rust UTC civil calendar conversion (Howard Hinnant's algorithm, zero external crates).
 pub fn format_mrt_filename(template: &std::path::Path, table_name: &str, now: SystemTime) -> PathBuf {
     let raw = template.to_string_lossy();

@@ -1,46 +1,23 @@
-//! `irisd` - Iris Linux Routing Daemon (analogous to `bird`).
+//! `irisd` - Iris Linux Routing Daemon.
 //!
 //! Supports incremental hot-reconfigure via `SIGHUP` or `irisctl configure`.
 
-mod more;
+mod protocols;
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use clap::{Parser, Subcommand};
-use iris_aggregator::{AggregateRule, AggregatorConfig, AggregatorProtocol};
-use iris_auth::router_key::{self, RouterKey};
-use iris_babel::{BabelChannel, BabelConfig, BabelInterfaceConfig, BabelPeerConfig, BabelProtocol};
-use iris_bfd::{BfdConfig, BfdNeighborConfig, BfdProtocol};
-use iris_bgp::{BgpPeerConfig, BgpProtocol, Bgpsec};
-use iris_bmp::{BmpConfig, BmpProtocol};
-use iris_config::{
-    IrisConfig, OspfAreaConfig, OspfAreaKind, OspfInterfaceConfig, OspfNetworkType,
-    OspfProtoConfig, ProtocolConfig,
-};
-use iris_core::{ChannelSettings, InVrf, IrisDaemon, Protocol};
-use iris_direct::DirectProtocol;
-use iris_flow::{FlowConfig, FlowProtocol};
-use iris_kernel::KernelProtocol;
-use iris_ldp::{LdpConfig, LdpProtocol};
-use iris_mrt::{MrtConfig, MrtProtocol};
-use iris_ospf::{OspfConfig, OspfProtocol};
-use iris_pipe::PipeProtocol;
-use iris_radv::{RadvConfig, RadvProtocol};
+use clap::Parser;
+use iris_config::{IrisConfig, ProtocolConfig};
+use iris_core::{IrisDaemon, Protocol};
 use iris_rpc::{ActiveConfig, Change, ReconfigureHandler};
-use iris_rpki::{RpkiConfig, RpkiProtocol};
-use iris_static::{StaticProtocol, StaticRouteSpec};
 use iris_sys::memory::MemoryKernelBackend;
 use iris_sys::{KernelBackend, MplsRoute};
-use iris_types::{AspaRecord, BgpsecConfig, DampingConfig, NetAddr, RouterKeyRecord, Vrf};
-use iris_vrrp::{VrrpConfig, VrrpProtocol};
+use iris_types::DampingConfig;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -48,9 +25,6 @@ use tracing::{debug, error, info, warn};
 #[derive(Debug, Parser)]
 #[command(name = "irisd", version, about = "Iris Linux Routing Daemon")]
 struct Cli {
-    #[command(subcommand)]
-    command: Option<Command>,
-
     /// Path to the Iris configuration file
     #[arg(short = 'c', long = "config", default_value = "/etc/iris/iris.conf")]
     config: PathBuf,
@@ -59,7 +33,7 @@ struct Cli {
     #[arg(short = 's', long = "socket")]
     socket: Option<PathBuf>,
 
-    /// Parse & validate configuration file and exit (like `bird -p`)
+    /// Parse & validate configuration file and exit
     #[arg(short = 'p', long = "parse-only")]
     parse_only: bool,
 
@@ -72,59 +46,6 @@ struct Cli {
     /// The routes that it left in the kernel stay until the neighbors have sent theirs again.
     #[arg(long = "recover")]
     recover: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Convert a BIRD2 configuration to the Iris format and list what could not be converted
-    ///
-    /// Exits with status 2 if something could not be converted.
-    Convert {
-        /// BIRD2 configuration file; its includes are merged into the result
-        input: PathBuf,
-
-        /// Write to this new file instead of standard output
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-    },
-}
-
-fn convert(input: &Path, output: Option<&Path>) -> Result<ExitCode> {
-    let result = iris_config::convert_bird_file(input)
-        .with_context(|| format!("failed converting {}", input.display()))?;
-    match output {
-        Some(output) => {
-            // The configuration may hold passwords, so keep the original's permissions.
-            let mode = std::fs::metadata(input)?.permissions();
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(output)
-                .with_context(|| format!("failed creating {}", output.display()))?;
-            file.set_permissions(mode)?;
-            file.write_all(result.text.as_bytes())?;
-        }
-        None => match std::io::stdout().write_all(result.text.as_bytes()) {
-            // Whoever reads the output may stop early, as `head` does.
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
-            written => written.context("failed writing the result")?,
-        },
-    }
-
-    let (lossy, harmless): (Vec<_>, Vec<_>) = result.notes.iter().partition(|n| n.lossy);
-    for (title, notes) in [
-        ("Left out, no effect on routing:", harmless),
-        ("NOT CONVERTED, check each of these:", lossy.clone()),
-    ] {
-        if !notes.is_empty() {
-            let mut report = format!("{title}\n");
-            for note in notes {
-                report.push_str(&format!("  {}: {}\n", note.at, note.text));
-            }
-            let _ = std::io::stderr().write_all(report.as_bytes());
-        }
-    }
-    Ok(ExitCode::from(if lossy.is_empty() { 0 } else { 2 }))
 }
 
 struct Reconfigurator {
@@ -155,6 +76,7 @@ impl Active {
 
     fn parse(path: &Path, text: String) -> Result<Self> {
         let cfg = IrisConfig::from_text_for(path, &text)?;
+        protocols::check(&cfg)?;
         // The text has to stand for itself.
         let is_whole = text.lines().all(|l| !l.trim_start().starts_with("include"));
         let text = if is_whole { text } else { cfg.to_text() };
@@ -319,7 +241,7 @@ impl ReconfigureHandler for Control {
         }
         let fp = active.protocol_fingerprint(proto_cfg);
         let core_fp = active.protocol_core_fingerprint(proto_cfg);
-        let proto = build_protocol(&self.daemon, active, proto_cfg)
+        let proto = protocols::build(&self.daemon, active, proto_cfg)
             .await
             .map_err(|e| format!("{e:#}"))?;
         self.daemon
@@ -368,7 +290,7 @@ impl ReconfigureHandler for Control {
         self.admin_disabled.lock().await.remove(name);
         let fp = active.protocol_fingerprint(proto_cfg);
         let core_fp = active.protocol_core_fingerprint(proto_cfg);
-        let proto = build_protocol(&self.daemon, active, proto_cfg)
+        let proto = protocols::build(&self.daemon, active, proto_cfg)
             .await
             .map_err(|e| format!("{e:#}"))?;
         let _ = self.daemon.stop_protocol(name).await;
@@ -491,7 +413,7 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// Applies `cfg` incrementally against a running `IrisDaemon` (analogous to BIRD `config_commit`).
+/// Applies `cfg` incrementally against a running `IrisDaemon`.
 ///
 /// Validates immutable daemon/table settings and pre-builds all new/changed protocol instances
 /// BEFORE stopping any active protocol so configuration errors roll back cleanly without
@@ -538,7 +460,8 @@ async fn apply_config(
                 fingerprints: Some(step.fingerprints.clone()),
                 ..FilterReload::build(daemon, cfg, proto_cfg)?
             }),
-            Action::Start | Action::Restart => match build_protocol(daemon, cfg, proto_cfg).await {
+            Action::Start | Action::Restart => match protocols::build(daemon, cfg, proto_cfg).await
+            {
                 Ok(proto) => staged_starts.push((
                     name.to_string(),
                     proto,
@@ -746,10 +669,7 @@ impl FilterReload {
                 ProtocolConfig::Bgp(b) => Some(b.damping),
                 _ => None,
             },
-            live: match proto_cfg {
-                ProtocolConfig::Ospf(o) => Some(Arc::new(ospf_settings(o))),
-                _ => None,
-            },
+            live: protocols::options(proto_cfg),
             fingerprints: None,
         })
     }
@@ -877,548 +797,9 @@ async fn configure_segments(daemon: &IrisDaemon, cfg: &IrisConfig) {
     }
 }
 
-fn ospf_area(area: &OspfAreaConfig) -> iris_ospf::AreaConfig {
-    let ranges = area.ranges.iter().map(|r| iris_ospf::Range {
-        prefix: r.prefix.into(),
-        cost: r.cost,
-        advertise: !r.hide,
-    });
-    let interface = |i: &OspfInterfaceConfig| iris_ospf::InterfaceConfig {
-        name: i.name.clone(),
-        network_type: i.network_type.map(|kind| match kind {
-            OspfNetworkType::Broadcast => iris_ospf::NetworkType::Broadcast,
-            OspfNetworkType::PointToPoint => iris_ospf::NetworkType::PointToPoint,
-            OspfNetworkType::NonBroadcast => iris_ospf::NetworkType::NonBroadcast,
-            OspfNetworkType::PointToMultipoint => iris_ospf::NetworkType::PointToMultipoint,
-        }),
-        neighbors: i.neighbors.clone(),
-        multi_area: i.multi_area,
-        cost: i.cost,
-        hello_interval: i.hello_interval_secs,
-        dead_interval: i.dead_interval_secs,
-        priority: i.priority,
-        passive: i.passive,
-        bfd: i.bfd,
-        bfd_strict: i.bfd_strict,
-        graceful_shutdown: i.graceful_shutdown,
-        ldp_sync: i.ldp_sync,
-        auth: i.auth.clone(),
-        instance: i.instance,
-        te: i.te.clone(),
-    };
-    let virtual_links =
-        area.virtual_links
-            .iter()
-            .map(|(router, link)| iris_ospf::VirtualLinkConfig {
-                router: *router,
-                interface: interface(link),
-            });
-    let networks = area.networks.iter();
-    iris_ospf::AreaConfig {
-        id: area.id,
-        kind: match area.kind {
-            OspfAreaKind::Normal => iris_ospf::AreaKind::Normal,
-            OspfAreaKind::Stub => iris_ospf::AreaKind::Stub,
-            OspfAreaKind::Nssa => iris_ospf::AreaKind::Nssa,
-        },
-        summary: area.summary,
-        default_cost: area.default_cost,
-        always_translate: area.always_translate,
-        ranges: ranges.collect(),
-        networks: networks.map(|(net, cost)| ((*net).into(), *cost)).collect(),
-        locators: area.locators.clone(),
-        interfaces: area.interfaces.iter().map(interface).collect(),
-        virtual_links: virtual_links.collect(),
-    }
-}
-
-fn ospf_settings(o: &OspfProtoConfig) -> iris_ospf::Settings {
-    iris_ospf::Settings {
-        version: match (o.version, o.family) {
-            (3, iris_types::AddrFamily::Ipv4) => iris_ospf::Version::V3Ipv4,
-            (3, _) => iris_ospf::Version::V3,
-            _ => iris_ospf::Version::V2,
-        },
-        spf_delay: o.spf_delay,
-        areas: o.areas.iter().map(ospf_area).collect(),
-        stub_router: o.stub_router,
-        fast_reroute: o.fast_reroute,
-        exports: o.export_filter.is_some(),
-        algorithms: o.algorithms.clone(),
-        traffic_engineering: o.traffic_engineering,
-        segment_routing: o.segment_routing.clone(),
-    }
-}
-
-fn read_key<T>(file: &str, read: impl Fn(&str) -> Result<T, String>) -> Result<T> {
-    let text = std::fs::read_to_string(file).with_context(|| format!("cannot read {file}"))?;
-    read(&text).map_err(|why| anyhow::anyhow!("{file}: {why}"))
-}
-
-fn read_bgpsec(c: &BgpsecConfig) -> Result<Bgpsec> {
-    let key = c.key.as_deref();
-    Ok(Bgpsec {
-        key: key
-            .map(|file| read_key(file, RouterKey::from_pem))
-            .transpose()?,
-        send_only: c.send_only,
-        transparent_neighbor: c.transparent_neighbor,
-    })
-}
-
-async fn build_protocol(
-    daemon: &IrisDaemon,
-    cfg: &IrisConfig,
-    proto_cfg: &ProtocolConfig,
-) -> Result<Box<dyn Protocol>> {
-    let protocol = build_protocol_anywhere(daemon, cfg, proto_cfg).await?;
-    let vrf = proto_cfg.vrf();
-    Ok(match vrf {
-        Vrf::Any => protocol,
-        _ => Box::new(InVrf { protocol, vrf }),
-    })
-}
-
-async fn build_protocol_anywhere(
-    daemon: &IrisDaemon,
-    cfg: &IrisConfig,
-    proto_cfg: &ProtocolConfig,
-) -> Result<Box<dyn Protocol>> {
-    let roa = Some(daemon.roa_table());
-    match proto_cfg {
-        ProtocolConfig::Static(s) => {
-            let in_filter = cfg.build_filter(s.import_filter.as_deref(), roa)?;
-            let mut specs = Vec::with_capacity(s.routes.len());
-            for r in &s.routes {
-                let (prefix, dest) = r.to_prefix_and_dest()?;
-                specs.push(StaticRouteSpec {
-                    prefix,
-                    dest,
-                    preference: r.preference,
-                });
-            }
-            Ok(Box::new(
-                StaticProtocol::new(
-                    s.name.clone(),
-                    s.table.clone(),
-                    s.preference,
-                    in_filter,
-                    specs,
-                )
-                .with_keep_filtered(s.keep_filtered)
-                .with_import_limit(s.import_limit),
-            ))
-        }
-        ProtocolConfig::Direct(d) => {
-            let table = daemon
-                .get_table(&d.table)
-                .await
-                .with_context(|| format!("unknown table '{}'", d.table))?;
-            let in_filter = cfg.build_filter(d.import_filter.as_deref(), roa)?;
-            Ok(Box::new(DirectProtocol::new(
-                d.name.clone(),
-                d.table.clone(),
-                table.family(),
-                d.preference,
-                Duration::from_secs(d.scan_interval_secs.max(1)),
-                d.interfaces.clone(),
-                d.exclude.clone(),
-                in_filter,
-            )))
-        }
-        ProtocolConfig::Pipe(p) => {
-            let in_filter = cfg.build_filter(p.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_export_filter(p.export_filter.as_deref(), roa)?;
-            Ok(Box::new(
-                PipeProtocol::new(
-                    p.name.clone(),
-                    p.table.clone(),
-                    p.peer_table.clone(),
-                    in_filter,
-                    out_filter,
-                )
-                .with_transparent(p.transparent),
-            ))
-        }
-        ProtocolConfig::Bgp(b) => {
-            let table = daemon
-                .get_table(&b.table)
-                .await
-                .with_context(|| format!("unknown table '{}'", b.table))?;
-            let in_filter = cfg.build_filter(b.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_export_filter(b.export_filter.as_deref(), roa.clone())?;
-            let (secondary_family, secondary_in_filter, secondary_out_filter) =
-                if let Some(ref sec_name) = b.secondary_table {
-                    let sec_tbl = daemon
-                        .get_table(sec_name)
-                        .await
-                        .with_context(|| format!("unknown secondary table '{sec_name}'"))?;
-                    let sec_in =
-                        cfg.build_filter(b.secondary_import_filter.as_deref(), roa.clone())?;
-                    let sec_out =
-                        cfg.build_export_filter(b.secondary_export_filter.as_deref(), roa)?;
-                    (Some(sec_tbl.family()), Some(sec_in), Some(sec_out))
-                } else {
-                    (None, None, None)
-                };
-            Ok(Box::new(BgpProtocol::new(BgpPeerConfig {
-                name: b.name.clone(),
-                table: b.table.clone(),
-                family: table.family(),
-                local_as: b.local_as,
-                peer_as: b.peer_as,
-                peer_external: b.peer_external,
-                peer_addr: b.peer_addr,
-                peer_interface: b.peer_interface.clone(),
-                peer_port: b.peer_port,
-                listen_addr: Some(b.effective_listen_addr()),
-                passive: b.passive,
-                local_addr: b.local_addr,
-                tcp_auth: b.tcp_auth.clone(),
-                hold_time: b.hold_time,
-                preference: b.preference,
-                next_hop_self: b.next_hop_self,
-                next_hop_keep: b.next_hop_keep,
-                rs_client: b.rs_client,
-                enforce_first_as: b.enforce_first_as,
-                igp_table: b.igp_table.clone(),
-                rr_client: b.rr_client,
-                rr_cluster_id: b.rr_cluster_id,
-                graceful_restart: b.graceful_restart,
-                gr_time: b.gr_time,
-                long_lived_gr: b.long_lived_gr,
-                long_lived_gr_time: b.long_lived_gr_time,
-                bfd: b.bfd,
-                rpki_reload: b.rpki_reload,
-                graceful_notification: b.graceful_notification,
-                honor_blackhole: b.honor_blackhole,
-                send_validation_state: b.send_validation_state,
-                orf: b.orf.clone(),
-                secondary_orf: b.secondary_orf.clone(),
-                damping: b.damping,
-                keep_filtered: b.keep_filtered,
-                add_path_rx: b.add_path_rx,
-                add_path_tx: b.add_path_tx,
-                multihop: b.multihop,
-                ttl_security: b.ttl_security,
-                extended_next_hop: b.extended_next_hop,
-                extended_messages: b.extended_messages,
-                link_state: b.link_state,
-                flow_spec: b.flow_spec,
-                overlays: b.overlays.clone(),
-                confederation: b.confederation,
-                confederation_member: b.confederation_member,
-                aigp: b.aigp,
-                prefer_older: b.prefer_older,
-                local_role: b.local_role,
-                allow_local_as: b.allow_local_as,
-                allow_as_sets: b.allow_as_sets,
-                previous_as: b.previous_as,
-                bgpsec: b.bgpsec.as_ref().map(read_bgpsec).transpose()?,
-                labels: b.labels.clone(),
-                send_hold_time: b.send_hold_time,
-                graceful_shutdown: b.graceful_shutdown,
-                graceful_shutdown_auto_lp: b.graceful_shutdown_auto_lp,
-                peer_range: b.peer_range.as_deref().map(NetAddr::from_str).transpose()?,
-                labeled: b.labeled,
-                secondary_labeled: b.secondary_labeled,
-                segment_routing: b.segment_routing.clone(),
-                vpn_next_hop_self: b.vpn_next_hop_self,
-                srv6: b.srv6,
-                srv6_sid: b.srv6_sid.clone(),
-                secondary_srv6_sid: b.secondary_srv6_sid.clone(),
-                secondary_table: b.secondary_table.clone(),
-                secondary_family,
-                secondary_local_addr: b.secondary_local_addr,
-                secondary_igp_table: b.secondary_igp_table.clone(),
-                secondary_preference: b.secondary_preference,
-                secondary_next_hop_self: b.secondary_next_hop_self,
-                secondary_next_hop_keep: b.secondary_next_hop_keep,
-                secondary_add_path_rx: b.secondary_add_path_rx,
-                secondary_add_path_tx: b.secondary_add_path_tx,
-                secondary_keep_filtered: b.secondary_keep_filtered,
-                secondary_import_limit: b.secondary_import_limit,
-                secondary_receive_limit: b.secondary_receive_limit,
-                secondary_export_limit: b.secondary_export_limit,
-                secondary_in_filter,
-                secondary_out_filter,
-                import_limit: b.import_limit,
-                receive_limit: b.receive_limit,
-                export_limit: b.export_limit,
-                in_filter,
-                out_filter,
-            })))
-        }
-        ProtocolConfig::Ospf(o) => {
-            let in_filter = cfg.build_filter(o.import_filter.as_deref(), roa.clone())?;
-            let export_filter = match o.export_filter.as_deref() {
-                Some(name) => Some(cfg.build_filter(Some(name), roa)?),
-                None => None,
-            };
-            Ok(Box::new(OspfProtocol::new(OspfConfig {
-                name: o.name.clone(),
-                table: o.table.clone(),
-                preference: o.preference,
-                link_state: o.link_state,
-                settings: ospf_settings(o),
-                in_filter,
-                export_filter,
-            })))
-        }
-        ProtocolConfig::Vrrp(v) => Ok(Box::new(VrrpProtocol::new(VrrpConfig {
-            name: v.name.clone(),
-            table: v.table.clone(),
-            interface: v.interface.clone(),
-            vrid: v.vrid,
-            addresses: v.addresses.clone(),
-            priority: v.priority,
-            interval: (v.interval_ms / 10) as u16,
-            preempt: v.preempt,
-            version: v.version,
-        }))),
-        ProtocolConfig::Radv(r) => Ok(Box::new(RadvProtocol::new(RadvConfig {
-            name: r.name.clone(),
-            table: r.table.clone(),
-            interfaces: r.interfaces.clone(),
-        }))),
-        ProtocolConfig::More(more) => {
-            let mut channels = Vec::new();
-            for c in &more.channels {
-                channels.push(ChannelSettings {
-                    table: c.table.clone(),
-                    family: c.family,
-                    preference: c.preference,
-                    in_filter: cfg.build_filter(c.import_filter.as_deref(), roa.clone())?,
-                    out_filter: cfg.build_export_filter(c.export_filter.as_deref(), roa.clone())?,
-                });
-            }
-            Ok(more::build(more, channels, cfg.router_id))
-        }
-        ProtocolConfig::Flowspec(f) => Ok(Box::new(FlowProtocol::new(FlowConfig {
-            name: f.name.clone(),
-            table: f.table.clone(),
-            rules: f.rules.clone(),
-            nftables: f.nftables,
-        }))),
-        ProtocolConfig::Bfd(b) => {
-            let neighbors = b
-                .neighbors
-                .iter()
-                .map(|n| BfdNeighborConfig {
-                    peer_addr: n.peer_addr,
-                    min_tx_ms: n.timers.min_tx_ms,
-                    min_rx_ms: n.timers.min_rx_ms,
-                    multiplier: n.timers.multiplier,
-                    auth: n.auth.clone(),
-                    demand: n.demand_secs.map(|s| Duration::from_secs(s.into())),
-                    echo: n.echo,
-                    interface: n.interface.clone(),
-                })
-                .collect();
-            Ok(Box::new(BfdProtocol::new(BfdConfig {
-                name: b.name.clone(),
-                table: b.table.clone(),
-                bind_addr: b.bind_addr,
-                neighbors,
-                auth: b.auth.clone(),
-                demand: b.demand_secs.map(|s| Duration::from_secs(s.into())),
-            })))
-        }
-        ProtocolConfig::Rpki(r) => {
-            let mut static_roas = Vec::with_capacity(r.static_roas.len());
-            for entry in &r.static_roas {
-                static_roas.push(entry.to_record()?);
-            }
-            let mut static_keys = Vec::with_capacity(r.router_keys.len());
-            for (asn, file) in &r.router_keys {
-                let (id, key) = read_key(file, router_key::read_public)?;
-                static_keys.push(RouterKeyRecord { asn: *asn, id, key });
-            }
-            let static_aspas = r
-                .static_aspas
-                .iter()
-                .map(|(customer, providers)| AspaRecord {
-                    customer: *customer,
-                    providers: providers.iter().copied().collect(),
-                });
-            let ssh = r.ssh.as_ref().map(|ssh| iris_rpki::Ssh {
-                user: ssh.user.clone(),
-                private_key: ssh.private_key.clone().into(),
-                known_hosts: ssh.known_hosts.as_ref().map(PathBuf::from),
-            });
-            let interval = |i: iris_config::RpkiInterval| iris_rpki::Interval {
-                secs: i.secs,
-                keep: i.keep,
-            };
-            Ok(Box::new(RpkiProtocol::new(RpkiConfig {
-                name: r.name.clone(),
-                table: r.table.clone(),
-                server: r
-                    .server
-                    .clone()
-                    .map(|(host, port)| iris_rpki::Server { host, port, ssh }),
-                refresh: interval(r.refresh),
-                retry: interval(r.retry),
-                expire: interval(r.expire),
-                min_version: r.min_version,
-                max_version: r.max_version,
-                ignore_max_length: r.ignore_max_length,
-                roa_tables: r.roa_tables.clone(),
-                static_roas,
-                static_aspas: static_aspas.collect(),
-                static_keys,
-            })))
-        }
-        ProtocolConfig::Mrt(m) => {
-            let inferred_as = m.local_as.or_else(|| {
-                cfg.protocols.iter().find_map(|p| match p {
-                    ProtocolConfig::Bgp(b) => Some(b.local_as),
-                    _ => None,
-                })
-            });
-            Ok(Box::new(MrtProtocol::new(MrtConfig {
-                name: m.name.clone(),
-                table: m.table.clone(),
-                filename: PathBuf::from(&m.filename),
-                period_secs: m.period_secs,
-                local_as: inferred_as,
-            })))
-        }
-        ProtocolConfig::Bmp(b) => Ok(Box::new(BmpProtocol::new(BmpConfig {
-            name: b.name.clone(),
-            table: b.table.clone(),
-            collector: b.collector,
-            sys_name: b.sys_name.clone(),
-            local_as: b.local_as,
-            loc_rib: b.loc_rib,
-            adj_rib_in: b.adj_rib_in,
-            adj_rib_out: b.adj_rib_out,
-            statistics_interval: b.statistics_interval.map(Duration::from_secs),
-        }))),
-        ProtocolConfig::Aggregator(a) => {
-            let in_filter = cfg.build_filter(a.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_export_filter(a.export_filter.as_deref(), roa)?;
-            let mut summaries = Vec::with_capacity(a.summaries.len());
-            for s in &a.summaries {
-                summaries.push(AggregateRule {
-                    summary_prefix: NetAddr::from_str(&s.prefix)?,
-                    preference: s.preference,
-                    as_set: s.as_set,
-                    summary_only: s.summary_only,
-                    min_contributors: s.min_contributors,
-                });
-            }
-            Ok(Box::new(AggregatorProtocol::new(AggregatorConfig {
-                name: a.name.clone(),
-                table: a.table.clone(),
-                default_preference: a.preference,
-                local_as: a.local_as,
-                summaries,
-                in_filter,
-                out_filter,
-            })))
-        }
-        ProtocolConfig::Ldp(l) => {
-            let mut families = Vec::new();
-            for ch in &l.channels {
-                let table = daemon
-                    .get_table(&ch.table)
-                    .await
-                    .with_context(|| format!("unknown table '{}'", ch.table))?;
-                let filter = ch.export_filter.as_deref();
-                families.push(iris_ldp::FamilyConfig {
-                    family: table.family(),
-                    table: ch.table.clone(),
-                    filter: cfg.build_filter(filter, roa.clone())?,
-                    transport: ch.transport_address,
-                });
-            }
-            let interfaces = l.interfaces.iter().map(|i| iris_ldp::InterfaceConfig {
-                name: i.name.clone(),
-                hello_interval: i.hello_interval,
-                hold_time: i.hold_time,
-            });
-            Ok(Box::new(LdpProtocol::new(LdpConfig {
-                name: l.name.clone(),
-                families,
-                interfaces: interfaces.collect(),
-                keep_alive: l.keepalive_time,
-                prefer_ipv4: l.prefer_ipv4,
-                targeted: l.targeted,
-                passwords: l.passwords.clone(),
-            })))
-        }
-        ProtocolConfig::Babel(b) => {
-            let mut channels = Vec::new();
-            for c in std::iter::once(&b.channel).chain(&b.second) {
-                let table = daemon.get_table(&c.table).await;
-                let table = table.with_context(|| format!("unknown table '{}'", c.table))?;
-                channels.push(BabelChannel {
-                    table: c.table.clone(),
-                    family: table.family(),
-                    preference: c.preference,
-                    in_filter: cfg.build_filter(c.import_filter.as_deref(), roa.clone())?,
-                    out_filter: cfg.build_export_filter(c.export_filter.as_deref(), roa.clone())?,
-                });
-            }
-            let peers = b.peers.iter().map(|p| BabelPeerConfig {
-                endpoint: p.endpoint,
-                gateway: p.gateway,
-                interface: p.interface.clone(),
-                rxcost: p.rxcost,
-                delay_cost: p.delay_cost,
-            });
-            let interfaces = b.interfaces.iter().map(|i| BabelInterfaceConfig {
-                pattern: i.pattern.clone(),
-                rxcost: i.rxcost,
-                delay_cost: i.delay_cost,
-            });
-            Ok(Box::new(BabelProtocol::new(BabelConfig {
-                name: b.name.clone(),
-                bind_addr: b.bind_addr,
-                hello_interval_secs: b.hello_interval_secs,
-                update_interval_secs: b.update_interval_secs,
-                channel: channels.remove(0),
-                second: channels.pop(),
-                peers: peers.collect(),
-                interfaces: interfaces.collect(),
-                auth: b.auth.clone(),
-            })))
-        }
-        ProtocolConfig::Kernel(k) => {
-            let table = daemon
-                .get_table(&k.table)
-                .await
-                .with_context(|| format!("unknown table '{}'", k.table))?;
-            let in_filter = cfg.build_filter(k.import_filter.as_deref(), roa.clone())?;
-            let out_filter = cfg.build_export_filter(k.export_filter.as_deref(), roa)?;
-            Ok(Box::new(
-                KernelProtocol::new(
-                    k.name.clone(),
-                    k.table.clone(),
-                    table.family(),
-                    k.kernel_table,
-                    k.preference,
-                    k.learn,
-                    k.persist,
-                    k.ecmp_limit,
-                    in_filter,
-                    out_filter,
-                )
-                .with_metric(k.metric)
-                .with_preferred_source(k.preferred_source)
-                .with_scan_time_secs(k.scan_time_secs),
-            ))
-        }
-    }
-}
-
 #[tokio::main]
-async fn main() -> Result<ExitCode> {
+async fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(Command::Convert { input, output }) = &cli.command {
-        return convert(input, output.as_deref());
-    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -1433,7 +814,7 @@ async fn main() -> Result<ExitCode> {
 
     if cli.parse_only {
         info!(config = %cli.config.display(), "configuration is valid");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     }
 
     let (socket_path, active_control_socket) = match cli.socket {
@@ -1524,7 +905,7 @@ async fn main() -> Result<ExitCode> {
         return Err(replace_process(daemon.restart().sequence()));
     }
     info!("irisd exited cleanly");
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// The file that this program came from, or the one that has taken its place since then.
@@ -1635,7 +1016,7 @@ async fn run_signal_loop(cancel: tokio_util::sync::CancellationToken, reconf: Ar
 mod tests {
     use super::*;
     use iris_rpc::{RpcRequest, RpcResponse};
-    use iris_types::{NetAddr, RoaStatus};
+    use iris_types::RoaStatus;
 
     #[tokio::test]
     async fn irisd_unix_rpc_lifecycle_and_hitless_reload() {
@@ -1754,7 +1135,7 @@ kernel kernel4 {{
         let roa_resp = iris_rpc::send_unix(
             &sock_path,
             &RpcRequest::CheckRoa {
-                prefix: NetAddr::from_str("203.0.113.0/24").unwrap(),
+                prefix: "203.0.113.0/24".parse().unwrap(),
                 asn: 65001,
             },
         )

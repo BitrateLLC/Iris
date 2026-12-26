@@ -1,7 +1,7 @@
 //! Bidirectional Forwarding Detection (BFD) protocol (RFC 5880).
 //!
-//! Analogous to BIRD's `proto/bfd`. Runs asynchronous UDP control sessions with
-//! millisecond-level liveness detection and state-change watch notifications.
+//! Runs asynchronous UDP control sessions with millisecond-level liveness detection
+//! and state-change watch notifications.
 
 mod echo;
 pub mod packet;

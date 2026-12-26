@@ -266,25 +266,7 @@ fn where_condition(script: &str) -> Option<&str> {
 }
 
 fn protocol(w: &mut Writer, cfg: &IrisConfig, p: &ProtocolConfig) {
-    let kind = match p {
-        ProtocolConfig::Static(_) => "static",
-        ProtocolConfig::Direct(_) => "direct",
-        ProtocolConfig::Pipe(_) => "pipe",
-        ProtocolConfig::Bgp(_) => "bgp",
-        ProtocolConfig::Ospf(_) => "ospf",
-        ProtocolConfig::Bfd(_) => "bfd",
-        ProtocolConfig::Rpki(_) => "rpki",
-        ProtocolConfig::Mrt(_) => "mrt",
-        ProtocolConfig::Bmp(_) => "bmp",
-        ProtocolConfig::Aggregator(_) => "aggregate",
-        ProtocolConfig::Babel(_) => "babel",
-        ProtocolConfig::Vrrp(_) => "vrrp",
-        ProtocolConfig::Radv(_) => "radv",
-        ProtocolConfig::Ldp(_) => "ldp",
-        ProtocolConfig::Flowspec(_) => "flowspec",
-        ProtocolConfig::More(c) => c.kind.name(),
-        ProtocolConfig::Kernel(_) => "kernel",
-    };
+    let kind = p.kind();
     let header = format!("{kind} {}", p.name());
     let start = w.out.len();
     w.block(&header, |w| {
