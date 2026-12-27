@@ -7,8 +7,15 @@ babel mesh {
     hello-interval 4;
     update-interval 16;
     authentication hmac-sha256 "secret"; # 可以写多条，见下文
-    table main4 { send only direct, babel; }   # 一个块可以同时处理两个地址族
-    table main6 { send only direct, babel; }
+}
+
+table main4 ipv4 {
+    receive from mesh all;
+    send to mesh direct, babel;          # 一个块可以同时处理两个地址族
+}
+table main6 ipv6 {
+    receive from mesh all;
+    send to mesh direct, babel;
 }
 ```
 

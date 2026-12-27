@@ -39,13 +39,18 @@ By default, `bmp` reports the best BGP routes, each under the neighbor it came f
 With `link-state;` in an `ospf` block and in a `bgp` block, BGP tells the neighbor about the routers, links and prefixes that OSPF knows (BGP-LS, RFC 9552, with segment routing according to RFC 9085 and RFC 9514). Controllers use that to compute paths.
 
 ```iris
-ospf core { link-state instance 1; area 0 { interface eth0; } table main4; }   # tells several networks apart; 0 by default
+ospf core { link-state instance 1; area 0 { interface eth0; } }   # tells several networks apart; 0 by default
 bgp controller {
     local as 65001;
     neighbor 10.0.0.9 as 65001;
     link-state;
     extended-messages;                   # for large networks
-    table main4 { receive nothing; send nothing; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from core all;
+    receive from controller nothing;
 }
 ```
 

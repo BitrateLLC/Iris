@@ -14,12 +14,10 @@
 
 ```iris
 router-id 192.0.2.1;
-table main4 ipv4;
 
-kernel k4 { table main4 { receive nothing; send all; } }
+kernel linux4 { kernel-table 254; }
 
 static mine {
-    table main4;
     route 203.0.113.0/24 blackhole;
 }
 
@@ -32,21 +30,26 @@ filter from-peer {
 bgp peer {
     local 192.0.2.1 as 65001;
     neighbor 192.0.2.2 as 65002;
-    table main4 {
-        receive filter from-peer;
-        send only static;
+    ipv4 {
         accept-limit 1000 action block;
     }
+}
+
+table main4 ipv4 {
+    receive from mine all;
+    receive from peer filter from-peer;
+    send to linux4 all;
+    send to peer static;
 }
 ```
 
 - `router-id` 是标识本路由器的编号，写法与 IPv4 地址相同，一般用本机的某个地址。
-- `table` 创建其他配置块使用的路由表，名称可以自己取。
-- `kernel` 把 Iris 的路由写进 Linux 的路由表。`receive nothing` 表示不读取其他程序写入的路由。
+- `kernel` 把 Iris 的路由写进 Linux 的路由表。254 是主路由表的编号，也就是 `ip route` 显示的那张。
 - `static` 为自己的前缀生成路由。没有更具体的路由时，`blackhole` 会丢弃发往这些地址的报文，避免它们来回绕圈。
 - `from-peer` 决定接受什么：不要过大或过小的前缀，不要私有地址，也不要自己的前缀。
-- `bgp` 是会话本身。`send only static` 表示只宣告静态路由。**邻居属于其他 AS 时，`receive` 和 `send` 都必须写明**，以免误宣告。
+- `bgp` 是会话本身。`ipv4` 表示交换 IPv4 路由。
 - `accept-limit` 限制最多接受 1000 条路由，防止对方发来的路由远超预期。
+- `table` 创建一张路由表，并写明哪些路由进来、哪些出去。**没有写的就不会发生**：邻居只会收到静态路由。
 
 ## 检查并启动
 
@@ -58,17 +61,17 @@ sudo systemctl enable --now iris
 配置有错时，第一条命令会指出是哪一行：
 
 ```text
-/etc/iris/iris.conf:23: unknown option `accept-limt` in `bgp peer table main4`; did you mean `accept-limit`?
+/etc/iris/iris.conf:19: unknown option `accept-limt` in `bgp peer ipv4`; did you mean `accept-limit`?
 ```
 
 ## 查看会话
 
 ```text
 $ sudo irisctl show protocols
-Name  Proto   Table    State  Since     Info
-k4    kernel  main4  up     00:00:10  table 254 (2 routes installed)
-mine  static  main4  up     00:00:10  1/1 static routes active
-peer  bgp     main4  up     00:00:09  Established AS65002 (rx:2, tx:1)
+Name    Proto   Table  State  Since     Info
+linux4  kernel  main4  up     00:00:10  table 254 (2 routes installed)
+mine    static  main4  up     00:00:10  1/1 static routes active
+peer    bgp     main4  up     00:00:09  Established AS65002 (rx:2, tx:1)
 ```
 
 `Established` 表示会话已经建立。`rx` 是邻居发来的路由数，`tx` 是发给邻居的路由数。如果一直停在 `Connect`，见[故障排查](./troubleshooting#bgp-会话建立不起来)。
@@ -93,14 +96,14 @@ blackhole 203.0.113.0/24 proto 199 metric 32
 
 ## 修改配置
 
-被拒绝的路由默认不保留。想看到它们，就在 `receive` 那一行下面加上 `keep-filtered;`，然后先看看这个改动会带来什么：
+被拒绝的路由默认不保留。想看到它们，就在 `accept-limit` 那一行下面加上 `keep-filtered;`，然后先看看这个改动会带来什么：
 
 ```text
 $ sudo irisctl configure --check
 would restart: peer
 
   bgp peer {
-      table main4 {
+      ipv4 {
 +         keep-filtered;
       }
   }

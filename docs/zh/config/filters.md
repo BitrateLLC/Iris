@@ -17,20 +17,23 @@ filter from-peer {
 
 ## 用在哪里
 
-写在协议的 `table` 块里，跟在 `receive` 或 `send` 后面；也可以用在 `pipe` 里：
+写在路由表的块里，跟在 `receive from <名称>` 或 `send to <名称>` 后面；也可以用在 `pipe` 里：
 
 ```iris
 bgp peer {
     local as 65001;
     neighbor 192.0.2.2 as 65002;
-    table main4 {
-        receive filter from-peer;        # 具名过滤器
-        send where net ~ [ 203.0.113.0/24 ];   # 只接受符合条件的
-    }
-    table main6 {
-        receive filter { if net.len > 48 then reject; accept; }   # 直接写在这里
-        send only static, direct;        # 按来源，不用过滤器
-    }
+    ipv4;
+    ipv6;
+}
+
+table main4 ipv4 {
+    receive from peer filter from-peer;  # 具名过滤器
+    send to peer where net ~ [ 203.0.113.0/24 ];   # 只接受符合条件的
+}
+table main6 ipv6 {
+    receive from peer filter { if net.len > 48 then reject; accept; }   # 直接写在这里
+    send to peer static, direct;         # 按类型或名称，不用过滤器
 }
 ```
 

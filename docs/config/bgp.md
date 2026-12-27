@@ -54,9 +54,7 @@ bgp upstream {
     # confederation-member;              # the neighbor belongs to the same confederation
     # aigp originate;                    # on, off or originate (RFC 7311)
 
-    table main4 {
-        receive filter upstream-in;      # eBGP must state receive and send
-        send only static;
+    ipv4 {
         receive-limit 5000 action disable;  # what to do about too many routes, see below
         accept-limit 1000 action warn;
         send-limit 100;
@@ -70,36 +68,44 @@ bgp upstream {
         orf-receive;                     # let the neighbor filter what is sent to it (RFC 5291)
         orf-send 10.0.0.0/8 max 24;      # ask the neighbor for these prefixes only; repeatable
     }
-    table main6 {
+    ipv6 {
         next-hop-address 2001:db8::1;    # only for the family written second
-        receive all;
-        send nothing;
     }
 }
 
 # Options shared by several sessions. A session's own options win.
 template bgp ibgp {
     local as $MY_AS;
-    table main4 { next-hop-self; receive all; send all; }
+    ipv4 { next-hop-self; }
 }
 bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
+
+table main4 ipv4 {
+    receive from upstream filter upstream-in;
+    receive from ibgp all;
+    send to upstream static;
+    send to ibgp all;
+}
+table main6 ipv6 {
+    receive from upstream all;
+}
 ```
 
 A `local` address and the neighbor must be of the same family.
 
-The two tables do not share options: what `main4` sets does not apply to `main6`. If a template names a table of the same family, the options of both are combined, and the name in the session itself wins.
+`ipv4` and `ipv6` do not share options: what one sets does not apply to the other. If a template has the same block, the options of both are combined, and those of the session itself win.
 
 ## Neighbors
 
 A link-local neighbor needs the name of its interface after a `%`, as in `neighbor fe80::1%wg0 as 65002;`. Its link-local next hops then use that interface. Several neighbors can have the same link-local address on different interfaces. Without the interface, Iris cannot connect to the neighbor, only accept its connections.
 
-With a `range`, Iris waits for connections from any number of neighbors in that prefix. Each gets a session of its own, called `<name>/<address>` in `irisctl show protocols`, with the options and filters of the block. The session disappears a few seconds after the connection is gone. `external` in place of an AS, as in `neighbor 192.0.2.2 external;`, accepts any AS but the own one. A `range` without `as` accepts any AS, so it must state `receive` and `send` too. Several blocks can listen on the same address and port: a neighbor belongs to the block that names its address, else to the one with the longest matching `range`.
+With a `range`, Iris waits for connections from any number of neighbors in that prefix. Each gets a session of its own, called `<name>/<address>` in `irisctl show protocols`, with the options and filters of the block. The session disappears a few seconds after the connection is gone. `external` in place of an AS, as in `neighbor 192.0.2.2 external;`, accepts any AS but the own one. A `range` without `as` accepts any AS, so take care what the table exchanges with it. Several blocks can listen on the same address and port: a neighbor belongs to the block that names its address, else to the one with the longest matching `range`.
 
 ## Next hops
 
-The next hops of routes from iBGP and `multihop` neighbors usually are not in a connected subnet. Iris looks them up in the table of the block, or in `igp-table` if that is set. While there is no route to a next hop, its routes are not used.
+The next hops of routes from iBGP and `multihop` neighbors usually are not in a connected subnet. Iris looks them up in the table that the routes go into, or in `igp-table` if that is set. While there is no route to a next hop, its routes are not used.
 
-With `extended-next-hop`, IPv4 routes can have IPv6 next hops. If `igp-table` is set for the IPv4 table, these are looked up in the `igp-table` of the IPv6 one, else in the IPv6 table itself, or in the main IPv6 table if the session has none.
+With `extended-next-hop`, IPv4 routes can have IPv6 next hops. If the `ipv4` block has an `igp-table`, these are looked up in the `igp-table` of the `ipv6` block. Without that, the IPv6 table of the session is used, or the main IPv6 table if the session has none.
 
 ## Too many routes
 
@@ -127,11 +133,11 @@ Three limits protect against too many routes, each with an `action`:
 
 ## Outbound route filters
 
-`orf-send PREFIX [min N] [max N]` asks the neighbor to announce only matching routes, which saves the work of sending and rejecting the others. It is a request: a neighbor without `orf-receive` (RFC 5291 and 5292) ignores it, so the `receive` policy must still reject what is not wanted. Without `min` and `max` only the prefix itself matches; `max` includes longer ones, up to that length. With `orf-receive`, nothing is sent to a neighbor that announced filters until they arrive.
+`orf-send PREFIX [min N] [max N]` asks the neighbor to announce only matching routes, which saves the work of sending and rejecting the others. It is a request: a neighbor without `orf-receive` (RFC 5291 and 5292) ignores it, so the policy after `receive from` must still reject what is not wanted. Without `min` and `max` only the prefix itself matches; `max` includes longer ones, up to that length. With `orf-receive`, nothing is sent to a neighbor that announced filters until they arrive.
 
 ## Blackholes
 
-`honor-blackhole` installs received routes with the community `65535:666` as blackholes and adds `no-export` to them. **Let the `receive` policy accept such routes only for prefixes that belong to the neighbor**, or it can cut off anyone's traffic. Prefixes as long as /32 or /128 must be accepted as well.
+`honor-blackhole` installs received routes with the community `65535:666` as blackholes and adds `no-export` to them. **Let the policy after `receive from` accept such routes only for prefixes that belong to the neighbor**, or it can cut off anyone's traffic. Prefixes as long as /32 or /128 must be accepted as well.
 
 ## Validation state
 

@@ -336,20 +336,19 @@ mod tests {
 
     #[test]
     fn protocols_that_are_left_out_are_refused() {
-        let peer = "local as 65001; neighbor 192.0.2.2 as 65002; table main4 { receive all; send nothing; }";
+        let peer = "local as 65001; neighbor 192.0.2.2 as 65002; ipv4;";
         let check = |text: &str, compiled: &[&str]| {
-            let cfg =
-                IrisConfig::from_text(&format!("router-id 192.0.2.1; table main4 ipv4; {text}"))
-                    .unwrap();
+            let cfg = IrisConfig::from_text(&format!("router-id 192.0.2.1; {text}")).unwrap();
             check_for(&cfg, compiled).map_err(|e| e.to_string())
         };
-        let bgp = format!("bgp x {{ {peer} }}");
+        let table = "table main4 ipv4 { receive from x all; }";
+        let bgp = format!("bgp x {{ {peer} }} {table}");
         assert_eq!(check(&bgp, &["bgp"]), Ok(()));
         let error = check(&bgp, &["static", "rip"]).unwrap_err();
         assert!(error.starts_with("`bgp x` needs `bgp`"), "{error}");
         assert!(error.ends_with("static, rip"), "{error}");
         // Without BFD, nobody would notice that the option does nothing.
-        let error = check(&format!("bgp x {{ {peer} bfd; }}"), &["bgp"]).unwrap_err();
+        let error = check(&format!("bgp x {{ {peer} bfd; }} {table}"), &["bgp"]).unwrap_err();
         assert!(error.starts_with("`bgp x` needs `bfd`"), "{error}");
         let error = check("sr-policy x { disabled; }", &["bgp"]).unwrap_err();
         assert!(

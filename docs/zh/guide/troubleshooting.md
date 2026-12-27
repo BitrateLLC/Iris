@@ -30,7 +30,7 @@ sudo journalctl -u iris -e       # 发生过什么
 对比 `show protocols` 里的 `rx` 和 `show route` 的结果：
 
 - **`rx:0`**：邻居什么也没发，可能是对方的策略没有放行。
-- **`rx` 很大，表里却是空的**：路由被自己的 `receive` 策略拒绝了。在对应的 `table` 块里加上 `keep-filtered;`，就能看到标着 `[filtered]` 的路由。
+- **`rx` 很大，表里却是空的**：路由被 `receive from` 后面的策略拒绝了，或者没有写这一行。在会话的 `ipv4` 或 `ipv6` 块里加上 `keep-filtered;`，就能看到标着 `[filtered]` 的路由。
 - **过滤器里用了 `roa_check() != ROA_VALID` 或 `= ROA_VALID`**：没有 ROA 时，所有路由都是 `ROA_UNKNOWN`。检查 `rpki` 协议是否已连接，并查看 `irisctl show roa`。
 - **过滤器比较了路由没有的属性**，例如路由没有 MED，却写了 `bgp_med < 100`：路由会被拒绝，日志里有 `filter runtime error`。先用 `defined(bgp_med)` 判断。
 
@@ -38,13 +38,13 @@ sudo journalctl -u iris -e       # 发生过什么
 
 ## 邻居收不到我的路由
 
-- `tx:0` 表示没有路由通过 `send` 策略。`send only static;` 需要有生效的 `static` 路由：下一跳可达，或者是 `blackhole`。
+- `tx:0` 表示没有路由通过 `send to` 后面的策略，或者没有写这一行。`static` 需要有生效的 `static` 路由：下一跳可达，或者是 `blackhole`。
 - 从一个 iBGP 邻居学到的路由不会传给另一个 iBGP 邻居，除非本机是[路由反射器](./examples#内部网络)。
 - 带有 `no-export` 团体属性的路由不会发给其他 AS。
 
 ## Iris 里有路由，内核里没有
 
-- 对应的地址族要有 `kernel` 块，并且它的 `send` 策略放行这些路由。
+- 对应的地址族要有 `kernel` 块，并且路由表要用 `send to` 把路由传给它。
 - 设置了 `preferred-source` 时，该地址必须在某个已启用的接口上。内核拒绝路由时，`show protocols` 会有提示。
 - 在 `ip route` 的输出里，Iris 的路由带有 `proto 199`。如果其他程序写入了相同的前缀，而且度量小于 32，内核会用那一条。
 

@@ -8,15 +8,14 @@
 
 ```iris
 router-id 192.0.2.1;
-table main4 ipv4;
 
 let OWN_AS = 65001;
 let OWN_NETS = [ 203.0.113.0/24 ];
 
 rpki validator { server 127.0.0.1 port 3323; }
 bfd sessions { }
-kernel k4 { table main4 { receive nothing; send all; } }
-static own { table main4; route 203.0.113.0/24 blackhole; }
+kernel linux4 { kernel-table 254; }
+static own { route 203.0.113.0/24 blackhole; }
 
 function is_bogon() -> bool {
     return net ~ [ 0.0.0.0/8+, 10.0.0.0/8+, 100.64.0.0/10+, 127.0.0.0/8+, 169.254.0.0/16+,
@@ -54,11 +53,20 @@ template bgp transit {
 }
 bgp main from transit {
     neighbor 198.51.100.1 as 65010;
-    table main4 { receive filter from-main; send filter to-main; accept-limit 1500000 action restart; }
+    ipv4 { accept-limit 1500000 action restart; }
 }
 bgp backup from transit {
     neighbor 198.51.100.5 as 65020;
-    table main4 { receive filter from-backup; send filter to-backup; accept-limit 1500000 action restart; }
+    ipv4 { accept-limit 1500000 action restart; }
+}
+
+table main4 ipv4 {
+    receive from own all;
+    receive from main filter from-main;
+    receive from backup filter from-backup;
+    send to linux4 all;
+    send to main filter to-main;
+    send to backup filter to-backup;
 }
 ```
 
@@ -73,8 +81,6 @@ bgp backup from transit {
 
 ```iris
 router-id 172.20.0.1;
-table main4 ipv4;
-table main6 ipv6;
 
 let OWN_AS = 4242420001;
 let OWN_NET = 172.20.0.0/26;
@@ -82,16 +88,16 @@ let OWN_NET6 = fd00:1234:5678::/48;
 
 rpki dn42 { server 127.0.0.1 port 8282; refresh 10m; }
 
-kernel k4 {
+kernel linux4 {
+    kernel-table 254;
     preferred-source 172.20.0.1;
-    table main4 { receive nothing; send only bgp; }
 }
-kernel k6 {
+kernel linux6 {
+    kernel-table 254;
     preferred-source fd00:1234:5678::1;
-    table main6 { receive nothing; send only bgp; }
 }
-static own4 { table main4; route 172.20.0.0/26 unreachable; }
-static own6 { table main6; route fd00:1234:5678::/48 unreachable; }
+static own4 { route 172.20.0.0/26 unreachable; }
+static own6 { route fd00:1234:5678::/48 unreachable; }
 
 filter dn42-in4 {
     if net ~ $OWN_NET then reject;
@@ -108,25 +114,34 @@ filter dn42-in6 {
     accept;
 }
 
-template bgp dn42 {
+template bgp dn42-peer {
     local as $OWN_AS;
     extended-next-hop;
     rpki-reload;
     enforce-first-as;
-    table main4 {
-        receive filter dn42-in4;
-        send only static, bgp;
+    ipv4 {
         accept-limit 10000 action block;
     }
-    table main6 {
-        receive filter dn42-in6;
-        send only static, bgp;
+    ipv6 {
         accept-limit 10000 action block;
     }
 }
 
-bgp peer1 from dn42 { neighbor fe80::2%wg-peer1 as 4242420002; }
-bgp peer2 from dn42 { neighbor fe80::3%wg-peer2 as 4242420003; }
+bgp peer1 from dn42-peer { neighbor fe80::2%wg-peer1 as 4242420002; }
+bgp peer2 from dn42-peer { neighbor fe80::3%wg-peer2 as 4242420003; }
+
+table main4 ipv4 {
+    receive from own4 all;
+    receive from dn42-peer filter dn42-in4;
+    send to linux4 bgp;
+    send to dn42-peer static, bgp;
+}
+table main6 ipv6 {
+    receive from own6 all;
+    receive from dn42-peer filter dn42-in6;
+    send to linux6 bgp;
+    send to dn42-peer static, bgp;
+}
 ```
 
 - 邻居的链路本地地址后面用 `%` 接上接口名。`wg-peer1` 自身也要有链路本地地址；WireGuard 的 `AllowedIPs` 要放行所有地址，并设置 `Table = off`，不让 WireGuard 自己添加路由。
@@ -140,7 +155,7 @@ bgp peer2 from dn42 { neighbor fe80::3%wg-peer2 as 4242420003; }
   ```
 
 - **在收到 ROA 之前，`roa_check() != ROA_VALID` 会拒绝所有路由。** ROA 由 StayRTR 之类的程序提供，它读取 dn42 的 ROA 文件，这里监听 8282 端口。如果 `show protocols` 显示 `rx:900`，`show route` 却是空的，先看 `rpki` 那一行。
-- 有多个邻居时，一个邻居的路由会转发给其他邻居。只想宣告自己的前缀就写 `send only static;`。
+- 有多个邻居时，一个邻居的路由会转发给其他邻居。只想宣告自己的前缀就写 `send to dn42-peer own4;`，IPv6 表里写 `own6`。
 
 ## 内部网络
 
@@ -148,12 +163,11 @@ OSPF 负责网络内部的路径，iBGP 负责分发外部路由。这台路由�
 
 ```iris
 router-id 10.0.0.1;
-table main4 ipv4;
 
 let OWN_AS = 65001;
 
 bfd sessions { }
-kernel k4 { table main4 { receive nothing; send all; } }
+kernel linux4 { kernel-table 254; }
 
 ospf core {
     area 0 {
@@ -161,16 +175,22 @@ ospf core {
         interface eth1 { network-type ptp; bfd; }
         interface eth2 { network-type ptp; bfd; }
     }
-    table main4 { send nothing; }
 }
 
 template bgp clients {
     local 10.0.0.1 as $OWN_AS;
     rr-client;
-    table main4 { receive all; send only bgp; next-hop-self ebgp; }
+    ipv4 { next-hop-self ebgp; }
 }
 bgp r2 from clients { neighbor 10.0.0.2 as $OWN_AS; }
 bgp r3 from clients { neighbor 10.0.0.3 as $OWN_AS; }
+
+table main4 ipv4 {
+    receive from core all;
+    receive from clients all;
+    send to linux4 all;
+    send to clients bgp;
+}
 ```
 
 其他路由器使用同样的 `ospf` 块，再加一个会话，不写 `rr-client`：
@@ -179,7 +199,12 @@ bgp r3 from clients { neighbor 10.0.0.3 as $OWN_AS; }
 bgp rr {
     local 10.0.0.2 as 65001;
     neighbor 10.0.0.1 as 65001;
-    table main4 { receive all; send only static, bgp; next-hop-self ebgp; }
+    ipv4 { next-hop-self ebgp; }
+}
+
+table main4 ipv4 {
+    receive from rr all;
+    send to rr static, bgp;
 }
 ```
 

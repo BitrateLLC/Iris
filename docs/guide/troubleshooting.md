@@ -30,7 +30,7 @@ The log says why a session ended, for example with the message of the neighbor.
 Compare `rx` in `show protocols` with `show route`:
 
 - **`rx:0`**: the neighbor sends nothing. Its policy may not let anything through.
-- **`rx` is high, but the table is empty**: your `receive` policy rejects the routes. Add `keep-filtered;` to the `table` block to see them marked `[filtered]`.
+- **`rx` is high, but the table is empty**: the policy after `receive from` rejects the routes, or this line is missing. Add `keep-filtered;` to the `ipv4` or `ipv6` block of the session to see them marked `[filtered]`.
 - **The filter uses `roa_check() != ROA_VALID` or `= ROA_VALID`**: without ROAs, all routes are `ROA_UNKNOWN`. See if the `rpki` protocol is connected, and look at `irisctl show roa`.
 - **The filter compares something that the route does not have**, such as `bgp_med < 100` without a MED: the route is rejected, and the log has a `filter runtime error`. Ask with `defined(bgp_med)` first.
 
@@ -38,13 +38,13 @@ If `show route` says `unreachable` next to routes of BGP, their next hop cannot 
 
 ## The neighbor does not get my routes
 
-- `tx:0` means that no route passes the `send` policy. `send only static;` needs a `static` route that is active: its next hop must be reachable, or it is a `blackhole`.
+- `tx:0` means that no route passes the policy after `send to`, or this line is missing. `static` needs a `static` route that is active: its next hop must be reachable, or it is a `blackhole`.
 - Routes from one iBGP neighbor are not passed on to another, unless this router is a [route reflector](./examples#an-internal-network).
 - Routes with the community `no-export` do not go to other ASes.
 
 ## Routes are in Iris, but not in the kernel
 
-- There has to be a `kernel` block for the address family, with a `send` policy that lets them through.
+- There has to be a `kernel` block for the address family, and the table has to pass the routes on to it with `send to`.
 - With `preferred-source`, that address must be on an interface that is up. `show protocols` says if the kernel refuses routes.
 - `ip route` shows the routes of Iris with `proto 199`. If another program has the same prefix with a metric below 32, the kernel uses that one.
 

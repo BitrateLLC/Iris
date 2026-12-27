@@ -39,13 +39,18 @@ bmp monitor {
 在 `ospf` 块和 `bgp` 块里都写上 `link-state;`，BGP 就会把 OSPF 知道的路由器、链路和前缀告诉邻居（BGP-LS，RFC 9552；分段路由信息依据 RFC 9085、RFC 9514）。控制器用这些信息计算路径。
 
 ```iris
-ospf core { link-state instance 1; area 0 { interface eth0; } table main4; }   # 用于区分多个网络；默认 0
+ospf core { link-state instance 1; area 0 { interface eth0; } }   # 用于区分多个网络；默认 0
 bgp controller {
     local as 65001;
     neighbor 10.0.0.9 as 65001;
     link-state;
     extended-messages;                   # 网络较大时使用
-    table main4 { receive nothing; send nothing; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from core all;
+    receive from controller nothing;
 }
 ```
 

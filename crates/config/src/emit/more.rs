@@ -45,15 +45,20 @@ pub(super) fn more(w: &mut Writer, cfg: &IrisConfig, c: &MoreProtoConfig) {
         }
     }
     for channel in &c.channels {
+        if !c.kind.has_channels() {
+            w.line(format!("table {}", channel.table));
+            continue;
+        }
         w.channel(&channel.table, |w| {
-            w.opt(
-                "preference",
-                channel.preference,
-                c.kind.default_preference(),
-            );
-            w.policy(cfg, "receive", &channel.import_filter);
-            w.policy(cfg, "send", &channel.export_filter);
+            let default = c.kind.default_preference();
+            w.opt("preference", channel.preference, default);
         });
+        w.flow(
+            cfg,
+            (&channel.table, &c.name),
+            &channel.import_filter,
+            &channel.export_filter,
+        );
     }
 }
 

@@ -126,10 +126,7 @@ fn msdp(mut b: Block<'_>) -> Result<Msdp> {
     })
 }
 
-pub(super) fn pim(b: &mut Block<'_>, families: &[AddrFamily]) -> Result<PimSettings> {
-    let &[family] = families else {
-        return Err(b.err("needs either `ipv4;` or `ipv6;`, and another `pim` for the other"));
-    };
+pub(super) fn pim(b: &mut Block<'_>, family: AddrFamily) -> Result<PimSettings> {
     let is_v6 = family == AddrFamily::Ipv6;
     let mut points = Vec::new();
     for mut a in b.take_all("rendezvous-point") {

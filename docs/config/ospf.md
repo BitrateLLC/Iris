@@ -30,7 +30,11 @@ ospf core {
         range 10.2.0.0/16 cost 20;       # for other areas, one network instead of many; or `hide`
         interface eth1;
     }
-    table main4 { send only static; }    # or an IPv6 table in version 3; these routes become external ones
+}
+
+table main4 ipv4 {
+    receive from core all;
+    send to core static;                 # or an IPv6 table in version 3; these routes become external ones
 }
 ```
 

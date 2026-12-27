@@ -36,19 +36,25 @@ ospf core {
         interface eth0;
         interface lo;
     }
-    table main6;
 }
-kernel k6 { table main6 { receive nothing; send only ospf; } }
+kernel linux6 { kernel-table 254; }
 bgp other-end {
     local 2001:db8:f::1 as 65000;
     neighbor 2001:db8:f::2 as 65000;
     srv6;                                # 使用这个邻居通告的段
     extended-next-hop;                   # IPv4 路由使用 IPv6 下一跳
-    table main4 {
+    ipv4 {
         srv6-sid fc00:1::46;             # 发往本机路由的报文送到这个段
-        receive all;
-        send only static;
     }
+}
+
+table main6 ipv6 {
+    receive from core all;
+    send to linux6 ospf;
+}
+table main4 ipv4 {
+    receive from other-end all;
+    send to other-end static;
 }
 ```
 

@@ -17,20 +17,23 @@ filter from-peer {
 
 ## Where filters are used
 
-In the `table` block of a protocol, after `receive` or `send`, and in a `pipe`:
+In the block of a table, after `receive from <name>` or `send to <name>`, and in a `pipe`:
 
 ```iris
 bgp peer {
     local as 65001;
     neighbor 192.0.2.2 as 65002;
-    table main4 {
-        receive filter from-peer;        # a filter with a name
-        send where net ~ [ 203.0.113.0/24 ];   # accept only what matches
-    }
-    table main6 {
-        receive filter { if net.len > 48 then reject; accept; }   # written in place
-        send only static, direct;        # by source, without a filter
-    }
+    ipv4;
+    ipv6;
+}
+
+table main4 ipv4 {
+    receive from peer filter from-peer;  # a filter with a name
+    send to peer where net ~ [ 203.0.113.0/24 ];   # accept only what matches
+}
+table main6 ipv6 {
+    receive from peer filter { if net.len > 48 then reject; accept; }   # written in place
+    send to peer static, direct;         # by kind or name, without a filter
 }
 ```
 

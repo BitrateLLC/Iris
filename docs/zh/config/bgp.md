@@ -54,9 +54,7 @@ bgp upstream {
     # confederation-member;              # 邻居属于同一个联盟
     # aigp originate;                    # on、off 或 originate（RFC 7311）
 
-    table main4 {
-        receive filter upstream-in;      # eBGP 必须写明 receive 和 send
-        send only static;
+    ipv4 {
         receive-limit 5000 action disable;  # 路由过多时怎么办，见下文
         accept-limit 1000 action warn;
         send-limit 100;
@@ -70,36 +68,44 @@ bgp upstream {
         orf-receive;                     # 允许邻居决定向它发送哪些路由（RFC 5291）
         orf-send 10.0.0.0/8 max 24;      # 请邻居只发这些前缀；可以写多条
     }
-    table main6 {
+    ipv6 {
         next-hop-address 2001:db8::1;    # 只能用在写在后面的那个地址族
-        receive all;
-        send nothing;
     }
 }
 
 # 多个会话共用的选项；会话自己写的优先。
 template bgp ibgp {
     local as $MY_AS;
-    table main4 { next-hop-self; receive all; send all; }
+    ipv4 { next-hop-self; }
 }
 bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
+
+table main4 ipv4 {
+    receive from upstream filter upstream-in;
+    receive from ibgp all;
+    send to upstream static;
+    send to ibgp all;
+}
+table main6 ipv6 {
+    receive from upstream all;
+}
 ```
 
 `local` 地址和邻居地址必须属于同一地址族。
 
-两张表的选项互不影响：`main4` 里的设置不会用到 `main6` 上。模板里写了同一地址族的表时，两边的选项合并，表名以会话自己写的为准。
+`ipv4` 和 `ipv6` 的选项互不影响。模板里有同样的块时，两边的选项合并，以会话自己写的为准。
 
 ## 邻居
 
 邻居使用链路本地地址时，要在 `%` 后面写上接口名，例如 `neighbor fe80::1%wg0 as 65002;`。它通告的链路本地下一跳也会走这个接口。不同接口上的邻居可以使用相同的链路本地地址。不写接口时，Iris 无法主动连接，只能等对方连过来。
 
-使用 `range` 时，Iris 等待该前缀内的邻居连接，数量不限。每个邻居都有自己的会话，沿用该配置块的选项和过滤器，在 `irisctl show protocols` 中显示为 `<名称>/<地址>`；连接断开几秒后，会话自动消失。用 `external` 代替 AS（例如 `neighbor 192.0.2.2 external;`）时，接受除本机 AS 以外的任何 AS。`range` 不写 `as` 时会接受任何 AS，因此同样必须写明 `receive` 和 `send`。多个配置块可以监听同一个地址和端口：邻居优先归入写明其地址的配置块，否则归入匹配前缀最长的 `range`。
+使用 `range` 时，Iris 等待该前缀内的邻居连接，数量不限。每个邻居都有自己的会话，沿用该配置块的选项和过滤器，在 `irisctl show protocols` 中显示为 `<名称>/<地址>`；连接断开几秒后，会话自动消失。用 `external` 代替 AS（例如 `neighbor 192.0.2.2 external;`）时，接受除本机 AS 以外的任何 AS。`range` 不写 `as` 时会接受任何 AS，因此要留意路由表与它交换哪些路由。多个配置块可以监听同一个地址和端口：邻居优先归入写明其地址的配置块，否则归入匹配前缀最长的 `range`。
 
 ## 下一跳
 
 从 iBGP 邻居和 `multihop` 邻居学到的路由，下一跳通常不在直连子网内。Iris 会在该地址族的路由表中查找下一跳；设置了 `igp-table` 时则在那张表中查找。找不到去往下一跳的路由时，相应的路由不会被使用。
 
-开启 `extended-next-hop` 后，IPv4 路由可以使用 IPv6 下一跳。如果 IPv4 表设置了 `igp-table`，这类下一跳会使用 IPv6 表的 `igp-table`，没有写就使用 IPv6 表本身；会话没有 IPv6 表时使用 IPv6 主表。
+开启 `extended-next-hop` 后，IPv4 路由可以使用 IPv6 下一跳。如果 `ipv4` 块里写了 `igp-table`，这类下一跳会使用 `ipv6` 块里的 `igp-table`；没有写就使用会话的 IPv6 表，会话没有 IPv6 表时使用 IPv6 主表。
 
 ## 限制路由数量
 
@@ -127,11 +133,11 @@ bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
 
 ## 出站路由过滤
 
-`orf-send 前缀 [min N] [max N]` 请邻居只通告匹配的路由，省去先发送再拒绝的开销。这只是请求：邻居没有开启 `orf-receive`（RFC 5291 和 5292）时会忽略它，所以 `receive` 策略仍然要拒绝不需要的路由。不写 `min` 和 `max` 时只匹配该前缀本身；写了 `max` 就包含不超过该长度的更长前缀。开启 `orf-receive` 后，如果邻居声明要发过滤条件，在收到之前不会向它发送任何路由。
+`orf-send 前缀 [min N] [max N]` 请邻居只通告匹配的路由，省去先发送再拒绝的开销。这只是请求：邻居没有开启 `orf-receive`（RFC 5291 和 5292）时会忽略它，所以 `receive from` 后面的策略仍然要拒绝不需要的路由。不写 `min` 和 `max` 时只匹配该前缀本身；写了 `max` 就包含不超过该长度的更长前缀。开启 `orf-receive` 后，如果邻居声明要发过滤条件，在收到之前不会向它发送任何路由。
 
 ## 黑洞路由
 
-`honor-blackhole` 会把收到的带 `65535:666` 团体字的路由装成黑洞路由，并加上 `no-export`。**`receive` 策略必须只接受属于该邻居的前缀**，否则它可以让任何人断网；同时要放行 /32、/128 这样的长前缀。
+`honor-blackhole` 会把收到的带 `65535:666` 团体字的路由装成黑洞路由，并加上 `no-export`。**`receive from` 后面的策略必须只接受属于该邻居的前缀**，否则它可以让任何人断网；同时要放行 /32、/128 这样的长前缀。
 
 ## 验证状态
 

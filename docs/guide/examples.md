@@ -8,15 +8,14 @@ Announces your own prefix to two providers, prefers the routes of the first one,
 
 ```iris
 router-id 192.0.2.1;
-table main4 ipv4;
 
 let OWN_AS = 65001;
 let OWN_NETS = [ 203.0.113.0/24 ];
 
 rpki validator { server 127.0.0.1 port 3323; }
 bfd sessions { }
-kernel k4 { table main4 { receive nothing; send all; } }
-static own { table main4; route 203.0.113.0/24 blackhole; }
+kernel linux4 { kernel-table 254; }
+static own { route 203.0.113.0/24 blackhole; }
 
 function is_bogon() -> bool {
     return net ~ [ 0.0.0.0/8+, 10.0.0.0/8+, 100.64.0.0/10+, 127.0.0.0/8+, 169.254.0.0/16+,
@@ -54,11 +53,20 @@ template bgp transit {
 }
 bgp main from transit {
     neighbor 198.51.100.1 as 65010;
-    table main4 { receive filter from-main; send filter to-main; accept-limit 1500000 action restart; }
+    ipv4 { accept-limit 1500000 action restart; }
 }
 bgp backup from transit {
     neighbor 198.51.100.5 as 65020;
-    table main4 { receive filter from-backup; send filter to-backup; accept-limit 1500000 action restart; }
+    ipv4 { accept-limit 1500000 action restart; }
+}
+
+table main4 ipv4 {
+    receive from own all;
+    receive from main filter from-main;
+    receive from backup filter from-backup;
+    send to linux4 all;
+    send to main filter to-main;
+    send to backup filter to-backup;
 }
 ```
 
@@ -73,8 +81,6 @@ bgp backup from transit {
 
 ```iris
 router-id 172.20.0.1;
-table main4 ipv4;
-table main6 ipv6;
 
 let OWN_AS = 4242420001;
 let OWN_NET = 172.20.0.0/26;
@@ -82,16 +88,16 @@ let OWN_NET6 = fd00:1234:5678::/48;
 
 rpki dn42 { server 127.0.0.1 port 8282; refresh 10m; }
 
-kernel k4 {
+kernel linux4 {
+    kernel-table 254;
     preferred-source 172.20.0.1;
-    table main4 { receive nothing; send only bgp; }
 }
-kernel k6 {
+kernel linux6 {
+    kernel-table 254;
     preferred-source fd00:1234:5678::1;
-    table main6 { receive nothing; send only bgp; }
 }
-static own4 { table main4; route 172.20.0.0/26 unreachable; }
-static own6 { table main6; route fd00:1234:5678::/48 unreachable; }
+static own4 { route 172.20.0.0/26 unreachable; }
+static own6 { route fd00:1234:5678::/48 unreachable; }
 
 filter dn42-in4 {
     if net ~ $OWN_NET then reject;
@@ -108,25 +114,34 @@ filter dn42-in6 {
     accept;
 }
 
-template bgp dn42 {
+template bgp dn42-peer {
     local as $OWN_AS;
     extended-next-hop;
     rpki-reload;
     enforce-first-as;
-    table main4 {
-        receive filter dn42-in4;
-        send only static, bgp;
+    ipv4 {
         accept-limit 10000 action block;
     }
-    table main6 {
-        receive filter dn42-in6;
-        send only static, bgp;
+    ipv6 {
         accept-limit 10000 action block;
     }
 }
 
-bgp peer1 from dn42 { neighbor fe80::2%wg-peer1 as 4242420002; }
-bgp peer2 from dn42 { neighbor fe80::3%wg-peer2 as 4242420003; }
+bgp peer1 from dn42-peer { neighbor fe80::2%wg-peer1 as 4242420002; }
+bgp peer2 from dn42-peer { neighbor fe80::3%wg-peer2 as 4242420003; }
+
+table main4 ipv4 {
+    receive from own4 all;
+    receive from dn42-peer filter dn42-in4;
+    send to linux4 bgp;
+    send to dn42-peer static, bgp;
+}
+table main6 ipv6 {
+    receive from own6 all;
+    receive from dn42-peer filter dn42-in6;
+    send to linux6 bgp;
+    send to dn42-peer static, bgp;
+}
 ```
 
 - The name of the interface follows the link-local address of the neighbor after a `%`. `wg-peer1` needs a link-local address of its own, and `AllowedIPs` that let everything through, with `Table = off` so that WireGuard sets no routes.
@@ -140,7 +155,7 @@ bgp peer2 from dn42 { neighbor fe80::3%wg-peer2 as 4242420003; }
   ```
 
 - **`roa_check() != ROA_VALID` rejects everything until the ROAs are there.** They come from a program such as StayRTR that serves the ROA file of dn42, here on port 8282. If `show protocols` says `rx:900` but `show route` is empty, look at the line of `rpki` first.
-- With several neighbors, routes from one are passed on to the others. To announce only your own prefix, write `send only static;`.
+- With several neighbors, routes from one are passed on to the others. To announce only your own prefix, write `send to dn42-peer own4;`, and `own6` in the other table.
 
 ## An internal network
 
@@ -148,12 +163,11 @@ OSPF finds the ways inside the network, and iBGP distributes the routes from out
 
 ```iris
 router-id 10.0.0.1;
-table main4 ipv4;
 
 let OWN_AS = 65001;
 
 bfd sessions { }
-kernel k4 { table main4 { receive nothing; send all; } }
+kernel linux4 { kernel-table 254; }
 
 ospf core {
     area 0 {
@@ -161,16 +175,22 @@ ospf core {
         interface eth1 { network-type ptp; bfd; }
         interface eth2 { network-type ptp; bfd; }
     }
-    table main4 { send nothing; }
 }
 
 template bgp clients {
     local 10.0.0.1 as $OWN_AS;
     rr-client;
-    table main4 { receive all; send only bgp; next-hop-self ebgp; }
+    ipv4 { next-hop-self ebgp; }
 }
 bgp r2 from clients { neighbor 10.0.0.2 as $OWN_AS; }
 bgp r3 from clients { neighbor 10.0.0.3 as $OWN_AS; }
+
+table main4 ipv4 {
+    receive from core all;
+    receive from clients all;
+    send to linux4 all;
+    send to clients bgp;
+}
 ```
 
 The other routers have the same `ospf` block and one session, without `rr-client`:
@@ -179,7 +199,12 @@ The other routers have the same `ospf` block and one session, without `rr-client
 bgp rr {
     local 10.0.0.2 as 65001;
     neighbor 10.0.0.1 as 65001;
-    table main4 { receive all; send only static, bgp; next-hop-self ebgp; }
+    ipv4 { next-hop-self ebgp; }
+}
+
+table main4 ipv4 {
+    receive from rr all;
+    send to rr static, bgp;
 }
 ```
 

@@ -14,9 +14,13 @@ nhrp spokes {                            # on the server: no `server` line, but 
     server 10.255.0.1 at 192.0.2.1;      # its address in the tunnel, and where that is
     password "secret";                   # up to 8 bytes, sent in the clear
     holding-time 7200;                   # default
-    table main4;                         # one family per block
 }
-kernel out { table main4 { receive nothing; send all; } }   # also for the direct ways: RTS_NHRP
+kernel out { kernel-table 254; }   # also for the direct ways: RTS_NHRP
+
+table main4 ipv4 {
+    receive from spokes all;             # one family per block
+    send to out all;
+}
 ```
 
 - Routes to the networks behind the others come from elsewhere: BGP through the tunnel, or a static route to the server.

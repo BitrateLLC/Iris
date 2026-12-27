@@ -30,7 +30,11 @@ ospf core {
         range 10.2.0.0/16 cost 20;       # 对其他区域合并成一条通告；也可写 `hide`
         interface eth1;
     }
-    table main4 { send only static; }    # version 3 用 IPv6 表；这些路由成为外部路由
+}
+
+table main4 ipv4 {
+    receive from core all;
+    send to core static;                 # version 3 用 IPv6 表；这些路由成为外部路由
 }
 ```
 

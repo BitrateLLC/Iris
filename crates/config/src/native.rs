@@ -4,7 +4,7 @@
 //! knows out of a [`Block`], and [`Block::finish`] rejects whatever is left, so a misspelled
 //! option is always an error with a line number.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -90,14 +90,13 @@ const TOP_LEVEL: [&str; 26] = [
     "flowspec",
 ];
 
-/// Route sources usable directly after `only`, with their filter constants.
-pub(crate) const SOURCES: [(&str, &str); 13] = [
+/// Kinds of protocols that can stand in a list after `send to <name>`, with their filter constants
+pub(crate) const SOURCES: [(&str, &str); 12] = [
     ("static", "RTS_STATIC"),
     ("direct", "RTS_DIRECT"),
     ("kernel", "RTS_KERNEL"),
     ("bgp", "RTS_BGP"),
     ("ospf", "RTS_OSPF"),
-    ("pipe", "RTS_PIPE"),
     ("babel", "RTS_BABEL"),
     ("aggregate", "RTS_AGGREGATED"),
     ("rsvp", "RTS_RSVP"),
@@ -111,7 +110,33 @@ pub(crate) const SOURCES: [(&str, &str); 13] = [
 const LABELS: RangeInclusive<u32> = 16..=0xf_ffff;
 
 /// For protocols that exchange routes with tables
-const NO_TABLE: &str = "needs a `table <name>;`, or a block `table <name> { ... }` with options";
+const NO_TABLE: &str = "exchanges routes with no table; the block of a table says which, as in \
+                        `table main4 ipv4 { receive from <name> all; }`";
+
+/// Which ways routes can go between tables and protocols of this kind
+fn ways(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "static" | "direct" | "nhrp" | "rsvp" => &["receive"],
+        "ldp" => &["send"],
+        "kernel" | "bgp" | "ospf" | "aggregate" | "babel" | "l3vpn" | "rip" | "isis" | "rift" => {
+            &["receive", "send"]
+        }
+        _ => &[],
+    }
+}
+
+/// The begin of a statement in the block of a table, such as `receive from name`
+fn flow_to(way: &str, name: &str) -> String {
+    let word = if way == "send" { "to" } else { "from" };
+    format!("{way} {word} {name}")
+}
+
+/// Words that stand for a policy, so that nothing can have them as its name
+const POLICY_WORDS: [&str; 6] = ["all", "nothing", "none", "only", "filter", "where"];
+
+/// The first line of a filter that came from a list with names. It tells `emit` that it can write
+/// the list again.
+pub(crate) const NAMED_SOURCES: &str = "# from these blocks\n";
 
 type Result<T> = std::result::Result<T, ConfigError>;
 
@@ -126,24 +151,29 @@ pub(crate) fn parse(text: &str, path: &Path) -> Result<IrisConfig> {
     })
 }
 
-/// What options of tables were called before
+const RECEIVE_FROM: &str = "`receive from <name> ...;` in the block of the table";
+const SEND_TO: &str = "`send to <name> ...;` in the block of the table";
+
+/// What options were called before
 const RENAMED: [(&str, &str); 9] = [
-    (
-        "ipv4",
-        "`table <name> { ... }` with the name of an IPv4 table",
-    ),
-    (
-        "ipv6",
-        "`table <name> { ... }` with the name of an IPv6 table",
-    ),
-    ("import", "`receive`"),
-    ("export", "`send`"),
+    ("receive", RECEIVE_FROM),
+    ("send", SEND_TO),
+    ("import", RECEIVE_FROM),
+    ("export", SEND_TO),
     ("import-limit", "`accept-limit`"),
     ("export-limit", "`send-limit`"),
     ("import-target", "`receive-target`"),
     ("export-target", "`send-target`"),
     ("peer-table", "`from <table> to <table> all;`"),
 ];
+
+/// Says how to write an option now that was called `key` before.
+fn renamed(stmt: &Stmt, key: &str, what: &str) -> Option<ConfigError> {
+    let (_, new) = RENAMED.iter().find(|(old, _)| *old == key)?;
+    let old = stmt.key();
+    let msg = format!("`{old}` in `{what}` is now written {new}");
+    Some(stmt.loc.err(msg))
+}
 
 /// Recognizes the format that Iris used to load, to say what to do instead of only what is wrong.
 fn old_format(text: &str) -> Option<&'static str> {
@@ -343,7 +373,15 @@ struct Block<'a> {
     stmts: &'a [Stmt],
     taken: Vec<bool>,
     known: Vec<&'static str>,
+    /// The tables that a protocol exchanges routes with
+    channels: &'a [Attached],
+    /// In the options for a table: its name
+    table: &'a str,
 }
+
+/// A table that a protocol exchanges routes with, and a statement like `ipv4 { ... }` that has the
+/// options for it. What the block of the table says is among them: `receive all;`
+type Attached = (TableConfig, Stmt);
 
 impl<'a> Block<'a> {
     fn new(loc: Loc, what: String, stmts: &'a [Stmt]) -> Self {
@@ -353,6 +391,8 @@ impl<'a> Block<'a> {
             stmts,
             taken: vec![false; stmts.len()],
             known: Vec::new(),
+            channels: &[],
+            table: "",
         }
     }
 
@@ -471,12 +511,8 @@ impl<'a> Block<'a> {
             "table" if self.what.starts_with("pipe ") => "peer-table",
             key => key,
         };
-        if let Some((_, new)) = RENAMED.iter().find(|(old, _)| *old == key) {
-            let old = stmt.key();
-            let what = &self.what;
-            return Err(stmt
-                .loc
-                .err(format!("`{old}` in `{what}` is now written {new}")));
+        if let Some(error) = renamed(stmt, key, &self.what) {
+            return Err(error);
         }
         Err(stmt.loc.err(format!(
             "unknown option `{}` in `{}`{}",
@@ -906,6 +942,22 @@ struct Channel {
     import: Option<String>,
 }
 
+/// What the block of a table says about a protocol or a template
+struct Flow {
+    table: TableConfig,
+    /// `receive` or `send` and the policy, without the name
+    stmt: Stmt,
+}
+
+/// A policy like `static, my-peer`: which routes of `table` go somewhere
+struct SourceList {
+    loc: Loc,
+    table: String,
+    /// The name of its filter
+    filter: String,
+    words: Vec<String>,
+}
+
 #[derive(Default)]
 struct Builder {
     router_id: Option<Ipv4Addr>,
@@ -919,8 +971,18 @@ struct Builder {
     /// Where each filter's script starts.
     filter_locs: HashMap<String, Loc>,
     protocols: Vec<ProtocolConfig>,
-    protocol_locs: HashMap<String, Loc>,
+    /// Where each protocol and template is
+    names: HashMap<String, Loc>,
+    /// By the name of the protocol or template
+    flows: BTreeMap<String, Vec<Flow>>,
     bgp_templates: HashMap<String, Vec<Stmt>>,
+    /// Which families the sessions with a template have, if there are any sessions
+    template_families: HashMap<String, Vec<AddrFamily>>,
+    /// The sessions with a template
+    template_sessions: HashMap<String, Vec<String>>,
+    source_lists: Vec<SourceList>,
+    /// The protocols that each table takes routes from
+    received: HashMap<String, HashSet<String>>,
     // Filters may be used before they are defined, so uses are checked at the end.
     filter_uses: Vec<(Loc, String)>,
     /// The segments that routes of these families refer to
@@ -957,8 +1019,10 @@ impl Builder {
                 if self.tables.iter().any(|t| t.name == name) {
                     return Err(args.err(format!("table `{name}` is already defined")));
                 }
-                self.tables.push(TableConfig { name, family });
-                args.done()
+                let table = TableConfig { name, family };
+                self.tables.push(table.clone());
+                let block = args.block(format!("table {}", table.name))?;
+                self.table_flows(&table, block)
             }
             "function" => {
                 let Body::Raw(text, _) = &stmt.body else {
@@ -999,7 +1063,9 @@ impl Builder {
                 {
                     return Err(args.err(format!("template `{name}` is already defined")));
                 }
-                Ok(())
+                let what = format!("template bgp {name}");
+                reject_tables(&what, &name, stmts, &self.tables)?;
+                self.new_name(name, &args)
             }
             "static" | "direct" | "kernel" | "pipe" | "bgp" | "ospf" | "bfd" | "rpki" | "mrt"
             | "bmp" | "aggregate" | "babel" | "vrrp" | "radv" | "ldp" | "flowspec" => {
@@ -1039,11 +1105,7 @@ impl Builder {
     fn protocol(&mut self, stmt: &Stmt, mut args: Args<'_>) -> Result<()> {
         let kind = stmt.key();
         let name = self.name(&mut args)?;
-        if let Some(first) = self.protocol_locs.get(&name) {
-            let line = first.line();
-            return Err(args.err(format!("the name `{name}` is already used on line {line}")));
-        }
-        self.protocol_locs.insert(name.clone(), stmt.loc.clone());
+        self.new_name(name.clone(), &args)?;
 
         let what = format!("{kind} {name}");
         if kind == "bgp" && args.eat("from") {
@@ -1056,11 +1118,17 @@ impl Builder {
                 Body::Block(stmts) => stmts.as_slice(),
                 _ => &[],
             };
-            let merged = merge(base, own, &|a, b| {
-                self.table_named(a).map(|t| t.family) == self.table_named(b).map(|t| t.family)
-            });
+            let merged = merge(base, own);
             args.no_more_words()?;
             let mut block = Block::new(stmt.loc.clone(), what, &merged);
+            let channels = self.attach(kind, &name, Some(template), &block)?;
+            self.note_received(&name, &channels);
+            let sessions = self.template_sessions.entry(template.to_string());
+            sessions.or_default().push(name.clone());
+            let used = self.template_families.entry(template.to_string());
+            used.or_default()
+                .extend(channels.iter().map(|(t, _)| t.family));
+            block.channels = &channels;
             let vrf = block.vrf()?;
             let mut bgp = self.bgp(name, block)?;
             bgp.vrf = vrf.unwrap_or_default();
@@ -1072,6 +1140,9 @@ impl Builder {
             return Err(args.err(format!("expected `{what} {{ ... }}`")));
         }
         let mut block = args.block(what)?;
+        let channels = self.attach(kind, &name, None, &block)?;
+        self.note_received(&name, &channels);
+        block.channels = &channels;
         let vrf = block.vrf()?;
         if KINDS.contains(&kind) {
             let more = self.more(kind, name, vrf, block)?;
@@ -1102,6 +1173,377 @@ impl Builder {
             *protocol.vrf_mut().ok_or(useless)? = vrf;
         }
         self.protocols.push(protocol);
+        Ok(())
+    }
+
+    /// Protocols and templates have different names, as tables refer to both.
+    fn new_name(&mut self, name: String, args: &Args<'_>) -> Result<()> {
+        if POLICY_WORDS.contains(&name.as_str()) {
+            return Err(args.err(format!(
+                "`{name}` cannot be a name, as it already means something after `send to`"
+            )));
+        }
+        if let Some(first) = self.names.get(&name) {
+            let line = first.line();
+            return Err(args.err(format!("the name `{name}` is already used on line {line}")));
+        }
+        self.names.insert(name, args.stmt.loc.clone());
+        Ok(())
+    }
+
+    /// Reads which routes go into a table and out of it.
+    fn table_flows(&mut self, table: &TableConfig, mut b: Block<'_>) -> Result<()> {
+        for (key, word) in [("receive", "from"), ("send", "to")] {
+            for mut a in b.take_all(key) {
+                if !a.eat(word) {
+                    return Err(a.err(format!(
+                        "expected `{key} {word} <name>` and which routes, as in \
+                         `{key} {word} my-peer all;`"
+                    )));
+                }
+                let name = self.name(&mut a)?;
+                let flows = self.flows.entry(name).or_default();
+                let is_same = |f: &&Flow| f.table.name == table.name && f.stmt.key() == key;
+                if let Some(first) = flows.iter().find(is_same) {
+                    let line = first.stmt.loc.line();
+                    let name = &a.stmt.words[2].text;
+                    return Err(a.err(format!(
+                        "`{key} {word} {name}` is already set on line {line}"
+                    )));
+                }
+                let mut stmt = a.stmt.clone();
+                stmt.words.drain(1..3);
+                flows.push(Flow {
+                    table: table.clone(),
+                    stmt,
+                });
+            }
+        }
+        b.finish()
+    }
+
+    /// Finds the tables that a protocol exchanges routes with, in the order of its `ipv4` and
+    /// `ipv6` blocks. What a table says about the protocol replaces what it says about the
+    /// template.
+    fn attach(
+        &self,
+        kind: &str,
+        name: &str,
+        template: Option<&str>,
+        block: &Block<'_>,
+    ) -> Result<Vec<Attached>> {
+        let what = &block.what;
+        let ways = ways(kind);
+        let named = |name: &str| self.flows.get(name).map_or(&[][..], Vec::as_slice);
+        let own = named(name);
+        let is_family = |s: &&Stmt| matches!(s.key(), "ipv4" | "ipv6");
+        if let Some(flow) = own.iter().find(|f| !ways.contains(&f.stmt.key())) {
+            return Err(flow.stmt.loc.err(match (kind, ways) {
+                ("pipe", _) => {
+                    format!(
+                        "`{what}` itself says what it passes on: `from <table> to <table> all;`"
+                    )
+                }
+                ("mrt" | "bmp" | "pim", _) => {
+                    format!("`{what}` has no routes; it only needs `table <name>;` in its block")
+                }
+                (_, []) => format!("`{what}` does not exchange routes with tables"),
+                (_, [way, ..]) => {
+                    format!("`{what}` only works with `{}`", flow_to(way, name))
+                }
+            }));
+        }
+        if ways.is_empty() {
+            let is_table = |s: &&Stmt| is_family(s) || s.key() == "table";
+            return match block.stmts.iter().find(is_table) {
+                Some(stmt) if !matches!(kind, "pipe" | "mrt" | "bmp" | "pim") => Err(stmt
+                    .loc
+                    .err(format!("`{what}` does not exchange routes with tables"))),
+                _ => Ok(Vec::new()),
+            };
+        }
+        reject_tables(what, name, block.stmts, &self.tables)?;
+
+        let mut families: Vec<(AddrFamily, Option<&Stmt>)> = Vec::new();
+        for stmt in block.stmts.iter().filter(is_family) {
+            let family = match stmt.key() {
+                "ipv4" => AddrFamily::Ipv4,
+                _ => AddrFamily::Ipv6,
+            };
+            if let Some((_, Some(first))) = families.iter().find(|(f, _)| *f == family) {
+                let line = first.loc.line();
+                return Err(stmt
+                    .loc
+                    .err(format!("`{family}` is already set on line {line}")));
+            }
+            families.push((family, Some(stmt)));
+        }
+        for family in [AddrFamily::Ipv4, AddrFamily::Ipv6] {
+            if families.iter().all(|(f, _)| *f != family) {
+                families.push((family, None));
+            }
+        }
+
+        let mut channels: Vec<Attached> = Vec::new();
+        let mut left_out = None;
+        for (family, options) in families {
+            let mut flows: Vec<&Flow> = Vec::new();
+            for way in ways {
+                let of = |name| {
+                    let is_wanted = |f: &&Flow| f.table.family == family && f.stmt.key() == *way;
+                    named(name).iter().filter(is_wanted)
+                };
+                let before = flows.len();
+                flows.extend(of(name));
+                if flows.len() == before {
+                    flows.extend(template.into_iter().flat_map(of));
+                }
+            }
+            let Some(first) = flows.first() else {
+                if let Some(stmt) = options {
+                    let inside = match &stmt.body {
+                        Body::Block(stmts) => stmts.as_slice(),
+                        _ => &[],
+                    };
+                    let is_policy =
+                        |s: &&Stmt| matches!(s.key(), "receive" | "send" | "import" | "export");
+                    let old = inside.iter().find(is_policy);
+                    let what_inside = format!("{what} {family}");
+                    if let Some(error) = old.and_then(|s| renamed(s, s.key(), &what_inside)) {
+                        return Err(error);
+                    }
+                    // The usual way for what is only there to get routes
+                    let way = if kind == "kernel" { "send" } else { ways[0] };
+                    return Err(stmt.loc.err(format!(
+                        "no table says what to do with the {family} routes of `{what}`; add \
+                         `{} all;` to the block of an {family} table",
+                        flow_to(way, name)
+                    )));
+                }
+                continue;
+            };
+            let table = &first.table;
+            if kind == "bgp" && options.is_none() {
+                let error = block.err(format!(
+                    "needs `{family};` to exchange the routes of table `{}` with the neighbor",
+                    table.name
+                ));
+                if own.iter().any(|f| f.table.family == family) {
+                    return Err(error);
+                }
+                // Not every session with the template has to exchange routes of both families.
+                left_out.get_or_insert(error);
+                continue;
+            }
+            if let Some(other) = flows.iter().find(|f| f.table.name != table.name) {
+                let line = first.stmt.loc.line();
+                return Err(other.stmt.loc.err(format!(
+                    "`{what}` already uses the {family} table `{}` on line {line}, and only one \
+                     for each address family is possible",
+                    table.name
+                )));
+            }
+
+            let mut stmts = Vec::new();
+            if let Some(options) = options {
+                let options = Args::new(options).block(format!("{what} {family}"))?;
+                stmts.extend_from_slice(options.stmts);
+                if let Some(old) = stmts.iter().find(|s| matches!(s.key(), "receive" | "send")) {
+                    let key = old.key();
+                    return Err(old.loc.err(format!(
+                        "`{key}` does not go here, but as `{} ...;` into the block of table `{}`",
+                        flow_to(key, name),
+                        table.name
+                    )));
+                }
+            }
+            // Without a statement for it, nothing is taken. Protocols do the same for `send`, but
+            // for OSPF it matters if there is one.
+            if ways.contains(&"receive") && flows.iter().all(|f| f.stmt.key() != "receive") {
+                let word = |text: &str| Word {
+                    text: text.into(),
+                    quoted: false,
+                    line: block.loc.line(),
+                };
+                stmts.push(Stmt {
+                    loc: block.loc.clone(),
+                    words: vec![word("receive"), word(REJECT_ALL_FILTER)],
+                    body: Body::None,
+                });
+            }
+            stmts.extend(flows.iter().map(|f| f.stmt.clone()));
+            channels.push((
+                table.clone(),
+                Stmt {
+                    loc: options.map_or(&block.loc, |s| &s.loc).clone(),
+                    words: vec![Word {
+                        text: family.to_string(),
+                        quoted: false,
+                        line: block.loc.line(),
+                    }],
+                    body: Body::Block(stmts),
+                },
+            ));
+        }
+        if let (true, Some(error)) = (channels.is_empty(), left_out) {
+            return Err(error);
+        }
+        // For BGP, the first one is the main family of the session. The others do not care, so
+        // that moving a block changes nothing.
+        if kind != "bgp" {
+            channels.sort_by_key(|(table, _)| table.family != AddrFamily::Ipv4);
+        }
+        Ok(channels)
+    }
+
+    /// Checks what tables say about templates, also if no session uses it. Returns the names of
+    /// filters that are only there for this.
+    fn check_template_flows(&mut self) -> Result<Vec<String>> {
+        let mut found = Vec::new();
+        for (name, flows) in &self.flows {
+            if !self.bgp_templates.contains_key(name) {
+                continue;
+            }
+            let families = self.template_families.get(name);
+            for flow in flows {
+                let family = flow.table.family;
+                if families.is_some_and(|f| !f.contains(&family)) {
+                    return Err(flow.stmt.loc.err(format!(
+                        "this does nothing, as no session with the template `{name}` has \
+                         `{family};`"
+                    )));
+                }
+                let what = format!(
+                    "template bgp {name} {} {}",
+                    flow.table.name,
+                    flow.stmt.key()
+                );
+                found.push((flow.stmt.clone(), what, flow.table.name.clone()));
+            }
+        }
+        for (stmt, what, table) in &found {
+            let from = (stmt.key() == "send").then_some(table.as_str());
+            self.policy_of(Args::new(stmt), what.clone(), from)?;
+        }
+        Ok(found.into_iter().map(|(_, what, _)| what).collect())
+    }
+
+    /// Remembers which tables take routes from a protocol.
+    fn note_received(&mut self, protocol: &str, channels: &[Attached]) {
+        for (table, options) in channels {
+            let Body::Block(stmts) = &options.body else {
+                continue;
+            };
+            let policy = stmts.iter().find(|s| s.key() == "receive");
+            let policy = policy.and_then(|s| s.words.get(1));
+            if policy.is_some_and(|w| w.text != REJECT_ALL_FILTER) {
+                let names = self.received.entry(table.name.clone()).or_default();
+                names.insert(protocol.to_string());
+            }
+        }
+    }
+
+    /// Writes the filters of lists like `static, my-peer`, now that all names are known.
+    fn resolve_sources(&mut self) -> Result<()> {
+        // Pipes leave the names of routes as they are.
+        let mut ways = Vec::new();
+        let mut ranges = HashSet::new();
+        for protocol in &self.protocols {
+            let is_open = |f: &Option<String>| f.as_deref() != Some(REJECT_ALL_FILTER);
+            match protocol {
+                ProtocolConfig::Pipe(p) => {
+                    if is_open(&p.export_filter) {
+                        ways.push((&p.table, &p.peer_table));
+                    }
+                    if is_open(&p.import_filter) {
+                        ways.push((&p.peer_table, &p.table));
+                    }
+                }
+                ProtocolConfig::Bgp(b) if b.peer_range.is_some() => {
+                    ranges.insert(b.name.as_str());
+                }
+                _ => {}
+            }
+        }
+        let mut has_more = true;
+        while has_more {
+            has_more = false;
+            for (from, to) in &ways {
+                let names = self.received.get(*from).cloned().unwrap_or_default();
+                let there = self.received.entry((*to).clone()).or_default();
+                let before = there.len();
+                there.extend(names);
+                has_more |= there.len() > before;
+            }
+        }
+
+        for list in std::mem::take(&mut self.source_lists) {
+            let mut kinds: Vec<&str> = Vec::new();
+            let mut names: Vec<&str> = Vec::new();
+            for word in &list.words {
+                let kind = SOURCES.iter().find(|(kind, _)| kind == word);
+                let known = self.names.get(word);
+                let own = std::slice::from_ref(word);
+                let blocks = match (kind, known) {
+                    (Some(_), Some(at)) => {
+                        return Err(list.loc.err(format!(
+                            "`{word}` can mean all `{word}` blocks, or the one with this name on \
+                             line {}; give that another name",
+                            at.line()
+                        )));
+                    }
+                    (Some((_, constant)), None) => {
+                        if !kinds.contains(constant) {
+                            kinds.push(constant);
+                        }
+                        continue;
+                    }
+                    (None, Some(_)) if self.bgp_templates.contains_key(word) => self
+                        .template_sessions
+                        .get(word)
+                        .map_or(&[][..], Vec::as_slice),
+                    (None, Some(_)) => own,
+                    (None, None) => {
+                        let known = self.names.keys().map(String::as_str);
+                        let known: Vec<&str> =
+                            known.chain(SOURCES.iter().map(|(kind, _)| *kind)).collect();
+                        return Err(list.loc.err(format!(
+                            "`{word}` is neither a kind of protocol, such as `static`, nor the \
+                             name of one{}",
+                            suggest(word, &known)
+                        )));
+                    }
+                };
+                let received = self.received.get(&list.table);
+                let is_there = |b: &&String| received.is_some_and(|names| names.contains(*b));
+                let blocks: Vec<&str> =
+                    blocks.iter().filter(is_there).map(String::as_str).collect();
+                if blocks.is_empty() {
+                    return Err(list.loc.err(format!(
+                        "there are no routes from `{word}` in table `{}`, as it does not receive any",
+                        list.table
+                    )));
+                }
+                for block in blocks {
+                    if !names.contains(&block) {
+                        names.push(block);
+                    }
+                }
+            }
+            let mut any = Vec::new();
+            if !kinds.is_empty() {
+                any.push(format!("source ~ [ {} ]", kinds.join(", ")));
+            }
+            any.extend(names.iter().map(|name| match ranges.contains(name) {
+                // Each neighbor has a session of its own.
+                true => format!("proto ~ \"{name}/*\""),
+                false => format!("proto = \"{name}\""),
+            }));
+            let mark = if names.is_empty() { "" } else { NAMED_SOURCES };
+            let script = format!("{mark}if {} then accept; reject;", any.join(" || "));
+            self.filter_locs.insert(list.filter.clone(), list.loc);
+            self.filters.insert(list.filter, FilterConfig { script });
+        }
         Ok(())
     }
 
@@ -1157,29 +1599,22 @@ impl Builder {
         self.tables.iter().find(|t| t.name == name)
     }
 
-    /// Takes the `table` blocks, in the order they are written. There is at most one for each
-    /// address family.
+    /// Takes the tables to exchange routes with and their options. There is at most one table for
+    /// each address family.
     fn channels<'a>(&self, b: &mut Block<'a>) -> Result<Vec<(TableConfig, Block<'a>)>> {
-        let mut found: Vec<(TableConfig, Block<'a>)> = Vec::new();
-        for mut args in b.take_all("table") {
-            let name = args.word("a table name")?;
-            let table = self.known_table(name, &args.stmt.loc)?.clone();
-            let is_same = |(t, _): &&(TableConfig, _)| t.family == table.family;
-            if let Some((first, block)) = found.iter().find(is_same) {
-                let line = block.loc.line();
-                return Err(args.err(format!(
-                    "there already is the {} table `{}` on line {line}, and only one for each \
-                     address family is possible",
-                    first.family, first.name
-                )));
-            }
-            let what = format!("{} table {name}", b.what);
-            found.push((table, args.block(what)?));
-        }
-        Ok(found)
+        // `attach` has looked at them.
+        b.take_all("ipv4");
+        b.take_all("ipv6");
+        let channels = b.channels.iter().map(|(table, options)| {
+            let what = format!("{} {}", b.what, table.family);
+            let mut block = Args::new(options).block(what)?;
+            block.table = &table.name;
+            Ok((table.clone(), block))
+        });
+        channels.collect()
     }
 
-    /// Finishes `b` and returns its only `table` block.
+    /// Finishes `b` and returns its only table.
     fn one_channel<'a>(
         &self,
         b: Block<'a>,
@@ -1188,7 +1623,7 @@ impl Builder {
         let wrong_count = b.err(if channels.is_empty() {
             NO_TABLE
         } else {
-            "only has one table; add a second block with another name for the other"
+            "only deals with one address family; add a second block with another name for the other"
         });
         b.finish()?;
         match <[_; 1]>::try_from(channels) {
@@ -1203,14 +1638,21 @@ impl Builder {
             return Ok(None);
         };
         // Names cannot contain spaces, so this never clashes with a filter from the file.
-        self.policy_of(args, format!("{} {key}", b.what)).map(Some)
+        let from = (key == "send").then_some(b.table);
+        let inline = format!("{} {key}", b.what);
+        self.policy_of(args, inline, from).map(Some)
     }
 
     /// Reads the policy at the end of a statement. If it is written in place, `inline` becomes the
-    /// name of its filter.
-    fn policy_of(&mut self, mut args: Args<'_>, inline: String) -> Result<String> {
+    /// name of its filter. If the routes come from a table, that is `from`.
+    fn policy_of(
+        &mut self,
+        mut args: Args<'_>,
+        inline: String,
+        from: Option<&str>,
+    ) -> Result<String> {
         const WANT: &str = "`all`, `nothing`, `filter <name>`, `filter { ... }`, \
-                            `where <condition>` or `only <sources>`, such as `only static, bgp`";
+                            `where <condition>` or a list like `static, my-peer`";
         let stmt = args.stmt;
         match args.word(WANT)? {
             ACCEPT_ALL_FILTER => {
@@ -1242,34 +1684,41 @@ impl Builder {
                 self.add_filter(inline.clone(), script, stmt.loc.at(*line));
                 Ok(inline)
             }
-            "only" => {
-                let mut text = args
-                    .word("route sources, such as `static, bgp`")?
-                    .to_string();
+            "none" => Err(args.err("`none` is now written `nothing`")),
+            "only" if from.is_some() => {
+                let rest: Vec<&str> = std::iter::from_fn(|| args.word("").ok()).collect();
+                let rest = rest.join(" ");
+                Err(args.err(format!(
+                    "`only` is not needed any more; just write `{rest}`"
+                )))
+            }
+            first => {
+                let mut text = first.to_string();
                 while args.peek().is_some() {
-                    text = text + " " + args.word("a route source")?;
+                    text = text + " " + args.word("a name")?;
                 }
-                let mut sources = Vec::new();
-                for word in text.split(',').map(str::trim) {
-                    let Some((_, constant)) = SOURCES.iter().find(|(name, _)| *name == word) else {
-                        let names: Vec<&str> = SOURCES.iter().map(|(name, _)| *name).collect();
-                        let hint = if word.contains(' ') {
-                            "; put commas between them, as in `only static, bgp`".to_string()
-                        } else {
-                            suggest(word, &names)
-                        };
-                        return Err(args.err(format!("`{word}` is no route source{hint}")));
-                    };
-                    sources.push(*constant);
+                let words: Vec<String> = text.split(',').map(|w| w.trim().to_string()).collect();
+                if let Some(word) = words.iter().find(|w| w.is_empty() || w.contains(' ')) {
+                    return Err(args.err(format!(
+                        "`{word}` is not a policy; expected {WANT}. Put commas between names"
+                    )));
                 }
-                let list = sources.join(", ");
-                let script = format!("if source ~ [ {list} ] then accept; reject;");
-                self.add_filter(inline.clone(), script, stmt.loc.clone());
+                let Some(table) = from else {
+                    return Err(args.err(format!(
+                        "`{text}` is not possible here, as these are the routes of one protocol; \
+                         expected `all`, `nothing`, `filter ...` or `where ...`"
+                    )));
+                };
                 args.done()?;
+                // Not all names are known yet; `resolve_sources` fills in the script.
+                self.source_lists.push(SourceList {
+                    loc: stmt.loc.clone(),
+                    table: table.to_string(),
+                    filter: inline.clone(),
+                    words,
+                });
                 Ok(inline)
             }
-            "none" => Err(args.err("`none` is now written `nothing`")),
-            word => Err(args.invalid(word, &format!("a policy; expected {WANT}"))),
         }
     }
 
@@ -1410,7 +1859,8 @@ impl Builder {
             if ways.len() == 2 {
                 return Err(a.err("both ways are already set"));
             }
-            let policy = self.policy_of(a, format!("{} from {from} to {to}", b.what))?;
+            let inline = format!("{} from {from} to {to}", b.what);
+            let policy = self.policy_of(a, inline, Some(&from))?;
             ways.push((from, to, policy));
         }
         let missing = b.err(format!("needs {WANT}"));
@@ -2264,6 +2714,7 @@ impl Builder {
     }
 
     fn finish(mut self, start: &Loc) -> Result<IrisConfig> {
+        let only_checked = self.check_template_flows()?;
         for (loc, name) in &self.filter_uses {
             if !self.filters.contains_key(name) {
                 let names: Vec<&str> = self.filters.keys().map(String::as_str).collect();
@@ -2271,6 +2722,21 @@ impl Builder {
                 return Err(loc.err(format!("there is no filter `{name}`{hint}")));
             }
         }
+
+        let unknown = self.flows.iter();
+        let unknown = unknown.filter(|(name, _)| !self.names.contains_key(*name));
+        if let Some((name, flows)) = unknown.min_by_key(|(_, flows)| flows[0].stmt.loc.line()) {
+            let hint = if self.table_named(name).is_some() {
+                "; a `pipe` passes routes on from one table to another".to_string()
+            } else {
+                let names: Vec<&str> = self.names.keys().map(String::as_str).collect();
+                suggest(name, &names)
+            };
+            let loc = &flows[0].stmt.loc;
+            return Err(loc.err(format!("there is no protocol or template `{name}`{hint}")));
+        }
+
+        self.resolve_sources()?;
 
         let sids = self.srv6.as_ref().map_or(&[][..], |c| &c.sids);
         let find = |address| sids.iter().find(|s| s.address == address);
@@ -2311,7 +2777,7 @@ impl Builder {
             }
         }
 
-        let cfg = IrisConfig {
+        let mut cfg = IrisConfig {
             router_id: self
                 .router_id
                 .ok_or_else(|| start.err("missing `router-id <ipv4>;`"))?,
@@ -2331,8 +2797,11 @@ impl Builder {
             let loc = self.filter_locs.get(name);
             check_script(&cfg, &self.function_locs, &filter.script, loc)?;
         }
+        for name in only_checked {
+            cfg.filters.remove(&name);
+        }
         cfg.validate().map_err(|e| match e {
-            ConfigError::Protocol { name, msg } => match self.protocol_locs.get(&name) {
+            ConfigError::Protocol { name, msg } => match self.names.get(&name) {
                 Some(loc) => loc.err(msg),
                 None => ConfigError::Protocol { name, msg },
             },
@@ -2373,15 +2842,33 @@ fn check_script(
     }
 }
 
-/// Applies a protocol's own options on top of its template's. An option replaces the template's
-/// option of the same name; `table` blocks are merged option by option if the two names are of the
-/// `same` address family.
-fn merge(base: &[Stmt], own: &[Stmt], same: &dyn Fn(&str, &str) -> bool) -> Vec<Stmt> {
-    let is_channel = |s: &Stmt| s.key() == "table" && s.words.len() == 2;
-    let is_same = |a: &Stmt, b: &Stmt| {
-        a.key() == b.key()
-            && (!is_channel(a) || !is_channel(b) || same(&a.words[1].text, &b.words[1].text))
+/// Protocols once named their tables themselves. Says how to write this now.
+fn reject_tables(what: &str, name: &str, stmts: &[Stmt], tables: &[TableConfig]) -> Result<()> {
+    let Some(stmt) = stmts.iter().find(|s| s.key() == "table") else {
+        return Ok(());
     };
+    let table = stmt.words.get(1).map_or("main4", |w| &w.text);
+    let known = tables.iter().find(|t| t.name == table);
+    let family = known.map_or(AddrFamily::Ipv4, |t| t.family);
+    let kind = match what.split_once(' ') {
+        Some(("template", _)) | None => "bgp",
+        Some((kind, _)) => kind,
+    };
+    let flows = ways(kind)
+        .iter()
+        .map(|way| format!("`{} ...;`", flow_to(way, name)));
+    let flows = flows.collect::<Vec<_>>().join(" and ");
+    Err(stmt.loc.err(format!(
+        "`table` does not go into `{what}` any more: write {flows} into the block \
+         `table {table} {family} {{ ... }}`, and other options into `{family} {{ ... }}` here"
+    )))
+}
+
+/// Applies a protocol's own options on top of its template's. An option replaces the template's
+/// option of the same name; `ipv4` and `ipv6` blocks are merged option by option.
+fn merge(base: &[Stmt], own: &[Stmt]) -> Vec<Stmt> {
+    let is_channel = |s: &Stmt| matches!(s.key(), "ipv4" | "ipv6") && s.words.len() == 1;
+    let is_same = |a: &Stmt, b: &Stmt| a.key() == b.key();
     let mut out: Vec<Stmt> = Vec::new();
     for stmt in base {
         match own.iter().find(|o| is_same(o, stmt)) {
@@ -2391,7 +2878,7 @@ fn merge(base: &[Stmt], own: &[Stmt], same: &dyn Fn(&str, &str) -> bool) -> Vec<
                     _ => Vec::new(),
                 };
                 out.push(Stmt {
-                    body: Body::Block(merge(&body(stmt), &body(o), &|_, _| false)),
+                    body: Body::Block(merge(&body(stmt), &body(o))),
                     ..o.clone()
                 });
             }
@@ -2399,7 +2886,7 @@ fn merge(base: &[Stmt], own: &[Stmt], same: &dyn Fn(&str, &str) -> bool) -> Vec<
             None => out.push(stmt.clone()),
         }
     }
-    // Only the first block of a family was merged; `Builder::channels` rejects a repeated one.
+    // Only the first block of a family was merged; `Builder::attach` rejects a repeated one.
     for (i, o) in own.iter().enumerate() {
         let first = own[..i].iter().all(|earlier| !is_same(earlier, o));
         if !(first && is_channel(o) && base.iter().any(|s| is_same(s, o))) {

@@ -29,7 +29,7 @@ use iris_types::{
 use more::MoreProtoConfig;
 use thiserror::Error;
 
-/// Built-in filters behind `receive all` and `send nothing`; both names are reserved.
+/// Built-in filters behind the policies `all` and `nothing`; both names are reserved.
 const ACCEPT_ALL_FILTER: &str = "all";
 const REJECT_ALL_FILTER: &str = "nothing";
 
@@ -1054,7 +1054,7 @@ fn validate_ospf_areas(ospf: &OspfProtoConfig, family: AddrFamily) -> Result<(),
             return err("a `virtual-link` cannot carry IPv4 in version 3".into());
         }
         if ospf.areas.iter().any(|a| !a.locators.is_empty()) {
-            return err("a `locator` needs an `ipv6` block".into());
+            return err("a `locator` needs an IPv6 table".into());
         }
     }
     let has_link = |name: &str, other: Ipv4Addr| {
@@ -1269,38 +1269,9 @@ impl IrisConfig {
                         bgp.name
                     )));
                 }
-                // P0-2: eBGP requires explicit import & export policies
                 // A range without a peer AS takes peers from any AS, so it is not iBGP either.
                 // Confederation members are one network, too.
                 let is_ebgp = bgp.local_as != bgp.peer_as && !bgp.confederation_member;
-                if is_ebgp {
-                    if bgp.import_filter.is_none() {
-                        return Err(ConfigError::Validation(format!(
-                            "bgp '{}' (eBGP) needs a `receive` policy, such as `receive all;`",
-                            bgp.name
-                        )));
-                    }
-                    if bgp.export_filter.is_none() {
-                        return Err(ConfigError::Validation(format!(
-                            "bgp '{}' (eBGP) needs a `send` policy, such as `send nothing;`",
-                            bgp.name
-                        )));
-                    }
-                    if let Some(table) = &bgp.secondary_table {
-                        if bgp.secondary_import_filter.is_none() {
-                            return Err(ConfigError::Validation(format!(
-                                "bgp '{}' (eBGP) table '{}' needs a `receive` policy, such as `receive all;`",
-                                bgp.name, table
-                            )));
-                        }
-                        if bgp.secondary_export_filter.is_none() {
-                            return Err(ConfigError::Validation(format!(
-                                "bgp '{}' (eBGP) table '{}' needs a `send` policy, such as `send nothing;`",
-                                bgp.name, table
-                            )));
-                        }
-                    }
-                }
                 if let Some(local) = bgp.local_addr
                     && local.is_ipv4() != bgp.peer_addr.is_ipv4()
                 {
@@ -1530,7 +1501,7 @@ impl IrisConfig {
                     if !isis.locators.is_empty() && !has_v6 {
                         return Err(ConfigError::Protocol {
                             name: m.name.clone(),
-                            msg: "a `locator` needs an `ipv6` block".into(),
+                            msg: "a `locator` needs an IPv6 table".into(),
                         });
                     }
                 }

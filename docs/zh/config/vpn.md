@@ -6,21 +6,29 @@
 
 ```iris
 mpls { interfaces eth0; }                # 通往其他路由器的接口
-table red4 ipv4;
-direct red-links { vrf red; table red4; }
-kernel red-out { vrf red; kernel-table 10; table red4 { receive nothing; send only bgp; } }
+direct red-links { vrf red; }
+kernel red-out { vrf red; kernel-table 10; }
 l3vpn red {
     vrf red;                             # 需自行创建：`ip link add red type vrf table 10`
     rd 10.0.0.1:1;
     target 65001:1;                      # 也可分别写 receive-target 和 send-target；可以重复
-    table red4 { send only direct; }     # 通告给其他路由器的路由；还可以写 IPv6 表
 }
 bgp pe2 {
     local 10.0.0.1 as 65001;
     neighbor 10.0.0.2 as 65001;
     vpn;                                 # 只要其中一种地址族时写 `vpn ipv4;`
     # route-targets;                     # 只发送对方需要的路由（RFC 4684）
-    table main4 { receive nothing; send nothing; }
+    ipv4;
+}
+
+table red4 ipv4 {
+    receive from red-links all;
+    receive from red all;
+    send to red-out bgp;
+    send to red direct;                  # 通告给其他路由器的路由；还可以写 IPv6 表
+}
+table main4 ipv4 {
+    receive from pe2 nothing;
 }
 ```
 
@@ -34,7 +42,11 @@ bgp other-as {                           # 通往另一个 AS
     local 192.0.2.1 as 65001;
     neighbor 192.0.2.2 as 65002;
     vpn next-hop-self;
-    table main4 { receive nothing; send nothing; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from other-as nothing;
 }
 ```
 
@@ -55,7 +67,11 @@ bgp leaf2 {
     local 10.0.0.1 as 65001;
     neighbor 10.0.0.2 as 65001;
     evpn;
-    table main4 { receive nothing; send nothing; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from leaf2 nothing;
 }
 ```
 

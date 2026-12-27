@@ -7,19 +7,24 @@ Iris exchanges routes with other routers and writes the best ones into the routi
 Everything in Iris is about routing tables:
 
 1. **Protocols** such as `bgp` and `ospf` learn routes from neighbors. `static` and `direct` add routes of this host.
-2. What a protocol may `receive` decides which of them get into a **table**; a filter can also change them on the way. You create the tables yourself, usually one for IPv4 and one for IPv6.
+2. A **table** says which of them it takes: `receive from`. A filter can also change them on the way. You create the tables yourself, usually one for IPv4 and one for IPv6.
 3. For each prefix, the table picks the **best route**: first by `preference`, then by the rules of the protocol.
-4. What a protocol may `send` decides which of the best routes it passes on. For `bgp`, that is what the neighbor gets to know. For `kernel`, it is what Linux uses for forwarding.
+4. The table also says which of the best routes it passes on: `send to`. For `bgp`, that is what the neighbor gets to know. For `kernel`, it is what Linux uses for forwarding.
 
 ```iris
 bgp peer {
     local as 65001;
     neighbor 192.0.2.2 as 65002;
-    table main4 { receive all; send only static; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from peer all;
+    send to peer static;
 }
 ```
 
-So `receive` always means into the table, and `send` out of it.
+What the table does not mention does not happen.
 
 When several protocols know the same prefix, the highest preference wins. These are the defaults:
 

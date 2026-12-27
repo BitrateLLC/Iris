@@ -7,19 +7,24 @@ Iris 与其他路由器交换路由，并把最优的路由写进 Linux 的路�
 Iris 的一切都围绕路由表展开：
 
 1. `bgp`、`ospf` 等**协议**从邻居学习路由，`static` 和 `direct` 则加入本机的路由。
-2. 协议的 `receive`（接收）决定哪些路由可以进入**路由表**，过滤器还可以顺便修改它们。路由表由自己创建，通常 IPv4 和 IPv6 各一张。
+2. **路由表**用 `receive from` 写明接收哪些路由，过滤器还可以顺便修改它们。路由表由自己创建，通常 IPv4 和 IPv6 各一张。
 3. 路由表为每个前缀选出**最优路由**：先比较 `preference`（优先级），再按各协议自己的规则比较。
-4. 协议的 `send`（发送）决定把哪些最优路由传出去。对 `bgp` 来说，这就是邻居能收到的路由；对 `kernel` 来说，这就是 Linux 转发时使用的路由。
+4. 路由表用 `send to` 写明把哪些最优路由传出去。对 `bgp` 来说，这就是邻居能收到的路由；对 `kernel` 来说，这就是 Linux 转发时使用的路由。
 
 ```iris
 bgp peer {
     local as 65001;
     neighbor 192.0.2.2 as 65002;
-    table main4 { receive all; send only static; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from peer all;
+    send to peer static;
 }
 ```
 
-所以 `receive` 总是指进入路由表，`send` 总是指从表里出去。
+路由表里没有写的就不会发生。
 
 多个协议都有同一个前缀时，优先级高的胜出。默认值如下：
 

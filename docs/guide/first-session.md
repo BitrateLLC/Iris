@@ -14,12 +14,10 @@ Put this into `/etc/iris/iris.conf`:
 
 ```iris
 router-id 192.0.2.1;
-table main4 ipv4;
 
-kernel k4 { table main4 { receive nothing; send all; } }
+kernel linux4 { kernel-table 254; }
 
 static mine {
-    table main4;
     route 203.0.113.0/24 blackhole;
 }
 
@@ -32,21 +30,26 @@ filter from-peer {
 bgp peer {
     local 192.0.2.1 as 65001;
     neighbor 192.0.2.2 as 65002;
-    table main4 {
-        receive filter from-peer;
-        send only static;
+    ipv4 {
         accept-limit 1000 action block;
     }
+}
+
+table main4 ipv4 {
+    receive from mine all;
+    receive from peer filter from-peer;
+    send to linux4 all;
+    send to peer static;
 }
 ```
 
 - `router-id` is a number that identifies this router, written like an IPv4 address. Use one of its own addresses.
-- `table` creates the routing table that the other blocks use. Its name is up to you.
-- `kernel` writes the routes of Iris into the routing table of Linux. `receive nothing` leaves out the ones that others put there.
+- `kernel` writes the routes of Iris into the routing table of Linux. 254 is the number of the main one, which `ip route` shows.
 - `static` makes the route for your own prefix. `blackhole` discards packets for addresses that nothing more specific is known for, so that they do not go around in circles.
 - `from-peer` decides what comes in: no very large or very small prefixes, no private ones, and not your own.
-- `bgp` is the session itself. `send only static` announces only the static routes. **For neighbors in other ASes, both `receive` and `send` must be written**, so that nothing is announced by accident.
+- `bgp` is the session itself. `ipv4` says that it is for IPv4 routes.
 - `accept-limit` stops at 1000 routes, in case the neighbor sends far more than expected.
+- `table` creates a routing table and says which routes go into it and out of it. **What is not written does not happen**: the neighbor only gets the static routes.
 
 ## Check and start
 
@@ -58,17 +61,17 @@ sudo systemctl enable --now iris
 If something is wrong, the first command names the line:
 
 ```text
-/etc/iris/iris.conf:23: unknown option `accept-limt` in `bgp peer table main4`; did you mean `accept-limit`?
+/etc/iris/iris.conf:19: unknown option `accept-limt` in `bgp peer ipv4`; did you mean `accept-limit`?
 ```
 
 ## Look at the session
 
 ```text
 $ sudo irisctl show protocols
-Name  Proto   Table    State  Since     Info
-k4    kernel  main4  up     00:00:10  table 254 (2 routes installed)
-mine  static  main4  up     00:00:10  1/1 static routes active
-peer  bgp     main4  up     00:00:09  Established AS65002 (rx:2, tx:1)
+Name    Proto   Table  State  Since     Info
+linux4  kernel  main4  up     00:00:10  table 254 (2 routes installed)
+mine    static  main4  up     00:00:10  1/1 static routes active
+peer    bgp     main4  up     00:00:09  Established AS65002 (rx:2, tx:1)
 ```
 
 `Established` means that the session is up. `rx` counts the routes that the neighbor sent, `tx` the ones sent to it. If it stays at `Connect`, see [Troubleshooting](./troubleshooting#a-bgp-session-does-not-come-up).
@@ -93,14 +96,14 @@ blackhole 203.0.113.0/24 proto 199 metric 32
 
 ## Change something
 
-Rejected routes are not kept. To see them, add `keep-filtered;` below the `receive` line, then ask what that would do:
+Rejected routes are not kept. To see them, add `keep-filtered;` below `accept-limit`, then ask what that would do:
 
 ```text
 $ sudo irisctl configure --check
 would restart: peer
 
   bgp peer {
-      table main4 {
+      ipv4 {
 +         keep-filtered;
       }
   }

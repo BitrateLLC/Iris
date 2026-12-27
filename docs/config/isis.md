@@ -15,8 +15,14 @@ isis core {
     }
     interface lo { passive; }            # announce its networks, but have no neighbors there
     authentication hmac-sha256 key 1 "secret";   # RFC 5310; or `hmac-md5 "…"`, `simple "…"`
-    table main4 { send only static; }
-    table main6;
+}
+
+table main4 ipv4 {
+    receive from core all;
+    send to core static;
+}
+table main6 ipv6 {
+    receive from core all;
 }
 ```
 
@@ -46,8 +52,13 @@ isis core {
     locator fc00:1::/48;                 # for SRv6; the segments are those of the `srv6` block
     interface eth* { network-type ptp; }
     interface lo { passive; }
-    table main4;
-    table main6;
+}
+
+table main4 ipv4 {
+    receive from core all;
+}
+table main6 ipv6 {
+    receive from core all;
 }
 ```
 

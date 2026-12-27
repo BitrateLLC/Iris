@@ -23,7 +23,12 @@ bgp upstream {
     local as 65001;
     neighbor 10.0.0.2 as 65000;
     flowspec;                            # 用于本会话的各个地址族
-    table main4 { receive all; send all; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from upstream all;
+    send to upstream all;
 }
 ```
 

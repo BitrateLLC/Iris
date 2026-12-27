@@ -19,7 +19,10 @@ ospf core {
             }
         }
     }
-    table main4;
+}
+
+table main4 ipv4 {
+    receive from core all;
 }
 ```
 
@@ -41,7 +44,10 @@ ospf core {
         prefix-sid 10.0.0.1/32 index 101 algorithm 128;
     }
     area 0 { interface eth0 { te { delay 100; } } interface lo; }
-    table main4;
+}
+
+table main4 ipv4 {
+    receive from core all;
 }
 ```
 
@@ -70,7 +76,11 @@ sr-policy paths {
 bgp far-end {
     local as 65001;
     neighbor 10.0.0.9 as 65001;
-    table main4 { receive filter { bgp_ext_community.add((color, 0, 100)); accept; }; send nothing; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from far-end filter { bgp_ext_community.add((color, 0, 100)); accept; }
 }
 ```
 
@@ -95,7 +105,10 @@ rsvp tunnels {
         fast-reroute node bandwidth;     # 还要绕过下一台路由器，并保证带宽
         route 10.20.0.0/16;              # 除发往隧道终点的报文外，还有哪些走隧道
     }
-    table main4;
+}
+
+table main4 ipv4 {
+    receive from tunnels all;
 }
 ```
 

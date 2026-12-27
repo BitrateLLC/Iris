@@ -54,10 +54,12 @@ bgp upstream {
         # transparent-neighbor;          # a route server that is not in the path
     }
     extended-messages;                   # signatures are long
-    table main4 {
-        receive filter { if bgpsec_check() = ROA_INVALID then reject; accept; };
-        send only static;
-    }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from upstream filter { if bgpsec_check() = ROA_INVALID then reject; accept; }
+    send to upstream static;
 }
 ```
 

@@ -27,11 +27,16 @@ ldp core {                               # 只能有一个
     keepalive-time 180;
     prefer-ipv4;                         # 两种地址族都可用时，会话优先走 IPv4
     targeted;                            # 接受非直连路由器发起的会话
-    table main4 {
+    ipv4 {
         transport-address 10.0.0.1;      # 默认为 router ID，IPv6 则为一个全局地址
-        send where net.len = 32;         # 把哪些路由的标签发给邻居；默认全部
     }
-    table main6;
+}
+
+table main4 ipv4 {
+    send to core where net.len = 32;     # 把哪些路由的标签发给邻居
+}
+table main6 ipv6 {
+    send to core all;
 }
 ```
 
@@ -53,7 +58,10 @@ ospf core {
         # ... index 1 no-php;            # 标签一直保留到本机；也可写 `explicit-null`
     }
     area 0 { interface eth0; interface lo; }
-    table main4;
+}
+
+table main4 ipv4 {
+    receive from core all;
 }
 ```
 
@@ -61,7 +69,7 @@ ospf core {
 
 ## 带标签的 BGP
 
-**带标签的 BGP**（RFC 8277）：在 `table` 块里写 `labeled;`，就会交换带标签的路由，而不是普通路由。邻居也要有同样的设置。通往这类邻居的接口必须写在 `mpls { interfaces ...; }` 里。每条路由只有一个标签，IPv6 路由必须使用 IPv6 下一跳（不支持 6PE）。
+**带标签的 BGP**（RFC 8277）：在 `ipv4` 或 `ipv6` 块里写 `labeled;`，就会交换带标签的路由，而不是普通路由。邻居也要有同样的设置。通往这类邻居的接口必须写在 `mpls { interfaces ...; }` 里。每条路由只有一个标签，IPv6 路由必须使用 IPv6 下一跳（不支持 6PE）。
 
 在 `bgp` 块里写 `segment-routing { global-block 16000-23999; prefix-sid 10.0.0.1/32 index 1; }` 后，带标签的路由还会携带标签的编号（RFC 8669），这样同一前缀在所有路由器上的标签都相同。OSPF、IS-IS 和 BGP 可以共用同一个标签块。
 

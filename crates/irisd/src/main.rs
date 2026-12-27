@@ -1060,9 +1060,6 @@ mod tests {
                 r#"
 router-id 10.255.0.1;
 control-socket "{}";
-table main4 ipv4;
-table vrf100 ipv4;
-
 filter pipe_out {{
     if net ~ [ {allow_pfx} ] then accept;
     reject;
@@ -1073,7 +1070,6 @@ rpki rpki1 {{
 }}
 
 static static4 {{
-    table main4;
     route 198.51.100.0/24 blackhole;
     route 203.0.113.0/24 blackhole;
 }}
@@ -1083,9 +1079,13 @@ pipe p_vrf {{
     from main4 to vrf100 filter pipe_out;
 }}
 
-kernel kernel4 {{
-    table main4 {{ receive nothing; send all; }}
+kernel kernel4 {{ kernel-table 254; }}
+
+table main4 ipv4 {{
+    receive from static4 all;
+    send to kernel4 all;
 }}
+table vrf100 ipv4;
 "#,
                 sock_path.display()
             )

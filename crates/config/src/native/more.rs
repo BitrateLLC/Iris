@@ -268,10 +268,7 @@ impl Builder {
     ) -> Result<MoreProtoConfig> {
         let disabled = b.flag("disabled", false)?;
         let mut channels = Vec::new();
-        let mut settings = Vec::new();
-        for (table, block) in self.channels(&mut b)? {
-            settings.push((table, block));
-        }
+        let settings = self.channels(&mut b)?;
         let families: Vec<AddrFamily> = settings.iter().map(|(t, _)| t.family).collect();
         let kind = match kind {
             "l3vpn" => MoreKind::L3vpn(self.l3vpn(&mut b, &families)?),
@@ -292,7 +289,22 @@ impl Builder {
                     MoreKind::Nhrp(super::nhrp::nhrp(&mut b, is_v6)?)
                 }
             }
-            "pim" => MoreKind::Pim(super::pim::pim(&mut b, &families)?),
+            "pim" => {
+                // It has no routes, but looks up the way to senders.
+                let Some(name) = self.table_option(&mut b, "table", None)? else {
+                    return Err(b.err("needs a `table <name>;`"));
+                };
+                let family = self.table_named(&name).map(|t| t.family);
+                let family = family.expect("was just found");
+                channels.push(MoreChannelConfig {
+                    family,
+                    table: name,
+                    preference: 0,
+                    import_filter: None,
+                    export_filter: None,
+                });
+                MoreKind::Pim(super::pim::pim(&mut b, family)?)
+            }
             "isis" => MoreKind::Isis(super::isis::isis(&mut b)?),
             "rift" => MoreKind::Rift(super::rift::rift(&mut b)?),
             _ => unreachable!("only called for `more::KINDS`"),
@@ -302,9 +314,6 @@ impl Builder {
         }
         if families.is_empty() && kind.has_channels() {
             return Err(b.err(NO_TABLE));
-        }
-        if !families.is_empty() && !kind.has_channels() {
-            return Err(b.err("does not exchange routes with a table"));
         }
         if matches!(kind, MoreKind::L3vpn(_)) && !matches!(vrf, Some(Vrf::Named(_))) {
             return Err(b.err("needs `vrf <name>;`"));
@@ -326,11 +335,6 @@ impl Builder {
         for (table, mut block) in settings {
             let common = self.channel(&mut block, &table)?;
             let export_filter = self.policy(&mut block, "send")?;
-            let is_filtered =
-                common.preference.is_some() || common.import.is_some() || export_filter.is_some();
-            if matches!(kind, MoreKind::Pim(_)) && is_filtered {
-                return Err(block.err("has no options, as PIM has no routes"));
-            }
             channels.push(MoreChannelConfig {
                 family: table.family,
                 table: table.name,

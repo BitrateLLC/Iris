@@ -526,8 +526,12 @@ impl MoreKind {
         matches!(self, Self::Rsvp(_))
     }
 
+    /// Whether it exchanges routes with tables
     pub(crate) fn has_channels(&self) -> bool {
-        !matches!(self, Self::Evpn(_) | Self::Srpolicy(_) | Self::Pcep(_))
+        !matches!(
+            self,
+            Self::Evpn(_) | Self::Srpolicy(_) | Self::Pcep(_) | Self::Pim(_)
+        )
     }
 }
 

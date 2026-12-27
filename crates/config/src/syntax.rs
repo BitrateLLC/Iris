@@ -459,12 +459,16 @@ impl Scanner<'_> {
     }
 }
 
-/// Whether the words are the begin of `receive filter`, `send filter` or `from a to b filter`, or
-/// the same with another keyword at the end.
+/// Whether the words are the begin of `receive from a filter`, `send to a filter` or
+/// `from a to b filter`, or the same with another keyword at the end. `receive filter` is how it
+/// was before, and only read to say so.
 fn is_policy(words: &[Word], keyword: &str) -> bool {
     let words: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
     match words[..] {
-        ["receive" | "send", last] | ["from", _, "to", _, last] => last == keyword,
+        ["receive", "from", _, last]
+        | ["send", "to", _, last]
+        | ["from", _, "to", _, last]
+        | ["receive" | "send", last] => last == keyword,
         _ => false,
     }
 }

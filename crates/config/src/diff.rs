@@ -12,7 +12,7 @@ pub fn differences(old: &IrisConfig, new: &IrisConfig) -> String {
     let (old, new) = (blocks(&old), blocks(&new));
     let mut out = String::new();
     for block in &old {
-        match new.iter().find(|b| b[0] == block[0]) {
+        match new.iter().find(|b| head(b) == head(block)) {
             Some(other) if other != block => {
                 for (sign, line) in compare(block, other) {
                     push(&mut out, sign, line);
@@ -22,11 +22,18 @@ pub fn differences(old: &IrisConfig, new: &IrisConfig) -> String {
             None => block.iter().for_each(|line| push(&mut out, '-', line)),
         }
     }
-    let added = new.iter().filter(|b| old.iter().all(|o| o[0] != b[0]));
+    let added = new
+        .iter()
+        .filter(|b| old.iter().all(|o| head(o) != head(b)));
     for line in added.flatten() {
         push(&mut out, '+', line);
     }
     out
+}
+
+/// The kind and name of a block; tables may have nothing inside.
+fn head<'a>(block: &[&'a str]) -> &'a str {
+    block[0].trim_end_matches([' ', '{', ';'])
 }
 
 /// Splits a file into its outermost blocks and statements.

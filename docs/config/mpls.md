@@ -27,11 +27,16 @@ ldp core {                               # only one
     keepalive-time 180;
     prefer-ipv4;                         # for sessions, when both families work
     targeted;                            # accept sessions from routers further away
-    table main4 {
+    ipv4 {
         transport-address 10.0.0.1;      # by default the router ID, or a global address for IPv6
-        send where net.len = 32;         # for which routes neighbors get labels; all by default
     }
-    table main6;
+}
+
+table main4 ipv4 {
+    send to core where net.len = 32;     # for which routes neighbors get labels
+}
+table main6 ipv6 {
+    send to core all;
 }
 ```
 
@@ -53,7 +58,10 @@ ospf core {
         # ... index 1 no-php;            # keep the label up to this router; or `explicit-null`
     }
     area 0 { interface eth0; interface lo; }
-    table main4;
+}
+
+table main4 ipv4 {
+    receive from core all;
 }
 ```
 
@@ -61,7 +69,7 @@ Packets to 10.0.0.1 then have label 16001. External routes have no labels of the
 
 ## Labeled BGP
 
-**Labeled BGP** (RFC 8277): `labeled;` in a `table` block exchanges routes with labels instead of plain ones. The neighbor needs the same setting. Interfaces towards such neighbors must be listed in `mpls { interfaces ...; }`. Each route has one label, and IPv6 routes need an IPv6 next hop (no 6PE).
+**Labeled BGP** (RFC 8277): `labeled;` in an `ipv4` or `ipv6` block exchanges routes with labels instead of plain ones. The neighbor needs the same setting. Interfaces towards such neighbors must be listed in `mpls { interfaces ...; }`. Each route has one label, and IPv6 routes need an IPv6 next hop (no 6PE).
 
 With `segment-routing { global-block 16000-23999; prefix-sid 10.0.0.1/32 index 1; }` in the `bgp` block, labeled routes also carry the index of their label (RFC 8669), so that a prefix has the same label on all routers. OSPF, IS-IS and BGP can use the same block of labels.
 

@@ -8,8 +8,14 @@ rift fabric {
     interface lo { passive; }
     authentication hmac-sha256 key 1 "secret";        # 用于邻居之间
     origin-authentication hmac-sha256 key 1 "secret"; # 用于确认网络信息的发布者
-    table main4 { send only static; }
-    table main6;
+}
+
+table main4 ipv4 {
+    receive from fabric all;
+    send to fabric static;
+}
+table main6 ipv6 {
+    receive from fabric all;
 }
 ```
 

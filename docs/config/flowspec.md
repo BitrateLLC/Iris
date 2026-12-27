@@ -23,7 +23,12 @@ bgp upstream {
     local as 65001;
     neighbor 10.0.0.2 as 65000;
     flowspec;                            # for the address families of the session
-    table main4 { receive all; send all; }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from upstream all;
+    send to upstream all;
 }
 ```
 

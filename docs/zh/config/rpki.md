@@ -54,10 +54,12 @@ bgp upstream {
         # transparent-neighbor;          # 邻居是不出现在路径中的路由服务器
     }
     extended-messages;                   # 签名很长
-    table main4 {
-        receive filter { if bgpsec_check() = ROA_INVALID then reject; accept; };
-        send only static;
-    }
+    ipv4;
+}
+
+table main4 ipv4 {
+    receive from upstream filter { if bgpsec_check() = ROA_INVALID then reject; accept; }
+    send to upstream static;
 }
 ```
 

@@ -46,12 +46,10 @@ Iris 读取 `/etc/iris/iris.conf`。下面的配置向一个邻居宣告一条�
 
 ```
 router-id 192.0.2.1;
-table main4 ipv4;
 
-kernel k4 { table main4 { receive nothing; send all; } }
+kernel linux4 { kernel-table 254; }
 
 static mine {
-    table main4;
     route 203.0.113.0/24 blackhole;
 }
 
@@ -64,11 +62,16 @@ filter from-peer {
 bgp peer {
     local 192.0.2.1 as 65001;
     neighbor 192.0.2.2 as 65002;
-    table main4 {
-        receive filter from-peer;
-        send only static;
+    ipv4 {
         accept-limit 1000 action block;
     }
+}
+
+table main4 ipv4 {
+    receive from mine all;
+    receive from peer filter from-peer;
+    send to linux4 all;
+    send to peer static;
 }
 ```
 

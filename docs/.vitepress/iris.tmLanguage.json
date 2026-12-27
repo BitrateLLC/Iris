@@ -7,7 +7,7 @@
     { "name": "comment.block", "begin": "/\\*", "end": "\\*/" },
     { "name": "string.quoted.double", "begin": "\"", "end": "\"" },
     { "name": "variable.other", "match": "\\$[A-Za-z_][A-Za-z0-9_]*" },
-    { "name": "keyword.control", "match": "(?<![\\w-])(if|then|else|case|return|accept|reject|print|receive|send|only|include|let|filter|function|template|from|where)(?![\\w-])" },
+    { "name": "keyword.control", "match": "(?<![\\w-])(if|then|else|case|return|accept|reject|print|receive|send|include|let|filter|function|template|from|to|where)(?![\\w-])" },
     { "name": "constant.language", "match": "\\b(RTS|RTD|ROA|ASPA|BGPSEC|ORIGIN)_[A-Z]+\\b|(?<![\\w-])(on|off|all|nothing|true|false)(?![\\w-])" },
     { "name": "variable.language", "match": "\\b(net|preference|source|proto|gw|ifname|dest|igp_metric|(bgp|ospf|rip|isis|rift)_[a-z0-9_]+)\\b(?![-(])" },
     { "name": "support.function", "match": "\\b[a-z_][a-z0-9_]*(?=\\()" },

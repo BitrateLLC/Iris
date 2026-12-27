@@ -7,8 +7,15 @@ babel mesh {
     hello-interval 4;
     update-interval 16;
     authentication hmac-sha256 "secret"; # may be repeated, see below
-    table main4 { send only direct, babel; }   # one block does for both families
-    table main6 { send only direct, babel; }
+}
+
+table main4 ipv4 {
+    receive from mesh all;
+    send to mesh direct, babel;          # one block does for both families
+}
+table main6 ipv6 {
+    receive from mesh all;
+    send to mesh direct, babel;
 }
 ```
 

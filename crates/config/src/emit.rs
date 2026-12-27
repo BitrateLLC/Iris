@@ -1,5 +1,6 @@
 //! Writes an [`IrisConfig`] in the native format. Options at their default are left out.
 
+use std::collections::HashMap;
 use std::fmt::{Display, Write};
 use std::net::SocketAddr;
 
@@ -11,7 +12,7 @@ use iris_types::{
     FlowSpecMode, GracefulRestart, OrfConfig, OverlayFamily, SidAction, SpfDelay, Vrf, label_stack,
 };
 
-use crate::native::SOURCES;
+use crate::native::{NAMED_SOURCES, SOURCES};
 use crate::*;
 
 mod isis;
@@ -25,7 +26,14 @@ mod rsvp;
 mod te;
 
 pub(crate) fn emit(cfg: &IrisConfig) -> String {
-    let mut w = Writer::default();
+    let mut w = Writer {
+        families: cfg
+            .tables
+            .iter()
+            .map(|t| (t.name.clone(), t.family))
+            .collect(),
+        ..Writer::default()
+    };
     w.line(format!("router-id {}", cfg.router_id));
     if cfg.control_socket != "/run/iris/iris.ctl" {
         w.line(format!("control-socket {}", quote(&cfg.control_socket)));
@@ -67,12 +75,6 @@ pub(crate) fn emit(cfg: &IrisConfig) -> String {
         w.depth -= 1;
         w.out.push_str("}\n");
     }
-    if !cfg.tables.is_empty() {
-        w.out.push('\n');
-    }
-    for t in &cfg.tables {
-        w.line(format!("table {} {}", t.name, t.family));
-    }
     for f in &cfg.functions {
         w.out.push('\n');
         w.out.push_str(f.trim());
@@ -87,6 +89,17 @@ pub(crate) fn emit(cfg: &IrisConfig) -> String {
     for p in &cfg.protocols {
         w.out.push('\n');
         protocol(&mut w, cfg, p);
+    }
+    for t in &cfg.tables {
+        w.out.push('\n');
+        let flows = w.flows.remove(&t.name).unwrap_or_default();
+        w.block(&format!("table {} {}", t.name, t.family), |w| {
+            for mut all in [flows.received, flows.sent] {
+                // The order of the protocols does not matter for them.
+                all.sort();
+                all.iter().for_each(|(_, text)| w.out.push_str(text));
+            }
+        });
     }
     w.out
 }
@@ -123,10 +136,20 @@ fn endpoint(addr: &SocketAddr) -> String {
     }
 }
 
+/// What the block of a table has inside, with the names of the protocols
+#[derive(Default)]
+struct Flows {
+    received: Vec<(String, String)>,
+    sent: Vec<(String, String)>,
+}
+
 #[derive(Default)]
 struct Writer {
     out: String,
     depth: usize,
+    /// Of the tables
+    families: HashMap<String, AddrFamily>,
+    flows: HashMap<String, Flows>,
 }
 
 impl Writer {
@@ -215,8 +238,8 @@ impl Writer {
         }
         match cfg.filters.get(name) {
             Some(f) if is_inline(name) => {
-                if let Some(sources) = only_sources(&f.script) {
-                    self.line(format!("{key} only {sources}"));
+                if let Some(sources) = source_list(&f.script) {
+                    self.line(format!("{key} {sources}"));
                 } else if let Some(condition) = where_condition(&f.script) {
                     self.line(format!("{key} where {condition}"));
                 } else {
@@ -227,8 +250,42 @@ impl Writer {
         }
     }
 
+    /// Writes the options for the routes of a table, if there are any.
     fn channel(&mut self, table: &str, body: impl FnOnce(&mut Self)) {
-        self.block(&format!("table {table}"), body);
+        let start = self.out.len();
+        self.family(table, body);
+        if self.out[start..].ends_with(";\n") {
+            self.out.truncate(start);
+        }
+    }
+
+    /// The same, but also without options
+    fn family(&mut self, table: &str, body: impl FnOnce(&mut Self)) {
+        let family = self.families[table];
+        self.block(&family.to_string(), body);
+    }
+
+    /// Notes for the block of a table which routes it exchanges with a protocol.
+    fn flow(
+        &mut self,
+        cfg: &IrisConfig,
+        (table, name): (&str, &str),
+        receive: &Option<String>,
+        send: &Option<String>,
+    ) {
+        let mut w = Writer {
+            depth: 1,
+            ..Writer::default()
+        };
+        w.policy(cfg, &format!("send to {name}"), send);
+        let sent = std::mem::take(&mut w.out);
+        // This is what happens without a statement, but there has to be one.
+        if receive.as_deref() != Some(REJECT_ALL_FILTER) || sent.is_empty() {
+            w.policy(cfg, &format!("receive from {name}"), receive);
+        }
+        let flows = self.flows.entry(table.to_string()).or_default();
+        flows.received.push((name.to_string(), w.out));
+        flows.sent.push((name.to_string(), sent));
     }
 
     fn limit(&mut self, key: &str, limit: Option<ChannelLimit>) {
@@ -244,16 +301,24 @@ impl Writer {
     }
 }
 
-/// The sources of a script that came from an `only` clause.
-fn only_sources(script: &str) -> Option<String> {
-    let list = script
-        .strip_prefix("if source ~ [ ")?
-        .strip_suffix(" ] then accept; reject;")?;
-    let names = list.split(", ").map(|constant| {
-        let source = SOURCES.iter().find(|(_, known)| *known == constant);
-        source.map(|(name, _)| *name)
-    });
-    Some(names.collect::<Option<Vec<_>>>()?.join(", "))
+/// The list of a script that came from one like `static, my-peer`
+fn source_list(script: &str) -> Option<String> {
+    let named = script.strip_prefix(NAMED_SOURCES);
+    let list = named.unwrap_or(script).strip_prefix("if ")?;
+    let mut words = Vec::new();
+    for part in list.strip_suffix(" then accept; reject;")?.split(" || ") {
+        if let Some(kinds) = part.strip_prefix("source ~ [ ") {
+            for constant in kinds.strip_suffix(" ]")?.split(", ") {
+                let (kind, _) = SOURCES.iter().find(|(_, known)| *known == constant)?;
+                words.push(*kind);
+            }
+        } else {
+            named?;
+            let name = part.split('"').nth(1)?;
+            words.push(name.strip_suffix("/*").unwrap_or(name));
+        }
+    }
+    Some(words.join(", "))
 }
 
 /// The condition of a script that came from a `where` clause.
@@ -354,8 +419,8 @@ fn static_routes(w: &mut Writer, cfg: &IrisConfig, c: &StaticProtoConfig) {
         w.opt("preference", c.preference, 200);
         w.flag("keep-filtered", c.keep_filtered);
         w.limit("accept-limit", c.import_limit);
-        w.policy(cfg, "receive", &c.import_filter);
     });
+    w.flow(cfg, (&c.table, &c.name), &c.import_filter, &None);
     for r in &c.routes {
         let mut s = format!("route {}", r.prefix);
         if let Some(dest) = &r.dest {
@@ -375,8 +440,8 @@ fn direct(w: &mut Writer, cfg: &IrisConfig, c: &DirectProtoConfig) {
     w.opt("exclude-interfaces", word_list(&c.exclude), String::new());
     w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 240);
-        w.policy(cfg, "receive", &c.import_filter);
     });
+    w.flow(cfg, (&c.table, &c.name), &c.import_filter, &None);
 }
 
 fn kernel(w: &mut Writer, cfg: &IrisConfig, c: &KernelProtoConfig) {
@@ -389,9 +454,8 @@ fn kernel(w: &mut Writer, cfg: &IrisConfig, c: &KernelProtoConfig) {
     w.some("preferred-source", c.preferred_source);
     w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 10);
-        w.policy(cfg, "receive", &c.import_filter);
-        w.policy(cfg, "send", &c.export_filter);
     });
+    w.flow(cfg, (&c.table, &c.name), &c.import_filter, &c.export_filter);
 }
 
 fn pipe(w: &mut Writer, cfg: &IrisConfig, c: &PipeProtoConfig) {
@@ -547,7 +611,7 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
     );
     w.flag("prefer-older", c.prefer_older);
     w.flag("srv6", c.srv6);
-    w.channel(&c.table, |w| {
+    w.family(&c.table, |w| {
         w.opt("preference", c.preference, 100);
         w.flag("labeled", c.labeled);
         w.some("srv6-sid", c.srv6_sid.as_ref().map(|s| s.address));
@@ -562,12 +626,11 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
         w.limit("receive-limit", c.receive_limit);
         w.limit("send-limit", c.export_limit);
         orf(w, &c.orf);
-        w.policy(cfg, "receive", &c.import_filter);
-        w.policy(cfg, "send", &c.export_filter);
     });
+    w.flow(cfg, (&c.table, &c.name), &c.import_filter, &c.export_filter);
     if let Some(table) = &c.secondary_table {
         let on = |v: Option<bool>| v == Some(true);
-        w.channel(table, |w| {
+        w.family(table, |w| {
             w.opt("preference", c.secondary_preference.unwrap_or(100), 100);
             w.some("next-hop-address", c.secondary_local_addr);
             w.flag("labeled", c.secondary_labeled);
@@ -591,9 +654,13 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
             w.limit("receive-limit", c.secondary_receive_limit);
             w.limit("send-limit", c.secondary_export_limit);
             orf(w, &c.secondary_orf);
-            w.policy(cfg, "receive", &c.secondary_import_filter);
-            w.policy(cfg, "send", &c.secondary_export_filter);
         });
+        w.flow(
+            cfg,
+            (table, &c.name),
+            &c.secondary_import_filter,
+            &c.secondary_export_filter,
+        );
     }
 }
 
@@ -691,9 +758,8 @@ fn ospf(w: &mut Writer, cfg: &IrisConfig, c: &OspfProtoConfig) {
     }
     w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 150);
-        w.policy(cfg, "receive", &c.import_filter);
-        w.policy(cfg, "send", &c.export_filter);
     });
+    w.flow(cfg, (&c.table, &c.name), &c.import_filter, &c.export_filter);
 }
 
 fn ospf_interface(w: &mut Writer, i: &OspfInterfaceConfig, instance: u8) {
@@ -850,9 +916,8 @@ fn aggregate(w: &mut Writer, cfg: &IrisConfig, c: &AggregatorProtoConfig) {
     }
     w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 190);
-        w.policy(cfg, "receive", &c.import_filter);
-        w.policy(cfg, "send", &c.export_filter);
     });
+    w.flow(cfg, (&c.table, &c.name), &c.import_filter, &c.export_filter);
 }
 
 fn vrrp(w: &mut Writer, c: &VrrpProtoConfig) {
@@ -957,8 +1022,8 @@ fn ldp(w: &mut Writer, cfg: &IrisConfig, c: &LdpProtoConfig) {
     for ch in &c.channels {
         w.channel(&ch.table, |w| {
             w.some("transport-address", ch.transport_address);
-            w.policy(cfg, "send", &ch.export_filter);
         });
+        w.flow(cfg, (&ch.table, &c.name), &None, &ch.export_filter);
     }
 }
 
@@ -1000,11 +1065,15 @@ fn babel(w: &mut Writer, cfg: &IrisConfig, c: &BabelProtoConfig) {
             w.some("delay-cost", p.delay_cost.as_ref().map(delay_cost));
         });
     }
-    for c in std::iter::once(&c.channel).chain(&c.second) {
-        w.channel(&c.table, |w| {
-            w.opt("preference", c.preference, 130);
-            w.policy(cfg, "receive", &c.import_filter);
-            w.policy(cfg, "send", &c.export_filter);
+    for ch in std::iter::once(&c.channel).chain(&c.second) {
+        w.channel(&ch.table, |w| {
+            w.opt("preference", ch.preference, 130);
         });
+        w.flow(
+            cfg,
+            (&ch.table, &c.name),
+            &ch.import_filter,
+            &ch.export_filter,
+        );
     }
 }

@@ -8,8 +8,14 @@ rift fabric {
     interface lo { passive; }
     authentication hmac-sha256 key 1 "secret";        # between neighbors
     origin-authentication hmac-sha256 key 1 "secret"; # who says something about the fabric
-    table main4 { send only static; }
-    table main6;
+}
+
+table main4 ipv4 {
+    receive from fabric all;
+    send to fabric static;
+}
+table main6 ipv6 {
+    receive from fabric all;
 }
 ```
 
