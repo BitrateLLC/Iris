@@ -459,7 +459,7 @@ mod tests {
         virt.vrrp = Some(51);
         let cfg = RadvConfig {
             name: "r".into(),
-            table: "master6".into(),
+            table: "main6".into(),
             interfaces: vec![lan, virt],
         };
         let mut interfaces = vec![

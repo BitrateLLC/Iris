@@ -9,10 +9,15 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use async_trait::async_trait;
-use iris_core::{BfdSessionSnapshot, DampedRoute, FlowEntry, OverlayEntry, PolicyEntry, IrisDaemon, Section, LabelEntry, LinkStateEntry, ProtoStatus};
+use iris_core::{
+    BfdSessionSnapshot, DampedRoute, FlowEntry, IrisDaemon, LabelEntry, LinkStateEntry,
+    OverlayEntry, PolicyEntry, ProtoStatus, Section,
+};
 pub use iris_rib::PrefixRoutes;
 use iris_rib::{HostEntry, TableStats};
-use iris_types::{AspaRecord, InterfaceInfo, NetAddr, OverlayFamily, RoaRecord, RoaStatus, RouteEntry, Sid};
+use iris_types::{
+    AspaRecord, InterfaceInfo, NetAddr, OverlayFamily, RoaRecord, RoaStatus, RouteEntry, Sid,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -185,8 +190,12 @@ pub enum RpcResponse {
         asn: u32,
         status: RoaStatus,
     },
-    Ack { message: String },
-    Error { message: String },
+    Ack {
+        message: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -379,16 +388,7 @@ pub async fn handle_request(
         }
         RpcRequest::LookupRoute { table, ip } => {
             match daemon.lookup_lpm(table.as_deref(), ip).await {
-                Ok(Some((tbl, route))) => RpcResponse::LpmHit {
-                    table: tbl,
-                    route: Some(route),
-                },
-                Ok(None) => RpcResponse::LpmHit {
-                    table: table.unwrap_or_else(|| {
-                        if ip.is_ipv4() { "master4" } else { "master6" }.to_string()
-                    }),
-                    route: None,
-                },
+                Ok((table, route)) => RpcResponse::LpmHit { table, route },
                 Err(e) => RpcResponse::Error {
                     message: e.to_string(),
                 },
@@ -752,7 +752,10 @@ mod tests {
             ..Default::default()
         }]));
         let daemon = Arc::new(IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), backend));
-        daemon.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        daemon
+            .create_table("main4", AddrFamily::Ipv4)
+            .await
+            .unwrap();
 
         let resp = handle_request(&daemon, None, RpcRequest::ShowInterfaces).await;
         match resp {

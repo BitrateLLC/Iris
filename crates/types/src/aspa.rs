@@ -108,7 +108,10 @@ mod tests {
             (20, vec![0]),
             (30, vec![0]),
         ];
-        let all: Aspas = all.into_iter().map(|(c, p)| (c, p.into_iter().collect())).collect();
+        let all: Aspas = all
+            .into_iter()
+            .map(|(c, p)| (c, p.into_iter().collect()))
+            .collect();
         // Another cache knows one more provider.
         let more = Aspas::from([(3, [30].into())]);
         let sources = BTreeMap::from([("a".to_string(), all), ("b".to_string(), more)]);

@@ -19,7 +19,7 @@ ospf core {
             }
         }
     }
-    ipv4;
+    table main4;
 }
 ```
 
@@ -41,7 +41,7 @@ ospf core {
         prefix-sid 10.0.0.1/32 index 101 algorithm 128;
     }
     area 0 { interface eth0 { te { delay 100; } } interface lo; }
-    ipv4;
+    table main4;
 }
 ```
 
@@ -70,7 +70,7 @@ sr-policy paths {
 bgp far-end {
     local as 65001;
     neighbor 10.0.0.9 as 65001;
-    ipv4 { import filter { bgp_ext_community.add((color, 0, 100)); accept; }; export none; }
+    table main4 { receive filter { bgp_ext_community.add((color, 0, 100)); accept; }; send nothing; }
 }
 ```
 
@@ -95,7 +95,7 @@ rsvp tunnels {
         fast-reroute node bandwidth;     # also around the next router, and with enough bandwidth
         route 10.20.0.0/16;              # what goes through it, besides packets to its end
     }
-    ipv4;
+    table main4;
 }
 ```
 

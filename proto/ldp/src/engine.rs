@@ -732,7 +732,7 @@ mod tests {
         }
 
         fn route(&mut self, router: Ipv4Addr, prefix: &str, via: Option<&str>) {
-            let dest = via.map(|gateway| RouteDest::Unicast(vec![hop(gateway)]));
+            let dest = via.map(|gateway| RouteDest::Unicast(vec![hop(gateway)].into()));
             let engine = self.routers.get_mut(&router).unwrap();
             engine.set_route(prefix.parse().unwrap(), dest);
             self.run();
@@ -928,7 +928,7 @@ mod tests {
 
         let mut via = hop("10.1.0.2");
         via.labels = vec![70];
-        e.set_route(prefix, Some(RouteDest::Unicast(vec![via.clone()])));
+        e.set_route(prefix, Some(RouteDest::Unicast(vec![via.clone()].into())));
         let tunnel = vec![(via, vec![70, 80])];
         assert_eq!(e.take_outputs().pop().unwrap(), {
             let body = Engine::mapping(prefix, e.table.list()[0].label, None);
@@ -946,7 +946,7 @@ mod tests {
         let prefix: NetAddr = "2001:db8::/32".parse().unwrap();
         let gateway: IpAddr = "fe80::2".parse().unwrap();
         let via = Nexthop::via_dev(gateway, "eth0");
-        e.set_route(prefix, Some(RouteDest::Unicast(vec![via.clone()])));
+        e.set_route(prefix, Some(RouteDest::Unicast(vec![via.clone()].into())));
         e.set_peer(B, [false, true], HashSet::from([("eth0".into(), gateway)]));
         e.take_outputs();
         let request = |fec| Message {

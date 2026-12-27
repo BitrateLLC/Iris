@@ -23,7 +23,7 @@ bgp upstream {
     local as 65001;
     neighbor 10.0.0.2 as 65000;
     flowspec;                            # 用于本会话的各个地址族
-    ipv4 { import all; export all; }
+    table main4 { receive all; send all; }
 }
 ```
 
@@ -46,10 +46,10 @@ bgp upstream {
 
 ## 邻居发来的规则
 
-使用 `flowspec;` 时，其他 AS 的邻居只能针对本机经由该邻居到达的目的地址发布规则（RFC 9117）。其余规则显示为 `invalid`，既不执行也不转发，没有目的地址的规则也在其中。`flowspec unchecked;` 接受所有规则。对于同样的报文，配置文件中的规则优先于邻居的规则。会话断开后，该邻居的规则全部失效。导入和导出过滤器对流规则不起作用。
+使用 `flowspec;` 时，其他 AS 的邻居只能针对本机经由该邻居到达的目的地址发布规则（RFC 9117）。其余规则显示为 `invalid`，既不执行也不转发，没有目的地址的规则也在其中。`flowspec unchecked;` 接受所有规则。对于同样的报文，配置文件中的规则优先于邻居的规则。会话断开后，该邻居的规则全部失效。过滤器对流规则不起作用。
 
 ## 规则如何生效
 
 `nftables` 会创建表 `inet iris-flow`，在决定转发去向之前处理收到的报文，发给本机的报文也包括在内。Iris 退出时这张表随之删除，`irisctl graceful-restart` 期间则保留。`irisctl show flowspec` 列出全部规则，`nft list table inet iris-flow` 可以查看计数。如果其他程序删掉了这张表，用 `irisctl reload rules` 恢复。
 
-`redirect <地址>` 按 `master4` 或 `master6` 中去往这个地址的最佳路由转发报文，速率限制不再起作用。没有这样的路由时，规则当作没有写 `redirect`。其他 AS 的邻居只能指向与规则来自同一个 AS 的路由器，`flowspec unchecked;` 不做这项检查。只要求转发副本的团体属性仅传播给其他邻居。`redirect <AS:编号>` 需要一个导入该路由目标的 VRF，见 `l3vpn`；没有这样的 VRF 时，规则不生效。Iris 为此使用防火墙标记 0x1f100000 至 0x1f10ffff 和同编号的路由表，并添加优先级为 990 的策略规则（`ip rule`）。
+`redirect <地址>` 按[主表](./index#tables)中去往这个地址的最佳路由转发报文，速率限制不再起作用。没有这样的路由时，规则当作没有写 `redirect`。其他 AS 的邻居只能指向与规则来自同一个 AS 的路由器，`flowspec unchecked;` 不做这项检查。只要求转发副本的团体属性仅传播给其他邻居。`redirect <AS:编号>` 需要一个导入该路由目标的 VRF，见 `l3vpn`；没有这样的 VRF 时，规则不生效。Iris 为此使用防火墙标记 0x1f100000 至 0x1f10ffff 和同编号的路由表，并添加优先级为 990 的策略规则（`ip rule`）。

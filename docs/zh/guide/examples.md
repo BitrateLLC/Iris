@@ -8,14 +8,15 @@
 
 ```iris
 router-id 192.0.2.1;
+table main4 ipv4;
 
-define OWN_AS = 65001;
-define OWN_NETS = [ 203.0.113.0/24 ];
+let OWN_AS = 65001;
+let OWN_NETS = [ 203.0.113.0/24 ];
 
 rpki validator { server 127.0.0.1 port 3323; }
 bfd sessions { }
-kernel k4 { ipv4 { import none; export all; } }
-static own { ipv4; route 203.0.113.0/24 blackhole; }
+kernel k4 { table main4 { receive nothing; send all; } }
+static own { table main4; route 203.0.113.0/24 blackhole; }
 
 function is_bogon() -> bool {
     return net ~ [ 0.0.0.0/8+, 10.0.0.0/8+, 100.64.0.0/10+, 127.0.0.0/8+, 169.254.0.0/16+,
@@ -53,11 +54,11 @@ template bgp transit {
 }
 bgp main from transit {
     neighbor 198.51.100.1 as 65010;
-    ipv4 { import filter from-main; export filter to-main; import-limit 1500000 action restart; }
+    table main4 { receive filter from-main; send filter to-main; accept-limit 1500000 action restart; }
 }
 bgp backup from transit {
     neighbor 198.51.100.5 as 65020;
-    ipv4 { import filter from-backup; export filter to-backup; import-limit 1500000 action restart; }
+    table main4 { receive filter from-backup; send filter to-backup; accept-limit 1500000 action restart; }
 }
 ```
 
@@ -72,23 +73,25 @@ bgp backup from transit {
 
 ```iris
 router-id 172.20.0.1;
+table main4 ipv4;
+table main6 ipv6;
 
-define OWN_AS = 4242420001;
-define OWN_NET = 172.20.0.0/26;
-define OWN_NET6 = fd00:1234:5678::/48;
+let OWN_AS = 4242420001;
+let OWN_NET = 172.20.0.0/26;
+let OWN_NET6 = fd00:1234:5678::/48;
 
 rpki dn42 { server 127.0.0.1 port 8282; refresh 10m; }
 
 kernel k4 {
     preferred-source 172.20.0.1;
-    ipv4 { import none; export where source = RTS_BGP; }
+    table main4 { receive nothing; send only bgp; }
 }
 kernel k6 {
     preferred-source fd00:1234:5678::1;
-    ipv6 { import none; export where source = RTS_BGP; }
+    table main6 { receive nothing; send only bgp; }
 }
-static own4 { ipv4; route 172.20.0.0/26 unreachable; }
-static own6 { ipv6; route fd00:1234:5678::/48 unreachable; }
+static own4 { table main4; route 172.20.0.0/26 unreachable; }
+static own6 { table main6; route fd00:1234:5678::/48 unreachable; }
 
 filter dn42-in4 {
     if net ~ $OWN_NET then reject;
@@ -110,15 +113,15 @@ template bgp dn42 {
     extended-next-hop;
     rpki-reload;
     enforce-first-as;
-    ipv4 {
-        import filter dn42-in4;
-        export where source ~ [ RTS_STATIC, RTS_BGP ];
-        import-limit 10000 action block;
+    table main4 {
+        receive filter dn42-in4;
+        send only static, bgp;
+        accept-limit 10000 action block;
     }
-    ipv6 {
-        import filter dn42-in6;
-        export where source ~ [ RTS_STATIC, RTS_BGP ];
-        import-limit 10000 action block;
+    table main6 {
+        receive filter dn42-in6;
+        send only static, bgp;
+        accept-limit 10000 action block;
     }
 }
 
@@ -137,7 +140,7 @@ bgp peer2 from dn42 { neighbor fe80::3%wg-peer2 as 4242420003; }
   ```
 
 - **在收到 ROA 之前，`roa_check() != ROA_VALID` 会拒绝所有路由。** ROA 由 StayRTR 之类的程序提供，它读取 dn42 的 ROA 文件，这里监听 8282 端口。如果 `show protocols` 显示 `rx:900`，`show route` 却是空的，先看 `rpki` 那一行。
-- 有多个邻居时，一个邻居的路由会转发给其他邻居。只想宣告自己的前缀就写 `export static;`。
+- 有多个邻居时，一个邻居的路由会转发给其他邻居。只想宣告自己的前缀就写 `send only static;`。
 
 ## 内部网络
 
@@ -145,11 +148,12 @@ OSPF 负责网络内部的路径，iBGP 负责分发外部路由。这台路由�
 
 ```iris
 router-id 10.0.0.1;
+table main4 ipv4;
 
-define OWN_AS = 65001;
+let OWN_AS = 65001;
 
 bfd sessions { }
-kernel k4 { ipv4 { import none; export all; } }
+kernel k4 { table main4 { receive nothing; send all; } }
 
 ospf core {
     area 0 {
@@ -157,13 +161,13 @@ ospf core {
         interface eth1 { network-type ptp; bfd; }
         interface eth2 { network-type ptp; bfd; }
     }
-    ipv4 { export none; }
+    table main4 { send nothing; }
 }
 
 template bgp clients {
     local 10.0.0.1 as $OWN_AS;
     rr-client;
-    ipv4 { import all; export where source = RTS_BGP; next-hop-self ebgp; }
+    table main4 { receive all; send only bgp; next-hop-self ebgp; }
 }
 bgp r2 from clients { neighbor 10.0.0.2 as $OWN_AS; }
 bgp r3 from clients { neighbor 10.0.0.3 as $OWN_AS; }
@@ -175,7 +179,7 @@ bgp r3 from clients { neighbor 10.0.0.3 as $OWN_AS; }
 bgp rr {
     local 10.0.0.2 as 65001;
     neighbor 10.0.0.1 as 65001;
-    ipv4 { import all; export where source ~ [ RTS_STATIC, RTS_BGP ]; next-hop-self ebgp; }
+    table main4 { receive all; send only static, bgp; next-hop-self ebgp; }
 }
 ```
 

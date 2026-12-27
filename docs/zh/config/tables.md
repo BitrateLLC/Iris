@@ -8,7 +8,7 @@
 
 ```iris
 static routes4 {
-    ipv4;
+    table main4;
     route 198.51.100.0/24 via 10.0.0.2;
     route 198.51.101.0/24 via 10.0.0.2 interface eth0 weight 2 onlink via interface eth1 preference 50;
     route 203.0.113.0/24 blackhole;      # 也可写 unreachable、prohibit
@@ -26,7 +26,7 @@ direct lan {
     interfaces eth* lo;                  # 默认全部
     exclude-interfaces docker0;
     scan-interval 10;
-    ipv4;
+    table main4;
 }
 ```
 
@@ -35,7 +35,7 @@ direct lan {
 把路由写进 Linux 的路由表。**没有 `kernel` 块时，Iris 只会学习和宣告路由，本机的报文不会按这些路由转发。**
 
 ```iris
-kernel main4 {
+kernel k4 {
     kernel-table 254;
     metric 32;
     scan-interval 20;
@@ -43,7 +43,7 @@ kernel main4 {
     preferred-source 10.0.0.1;           # 本机沿这些路由发包时使用的源地址
     learn;
     persist;                             # 退出时保留路由
-    ipv4 { import none; export all; }
+    table main4 { receive nothing; send all; }
 }
 ```
 
@@ -55,11 +55,9 @@ kernel main4 {
 
 ```iris
 pipe to-cust {
-    table master4;
-    peer-table cust4;
     mode transparent;                    # 或 opaque
-    import none;                         # 从 peer-table 到 table
-    export all;                          # 从 table 到 peer-table
+    from cust4 to main4 nothing;         # 可以不写：不写就不往这个方向传
+    from main4 to cust4 all;             # 或 `only static`、`where ...`、`filter ...`
 }
 ```
 
@@ -71,7 +69,7 @@ pipe to-cust {
 aggregate summaries {
     local-as $MY_AS;
     summary 10.0.0.0/8 { preference 190; as-set; summary-only; min-contributors 1; }
-    ipv4 { export all; }
+    table main4 { send all; }
 }
 ```
 

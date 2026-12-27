@@ -61,6 +61,12 @@ cargo build --release --bin irisd --bin irisctl
 
 编译好的程序在 `target/release` 里。
 
+编译时会把 `irisd` 作为一个整体优化，最多需要约 2 GB 内存。内存小的服务器可以用下面的命令，占用的内存更少，时间也省一半，只是编译出的程序稍慢：
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --bin irisd --bin irisctl
+```
+
 ### 只编译需要的协议
 
 每个协议都可以去掉。下面的命令只保留 BGP、BFD 和 RPKI，`irisd` 的体积大约减半：

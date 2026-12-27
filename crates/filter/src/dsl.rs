@@ -18,14 +18,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use iris_types::{
-    AsPathSegment, BgpRole, Direction, ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, RoaStatus, RoaTable, RouteDest,
-    RouteEntry, RouteSource, as_path_contains, as_path_first_as, as_path_len, as_path_origin_as,
-    ExtCommunity, ExtCommunityPattern, Ipv6ExtCommunity, color_community, link_bandwidth_community, as_path_prepend, encode_ext_comm_as2, encode_ext_comm_as4, encode_ext_comm_ipv4,
-    ext_comm_validation_state,
+    AsPathSegment, BgpRole, Direction, ExtAttrKey, ExtAttrValue, ExtCommunity, ExtCommunityPattern,
+    Ipv6ExtCommunity, NetAddr, Nexthop, RoaStatus, RoaTable, RouteDest, RouteEntry, RouteSource,
+    as_path_contains, as_path_first_as, as_path_len, as_path_origin_as, as_path_prepend,
+    color_community, encode_ext_comm_as2, encode_ext_comm_as4, encode_ext_comm_ipv4,
+    ext_comm_validation_state, link_bandwidth_community,
 };
 use thiserror::Error;
 
-use crate::{FilterAction, RouteFilter};
+use crate::{FilterAction, Memo, RouteFilter};
 
 #[derive(Debug, Error)]
 pub enum DslError {
@@ -299,6 +300,73 @@ enum Stmt {
     Print(Vec<Expr>),
 }
 
+/// Tells the statements of a filter apart.
+fn step_of(stmt: &Stmt) -> usize {
+    std::ptr::from_ref(stmt).addr()
+}
+
+impl Stmt {
+    /// If all it does is to change the attributes of the route: whether the outcome depends on
+    /// nothing but these attributes
+    fn is_plain_change(&self) -> Option<bool> {
+        match self {
+            Self::SetPref(expr)
+            | Self::SetIgpMetric(expr)
+            | Self::SetOspfMetric1(expr)
+            | Self::SetOspfMetric2(expr)
+            | Self::SetOspfTag(expr)
+            | Self::SetRipMetric(expr)
+            | Self::SetRipTag(expr)
+            | Self::SetIsisMetric(expr)
+            | Self::SetIsisLevel(expr)
+            | Self::SetIsisTag(expr)
+            | Self::SetRiftMetric(expr)
+            | Self::SetRiftTag(expr)
+            | Self::SetBgpLocalPref(expr)
+            | Self::SetBgpMed(expr)
+            | Self::SetBgpAigp(expr)
+            | Self::SetBgpOrigin(expr)
+            | Self::BgpPathPrepend(expr)
+            | Self::BgpPathDelete(expr) => Some(expr.only_needs_attributes()),
+            Self::SetGw(_)
+            | Self::SetDest(_)
+            | Self::SetBgpNextHop(_)
+            | Self::BgpPathEmpty
+            | Self::BgpCommunityAdd(..)
+            | Self::BgpCommunityDelete(_)
+            | Self::BgpCommunityEmpty
+            | Self::BgpLargeCommunityAdd(..)
+            | Self::BgpLargeCommunityDelete(_)
+            | Self::BgpLargeCommunityEmpty
+            | Self::BgpExtCommunityAdd(_)
+            | Self::BgpExtCommunityDelete(_)
+            | Self::BgpExtCommunityEmpty => Some(true),
+            Self::Accept(_)
+            | Self::Reject(_)
+            | Self::If { .. }
+            | Self::Case { .. }
+            | Self::SetLocal(..)
+            | Self::Call { .. }
+            | Self::Return(_)
+            | Self::Print(_) => None,
+        }
+    }
+}
+
+impl Expr {
+    /// `false` also if it only might need something else.
+    fn only_needs_attributes(&self) -> bool {
+        match self {
+            Self::Int(_) | Self::IntSet(_) => true,
+            Self::Var(var) => !matches!(var, VarRef::Net | VarRef::NetLen | VarRef::Proto),
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::Div(a, b) => {
+                a.only_needs_attributes() && b.only_needs_attributes()
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FunctionDef {
     params: Vec<String>,
@@ -551,6 +619,8 @@ struct Parser {
     functions: HashMap<String, FunctionDef>,
     locals: Vec<HashMap<String, ()>>,
     roa_tables: Vec<String>,
+    /// Whether something depends on ROAs or ASPAs
+    uses_records: bool,
 }
 
 impl Parser {
@@ -561,11 +631,15 @@ impl Parser {
             functions: HashMap::new(),
             locals: vec![HashMap::new()],
             roa_tables: Vec::new(),
+            uses_records: false,
         }
     }
 
     fn is_local(&self, name: &str) -> bool {
-        self.locals.iter().rev().any(|scope| scope.contains_key(name))
+        self.locals
+            .iter()
+            .rev()
+            .any(|scope| scope.contains_key(name))
     }
 
     fn declare_local(&mut self, name: String) {
@@ -577,7 +651,17 @@ impl Parser {
     fn is_type_keyword(word: &str) -> bool {
         matches!(
             word,
-            "int" | "bool" | "string" | "ip" | "prefix" | "pair" | "lclist" | "clist" | "eclist" | "bgppath" | "void"
+            "int"
+                | "bool"
+                | "string"
+                | "ip"
+                | "prefix"
+                | "pair"
+                | "lclist"
+                | "clist"
+                | "eclist"
+                | "bgppath"
+                | "void"
         )
     }
     fn peek(&self) -> Option<&Token> {
@@ -633,7 +717,9 @@ impl Parser {
     fn expect_ip(&mut self) -> Result<IpAddr, DslError> {
         match self.next() {
             Some(Token::Ip(ip)) => Ok(ip),
-            other => Err(DslError::Parse(format!("expected IP address, got {other:?}"))),
+            other => Err(DslError::Parse(format!(
+                "expected IP address, got {other:?}"
+            ))),
         }
     }
 
@@ -1686,9 +1772,7 @@ impl Parser {
         };
         match self.next() {
             Some(Token::Int(v)) => Ok(if neg { -v } else { v }),
-            other => Err(DslError::Parse(format!(
-                "expected integer, got {other:?}"
-            ))),
+            other => Err(DslError::Parse(format!("expected integer, got {other:?}"))),
         }
     }
 
@@ -1812,9 +1896,15 @@ impl Parser {
             Some(Token::Ident(id)) => match id.as_str() {
                 "true" => Ok(Expr::Bool(true)),
                 "false" => Ok(Expr::Bool(false)),
-                "ROA_VALID" | "BGPSEC_VALID" | "ASPA_VALID" => Ok(Expr::RoaStatus(RoaStatus::Valid)),
-                "ROA_INVALID" | "BGPSEC_INVALID" | "ASPA_INVALID" => Ok(Expr::RoaStatus(RoaStatus::Invalid)),
-                "ROA_UNKNOWN" | "BGPSEC_UNSIGNED" | "ASPA_UNKNOWN" => Ok(Expr::RoaStatus(RoaStatus::Unknown)),
+                "ROA_VALID" | "BGPSEC_VALID" | "ASPA_VALID" => {
+                    Ok(Expr::RoaStatus(RoaStatus::Valid))
+                }
+                "ROA_INVALID" | "BGPSEC_INVALID" | "ASPA_INVALID" => {
+                    Ok(Expr::RoaStatus(RoaStatus::Invalid))
+                }
+                "ROA_UNKNOWN" | "BGPSEC_UNSIGNED" | "ASPA_UNKNOWN" => {
+                    Ok(Expr::RoaStatus(RoaStatus::Unknown))
+                }
                 "RTS_STATIC" => Ok(Expr::Source(RouteSource::Static)),
                 "RTS_DIRECT" | "RTS_DEVICE" => Ok(Expr::Source(RouteSource::Direct)),
                 "RTS_KERNEL" => Ok(Expr::Source(RouteSource::Kernel)),
@@ -1841,6 +1931,7 @@ impl Parser {
                     Ok(Expr::BgpsecCheck)
                 }
                 "aspa_check" | "aspa_check_upstream" | "aspa_check_downstream" => {
+                    self.uses_records = true;
                     self.expect(Token::LParen)?;
                     self.expect(Token::RParen)?;
                     Ok(Expr::AspaCheck(match id.as_str() {
@@ -1850,6 +1941,7 @@ impl Parser {
                     }))
                 }
                 "roa_check" => {
+                    self.uses_records = true;
                     self.expect(Token::LParen)?;
                     if self.peek() == Some(&Token::RParen) {
                         self.next();
@@ -2055,6 +2147,8 @@ const MAX_CALL_DEPTH: usize = 32;
 
 struct ExecCtx<'a> {
     route: &'a mut RouteEntry,
+    /// Only if the last route had the same attributes
+    memo: Option<&'a mut Memo>,
     action: Option<FilterAction>,
     depth: usize,
 }
@@ -2073,6 +2167,7 @@ pub struct DslFilter {
     default_action: FilterAction,
     roa_table: Option<RoaTable>,
     roa_tables: Vec<String>,
+    uses_records: bool,
 }
 
 impl DslFilter {
@@ -2088,7 +2183,11 @@ impl DslFilter {
         roa_table: Option<RoaTable>,
     ) -> Result<Self, DslError> {
         let at = |offset: usize, msg: String| DslError::At {
-            line: script.as_bytes()[..offset].iter().filter(|b| **b == b'\n').count() + 1,
+            line: script.as_bytes()[..offset]
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count()
+                + 1,
             msg,
         };
         let (tokens, offsets) = tokenize(script).map_err(|e| match e {
@@ -2098,7 +2197,10 @@ impl DslFilter {
         let mut parser = Parser::new(tokens);
         let stmts = parser.parse_program().map_err(|e| {
             // The parser has usually just consumed the offending token.
-            let last = parser.pos.saturating_sub(1).min(offsets.len().saturating_sub(1));
+            let last = parser
+                .pos
+                .saturating_sub(1)
+                .min(offsets.len().saturating_sub(1));
             match (e, offsets.get(last)) {
                 (DslError::Parse(msg), Some(&offset)) => at(offset, msg),
                 (other, _) => other,
@@ -2116,6 +2218,7 @@ impl DslFilter {
             default_action,
             roa_table,
             roa_tables: parser.roa_tables,
+            uses_records: parser.uses_records,
         })
     }
 
@@ -2127,9 +2230,11 @@ impl DslFilter {
     fn check_path(&self, route: &RouteEntry, direction: Option<Direction>) -> RoaStatus {
         let attrs = &route.attrs.ext_attrs;
         let is_external = attrs.get(&ExtAttrKey::BgpIsEbgp) == Some(&ExtAttrValue::Bool(true));
-        let (Some(roas), Some(ExtAttrValue::AsPath(path)), true) =
-            (&self.roa_table, attrs.get(&ExtAttrKey::BgpAsPath), is_external)
-        else {
+        let (Some(roas), Some(ExtAttrValue::AsPath(path)), true) = (
+            &self.roa_table,
+            attrs.get(&ExtAttrKey::BgpAsPath),
+            is_external,
+        ) else {
             return RoaStatus::Unknown;
         };
         let number = |key| match attrs.get(&key) {
@@ -2235,9 +2340,30 @@ impl DslFilter {
         ctx: &mut ExecCtx<'_>,
         env: &mut HashMap<String, Value>,
     ) -> StmtOutcome {
-        for stmt in stmts {
+        // Changes that follow each other count as one step for the memo. `end` is after the last.
+        let mut end = 0;
+        let mut before = None;
+        for (i, stmt) in stmts.iter().enumerate() {
             if let Some(act) = ctx.action {
                 return StmtOutcome::Terminated(act);
+            }
+            if i >= end
+                && let Some(memo) = &ctx.memo
+                && let Some(is_plain) = stmt.is_plain_change()
+            {
+                let is_next = |stmt: &&Stmt| stmt.is_plain_change() == Some(true);
+                end = i + stmts[i..].iter().take_while(is_next).count();
+                if !is_plain {
+                    // From here on, the attributes are other ones each time.
+                    ctx.memo = None;
+                } else if let Some(after) = memo.find(step_of(stmt), &ctx.route.attrs) {
+                    ctx.route.attrs = Arc::clone(after);
+                } else {
+                    before = Some((step_of(stmt), Arc::clone(&ctx.route.attrs)));
+                }
+            }
+            if i < end && before.is_none() {
+                continue;
             }
             match stmt {
                 Stmt::Accept(msg) => {
@@ -2296,9 +2422,7 @@ impl DslFilter {
                     }
                 }
                 Stmt::SetIgpMetric(expr) => {
-                    if let Some(v) =
-                        self.eval_u32_checked("igp_metric", u32::MAX, expr, ctx, env)
-                    {
+                    if let Some(v) = self.eval_u32_checked("igp_metric", u32::MAX, expr, ctx, env) {
                         ctx.route.attrs_mut().igp_metric = Some(v);
                     }
                 }
@@ -2339,7 +2463,9 @@ impl DslFilter {
                     }
                 }
                 Stmt::SetRipTag(expr) => {
-                    if let Some(v) = self.eval_u32_checked("rip_tag", u32::from(u16::MAX), expr, ctx, env) {
+                    if let Some(v) =
+                        self.eval_u32_checked("rip_tag", u32::from(u16::MAX), expr, ctx, env)
+                    {
                         ctx.route
                             .attrs_mut()
                             .ext_attrs
@@ -2347,7 +2473,8 @@ impl DslFilter {
                     }
                 }
                 Stmt::SetIsisMetric(expr) => {
-                    if let Some(v) = self.eval_u32_checked("isis_metric", u32::MAX, expr, ctx, env) {
+                    if let Some(v) = self.eval_u32_checked("isis_metric", u32::MAX, expr, ctx, env)
+                    {
                         ctx.route
                             .attrs_mut()
                             .ext_attrs
@@ -2371,7 +2498,8 @@ impl DslFilter {
                     }
                 }
                 Stmt::SetRiftMetric(expr) => {
-                    if let Some(v) = self.eval_u32_checked("rift_metric", u32::MAX, expr, ctx, env) {
+                    if let Some(v) = self.eval_u32_checked("rift_metric", u32::MAX, expr, ctx, env)
+                    {
                         ctx.route
                             .attrs_mut()
                             .ext_attrs
@@ -2387,7 +2515,7 @@ impl DslFilter {
                     }
                 }
                 Stmt::SetGw(ip) => {
-                    ctx.route.attrs_mut().dest = RouteDest::Unicast(vec![Nexthop::via(*ip)]);
+                    ctx.route.attrs_mut().dest = RouteDest::Unicast(vec![Nexthop::via(*ip)].into());
                 }
                 Stmt::SetDest(kind) => {
                     let attrs = ctx.route.attrs_mut();
@@ -2638,6 +2766,12 @@ impl DslFilter {
                     }
                 }
             }
+            if i + 1 == end
+                && let Some((step, before)) = before.take()
+                && let (Some(memo), None) = (&mut ctx.memo, ctx.action)
+            {
+                memo.add(step, before, &mut ctx.route.attrs);
+            }
         }
         StmtOutcome::Continue
     }
@@ -2653,7 +2787,11 @@ impl DslFilter {
 
     fn is_var_defined(&self, var: VarRef, route: &RouteEntry) -> bool {
         match var {
-            VarRef::Net | VarRef::NetLen | VarRef::Preference | VarRef::Source | VarRef::Proto
+            VarRef::Net
+            | VarRef::NetLen
+            | VarRef::Preference
+            | VarRef::Source
+            | VarRef::Proto
             | VarRef::Dest => true,
             VarRef::Gw => first_unicast_gw(route).is_some(),
             VarRef::IfName => first_unicast_ifname(route).is_some(),
@@ -2669,7 +2807,10 @@ impl DslFilter {
             VarRef::IsisTag => route.attrs.ext_attrs.contains_key(&ExtAttrKey::IsisTag),
             VarRef::RiftMetric => route.attrs.ext_attrs.contains_key(&ExtAttrKey::RiftMetric),
             VarRef::RiftTag => route.attrs.ext_attrs.contains_key(&ExtAttrKey::RiftTag),
-            VarRef::BgpLocalPref => route.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpLocalPref),
+            VarRef::BgpLocalPref => route
+                .attrs
+                .ext_attrs
+                .contains_key(&ExtAttrKey::BgpLocalPref),
             VarRef::BgpMed => route.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpMed),
             VarRef::BgpAigp => route.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpAigp),
             VarRef::BgpOrigin => route.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpOrigin),
@@ -2683,18 +2824,19 @@ impl DslFilter {
             | VarRef::BgpPathFirst
             | VarRef::BgpPathLast
             | VarRef::BgpPathEmpty => route.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpAsPath),
-            VarRef::BgpCommunity | VarRef::BgpCommunityLen | VarRef::BgpCommunityEmpty => {
-                route.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpCommunity)
-            }
+            VarRef::BgpCommunity | VarRef::BgpCommunityLen | VarRef::BgpCommunityEmpty => route
+                .attrs
+                .ext_attrs
+                .contains_key(&ExtAttrKey::BgpCommunity),
             VarRef::BgpLargeCommunity
             | VarRef::BgpLargeCommunityLen
             | VarRef::BgpLargeCommunityEmpty => route
                 .attrs
                 .ext_attrs
                 .contains_key(&ExtAttrKey::BgpLargeCommunity),
-            VarRef::BgpExtCommunity
-            | VarRef::BgpExtCommunityLen
-            | VarRef::BgpExtCommunityEmpty => !route.attrs.ext_communities().is_empty(),
+            VarRef::BgpExtCommunity | VarRef::BgpExtCommunityLen | VarRef::BgpExtCommunityEmpty => {
+                !route.attrs.ext_communities().is_empty()
+            }
         }
     }
 
@@ -2721,22 +2863,24 @@ impl DslFilter {
             (Value::CommPattern(pat), Value::Communities(comms)) => {
                 Ok(comms.iter().any(|c| pat.matches(*c)))
             }
-            (Value::Communities(comms), Value::CommSet(pats)) => Ok(comms
-                .iter()
-                .any(|c| pats.iter().any(|pat| pat.matches(*c)))),
+            (Value::Communities(comms), Value::CommSet(pats)) => {
+                Ok(comms.iter().any(|c| pats.iter().any(|pat| pat.matches(*c))))
+            }
             (Value::LargeCommPattern(pat), Value::LargeCommunities(comms)) => {
                 Ok(comms.iter().any(|c| pat.matches(*c)))
             }
-            (Value::LargeCommunities(comms), Value::LargeCommSet(pats)) => Ok(comms
-                .iter()
-                .any(|c| pats.iter().any(|pat| pat.matches(*c)))),
+            (Value::LargeCommunities(comms), Value::LargeCommSet(pats)) => {
+                Ok(comms.iter().any(|c| pats.iter().any(|pat| pat.matches(*c))))
+            }
             (Value::ExtCommSet(set), Value::ExtCommunities(comms))
             | (Value::ExtCommunities(comms), Value::ExtCommSet(set)) => {
                 Ok(comms.iter().any(|c| set.iter().any(|p| p.matches(c))))
             }
             // Empty set `[]` parses as empty PrefixSet; accept against any collection/scalar
             (_, Value::PrefixSet(set)) if set.is_empty() => Ok(false),
-            (l, r) => Err(format!("incompatible types for '~' operator: {l:?} ~ {r:?}")),
+            (l, r) => Err(format!(
+                "incompatible types for '~' operator: {l:?} ~ {r:?}"
+            )),
         }
     }
 
@@ -2754,13 +2898,13 @@ impl DslFilter {
             Expr::Net(net) => Value::Net(*net),
             Expr::RoaStatus(st) => Value::Roa(*st),
             Expr::AspaCheck(direction) => Value::Roa(self.check_path(ctx.route, *direction)),
-            Expr::BgpsecCheck => {
-                Value::Roa(match ctx.route.attrs.ext_attrs.get(&ExtAttrKey::BgpsecValid) {
+            Expr::BgpsecCheck => Value::Roa(
+                match ctx.route.attrs.ext_attrs.get(&ExtAttrKey::BgpsecValid) {
                     Some(ExtAttrValue::Bool(true)) => RoaStatus::Valid,
                     Some(_) => RoaStatus::Invalid,
                     None => RoaStatus::Unknown,
-                })
-            }
+                },
+            ),
             Expr::Source(s) => Value::Source(*s),
             Expr::DestKind(d) => Value::DestKind(*d),
             Expr::CommPair(p) => Value::CommPattern(*p),
@@ -2778,126 +2922,133 @@ impl DslFilter {
             Expr::Var(var) => {
                 let route: &RouteEntry = ctx.route;
                 match var {
-                VarRef::Net => Value::Net(route.prefix),
-                VarRef::NetLen => Value::Int(i64::from(route.prefix.prefix_len())),
-                VarRef::Preference => Value::Int(i64::from(route.attrs.preference)),
-                VarRef::Source => Value::Source(route.attrs.source),
-                VarRef::Proto => Value::Str(route.source.proto_name.clone()),
-                VarRef::Gw => first_unicast_gw(route).map_or(Value::Void, Value::Ip),
-                VarRef::IfName => first_unicast_ifname(route).map_or(Value::Void, Value::Str),
-                VarRef::From => route.attrs.from.map_or(Value::Void, Value::Ip),
-                VarRef::Dest => Value::DestKind(DestKind::from_dest(&route.attrs.dest)),
-                VarRef::IgpMetric => route
-                    .attrs
-                    .igp_metric
-                    .map_or(Value::Void, |m| Value::Int(i64::from(m))),
-                VarRef::OspfMetric1 => ext_u32_val(route, &ExtAttrKey::OspfMetric1),
-                VarRef::OspfMetric2 => ext_u32_val(route, &ExtAttrKey::OspfMetric2),
-                VarRef::OspfTag => ext_u32_val(route, &ExtAttrKey::OspfTag),
-                VarRef::RipMetric => ext_u32_val(route, &ExtAttrKey::RipMetric),
-                VarRef::RipTag => ext_u32_val(route, &ExtAttrKey::RipTag),
-                VarRef::IsisMetric => ext_u32_val(route, &ExtAttrKey::IsisMetric),
-                VarRef::IsisLevel => ext_u32_val(route, &ExtAttrKey::IsisLevel),
-                VarRef::IsisTag => ext_u32_val(route, &ExtAttrKey::IsisTag),
-                VarRef::RiftMetric => ext_u32_val(route, &ExtAttrKey::RiftMetric),
-                VarRef::RiftTag => ext_u32_val(route, &ExtAttrKey::RiftTag),
-                VarRef::BgpLocalPref => ext_u32_val(route, &ExtAttrKey::BgpLocalPref),
-                VarRef::BgpMed => ext_u32_val(route, &ExtAttrKey::BgpMed),
-                VarRef::BgpAigp => match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAigp) {
-                    Some(ExtAttrValue::U64(n)) => {
-                        Value::Int(i64::try_from(*n).unwrap_or(i64::MAX))
+                    VarRef::Net => Value::Net(route.prefix),
+                    VarRef::NetLen => Value::Int(i64::from(route.prefix.prefix_len())),
+                    VarRef::Preference => Value::Int(i64::from(route.attrs.preference)),
+                    VarRef::Source => Value::Source(route.attrs.source),
+                    VarRef::Proto => Value::Str(route.source.proto_name.to_string()),
+                    VarRef::Gw => first_unicast_gw(route).map_or(Value::Void, Value::Ip),
+                    VarRef::IfName => first_unicast_ifname(route).map_or(Value::Void, Value::Str),
+                    VarRef::From => route.attrs.from.map_or(Value::Void, Value::Ip),
+                    VarRef::Dest => Value::DestKind(DestKind::from_dest(&route.attrs.dest)),
+                    VarRef::IgpMetric => route
+                        .attrs
+                        .igp_metric
+                        .map_or(Value::Void, |m| Value::Int(i64::from(m))),
+                    VarRef::OspfMetric1 => ext_u32_val(route, &ExtAttrKey::OspfMetric1),
+                    VarRef::OspfMetric2 => ext_u32_val(route, &ExtAttrKey::OspfMetric2),
+                    VarRef::OspfTag => ext_u32_val(route, &ExtAttrKey::OspfTag),
+                    VarRef::RipMetric => ext_u32_val(route, &ExtAttrKey::RipMetric),
+                    VarRef::RipTag => ext_u32_val(route, &ExtAttrKey::RipTag),
+                    VarRef::IsisMetric => ext_u32_val(route, &ExtAttrKey::IsisMetric),
+                    VarRef::IsisLevel => ext_u32_val(route, &ExtAttrKey::IsisLevel),
+                    VarRef::IsisTag => ext_u32_val(route, &ExtAttrKey::IsisTag),
+                    VarRef::RiftMetric => ext_u32_val(route, &ExtAttrKey::RiftMetric),
+                    VarRef::RiftTag => ext_u32_val(route, &ExtAttrKey::RiftTag),
+                    VarRef::BgpLocalPref => ext_u32_val(route, &ExtAttrKey::BgpLocalPref),
+                    VarRef::BgpMed => ext_u32_val(route, &ExtAttrKey::BgpMed),
+                    VarRef::BgpAigp => match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAigp) {
+                        Some(ExtAttrValue::U64(n)) => {
+                            Value::Int(i64::try_from(*n).unwrap_or(i64::MAX))
+                        }
+                        _ => Value::Void,
+                    },
+                    VarRef::BgpOrigin => ext_u32_val(route, &ExtAttrKey::BgpOrigin),
+                    VarRef::BgpNextHop => {
+                        match route.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHop) {
+                            Some(ExtAttrValue::Ip(ip)) => Value::Ip(*ip),
+                            Some(ExtAttrValue::Ipv4(v4)) => Value::Ip(IpAddr::V4(*v4)),
+                            _ => first_unicast_gw(route).map_or(Value::Void, Value::Ip),
+                        }
                     }
-                    _ => Value::Void,
-                },
-                VarRef::BgpOrigin => ext_u32_val(route, &ExtAttrKey::BgpOrigin),
-                VarRef::BgpNextHop => match route.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHop) {
-                    Some(ExtAttrValue::Ip(ip)) => Value::Ip(*ip),
-                    Some(ExtAttrValue::Ipv4(v4)) => Value::Ip(IpAddr::V4(*v4)),
-                    _ => first_unicast_gw(route).map_or(Value::Void, Value::Ip),
-                },
-                VarRef::BgpOtc => ext_u32_val(route, &ExtAttrKey::BgpOtc),
-                VarRef::BgpPath => {
-                    let path = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-                        Some(ExtAttrValue::AsPath(p)) => p.clone(),
-                        _ => Vec::new(),
-                    };
-                    Value::AsPath(path)
-                }
-                VarRef::BgpPathLen => {
-                    let len = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-                        Some(ExtAttrValue::AsPath(p)) => as_path_len(p) as i64,
-                        _ => 0,
-                    };
-                    Value::Int(len)
-                }
-                VarRef::BgpPathFirst => match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-                    Some(ExtAttrValue::AsPath(p)) => {
-                        Value::Int(i64::from(as_path_first_as(p).unwrap_or(0)))
+                    VarRef::BgpOtc => ext_u32_val(route, &ExtAttrKey::BgpOtc),
+                    VarRef::BgpPath => {
+                        let path = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+                            Some(ExtAttrValue::AsPath(p)) => p.clone(),
+                            _ => Vec::new(),
+                        };
+                        Value::AsPath(path)
                     }
-                    _ => Value::Int(0),
-                },
-                VarRef::BgpPathLast => match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-                    Some(ExtAttrValue::AsPath(p)) => {
-                        Value::Int(i64::from(as_path_origin_as(p).unwrap_or(0)))
+                    VarRef::BgpPathLen => {
+                        let len = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+                            Some(ExtAttrValue::AsPath(p)) => as_path_len(p) as i64,
+                            _ => 0,
+                        };
+                        Value::Int(len)
                     }
-                    _ => Value::Int(0),
-                },
-                VarRef::BgpPathEmpty => {
-                    let empty = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
-                        Some(ExtAttrValue::AsPath(p)) => as_path_len(p) == 0,
-                        _ => true,
-                    };
-                    Value::Bool(empty)
-                }
-                VarRef::BgpCommunity => {
-                    let comms = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity) {
-                        Some(ExtAttrValue::Communities(c)) => c.clone(),
-                        _ => Vec::new(),
-                    };
-                    Value::Communities(comms)
-                }
-                VarRef::BgpCommunityLen => {
-                    let len = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity) {
-                        Some(ExtAttrValue::Communities(c)) => c.len() as i64,
-                        _ => 0,
-                    };
-                    Value::Int(len)
-                }
-                VarRef::BgpCommunityEmpty => {
-                    let empty = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity) {
-                        Some(ExtAttrValue::Communities(c)) => c.is_empty(),
-                        _ => true,
-                    };
-                    Value::Bool(empty)
-                }
-                VarRef::BgpLargeCommunity => {
-                    let comms = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity) {
-                        Some(ExtAttrValue::LargeCommunities(c)) => c.clone(),
-                        _ => Vec::new(),
-                    };
-                    Value::LargeCommunities(comms)
-                }
-                VarRef::BgpLargeCommunityLen => {
-                    let len = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity) {
-                        Some(ExtAttrValue::LargeCommunities(c)) => c.len() as i64,
-                        _ => 0,
-                    };
-                    Value::Int(len)
-                }
-                VarRef::BgpLargeCommunityEmpty => {
-                    let empty = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity) {
-                        Some(ExtAttrValue::LargeCommunities(c)) => c.is_empty(),
-                        _ => true,
-                    };
-                    Value::Bool(empty)
-                }
-                VarRef::BgpExtCommunity => Value::ExtCommunities(route.attrs.ext_communities()),
-                VarRef::BgpExtCommunityLen => {
-                    Value::Int(route.attrs.ext_communities().len() as i64)
-                }
-                VarRef::BgpExtCommunityEmpty => {
-                    Value::Bool(route.attrs.ext_communities().is_empty())
-                }
+                    VarRef::BgpPathFirst => match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath)
+                    {
+                        Some(ExtAttrValue::AsPath(p)) => {
+                            Value::Int(i64::from(as_path_first_as(p).unwrap_or(0)))
+                        }
+                        _ => Value::Int(0),
+                    },
+                    VarRef::BgpPathLast => {
+                        match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+                            Some(ExtAttrValue::AsPath(p)) => {
+                                Value::Int(i64::from(as_path_origin_as(p).unwrap_or(0)))
+                            }
+                            _ => Value::Int(0),
+                        }
+                    }
+                    VarRef::BgpPathEmpty => {
+                        let empty = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath) {
+                            Some(ExtAttrValue::AsPath(p)) => as_path_len(p) == 0,
+                            _ => true,
+                        };
+                        Value::Bool(empty)
+                    }
+                    VarRef::BgpCommunity => {
+                        let comms = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity) {
+                            Some(ExtAttrValue::Communities(c)) => c.clone(),
+                            _ => Vec::new(),
+                        };
+                        Value::Communities(comms)
+                    }
+                    VarRef::BgpCommunityLen => {
+                        let len = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity) {
+                            Some(ExtAttrValue::Communities(c)) => c.len() as i64,
+                            _ => 0,
+                        };
+                        Value::Int(len)
+                    }
+                    VarRef::BgpCommunityEmpty => {
+                        let empty = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity) {
+                            Some(ExtAttrValue::Communities(c)) => c.is_empty(),
+                            _ => true,
+                        };
+                        Value::Bool(empty)
+                    }
+                    VarRef::BgpLargeCommunity => {
+                        let comms = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity)
+                        {
+                            Some(ExtAttrValue::LargeCommunities(c)) => c.clone(),
+                            _ => Vec::new(),
+                        };
+                        Value::LargeCommunities(comms)
+                    }
+                    VarRef::BgpLargeCommunityLen => {
+                        let len = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity) {
+                            Some(ExtAttrValue::LargeCommunities(c)) => c.len() as i64,
+                            _ => 0,
+                        };
+                        Value::Int(len)
+                    }
+                    VarRef::BgpLargeCommunityEmpty => {
+                        let empty = match route.attrs.ext_attrs.get(&ExtAttrKey::BgpLargeCommunity)
+                        {
+                            Some(ExtAttrValue::LargeCommunities(c)) => c.is_empty(),
+                            _ => true,
+                        };
+                        Value::Bool(empty)
+                    }
+                    VarRef::BgpExtCommunity => Value::ExtCommunities(route.attrs.ext_communities()),
+                    VarRef::BgpExtCommunityLen => {
+                        Value::Int(route.attrs.ext_communities().len() as i64)
+                    }
+                    VarRef::BgpExtCommunityEmpty => {
+                        Value::Bool(route.attrs.ext_communities().is_empty())
+                    }
                 }
             }
             Expr::RoaCheck(table, args_opt) => {
@@ -3096,9 +3247,25 @@ impl RouteFilter for DslFilter {
         &self.name
     }
 
+    fn is_constant(&self) -> bool {
+        !self.uses_records
+    }
+
     fn evaluate(&self, route: &mut RouteEntry) -> FilterAction {
+        self.run(route, None)
+    }
+
+    fn evaluate_next(&self, route: &mut RouteEntry, memo: &mut Memo) -> FilterAction {
+        let is_same = memo.is_same(&route.attrs);
+        self.run(route, is_same.then_some(memo))
+    }
+}
+
+impl DslFilter {
+    fn run(&self, route: &mut RouteEntry, memo: Option<&mut Memo>) -> FilterAction {
         let mut ctx = ExecCtx {
             route,
+            memo,
             action: None,
             depth: 0,
         };
@@ -3125,6 +3292,51 @@ impl RouteFilter for DslFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the routes before were
+    #[test]
+    fn a_memo_makes_no_difference() {
+        let script = r#"
+            function more(int x) { bgp_med = x; bgp_local_pref = bgp_local_pref + 1; }
+            if net.len > 25 then reject;
+            bgp_community.add((65000, 1));
+            if net.len = 24 then { bgp_local_pref = net.len; preference = 120; }
+            else bgp_local_pref = bgp_local_pref + preference;
+            more(net.len);
+            if bgp_local_pref > 130 then bgp_path.prepend(65001);
+            if net ~ [ 10.0.3.0/24 ] then bgp_med = 1 / 0;
+            accept;
+        "#;
+        let filter = DslFilter::compile("f", script, FilterAction::Reject, None).unwrap();
+        let attributes = [1, 2].map(|preference| {
+            let mut attrs = RouteAttrs::new(preference, RouteSource::Bgp, RouteDest::Blackhole);
+            let pref = ExtAttrValue::U32(100 * u32::from(preference));
+            attrs.ext_attrs.insert(ExtAttrKey::BgpLocalPref, pref);
+            Arc::new(attrs)
+        });
+        let mut memo = Memo::default();
+        let mut accepted = 0;
+        for i in 0..200u32 {
+            let len = [24, 24, 24, 23, 26, 25, 22][i as usize % 7];
+            let net: NetAddr = format!("10.0.{}.0/{len}", i % 5).parse().unwrap();
+            let attrs = Arc::clone(&attributes[(i / 20) as usize % 2]);
+            let source = RouteSourceId::new("bgp", 0);
+            let mut routes = [(); 2].map(|()| RouteEntry::new(net, source, Arc::clone(&attrs)));
+            let [with, without] = &mut routes;
+            let actions = (
+                filter.evaluate_next(with, &mut memo),
+                filter.evaluate(without),
+            );
+            assert_eq!(actions.0, actions.1, "{net}");
+            if actions.0 == FilterAction::Accept {
+                assert_eq!(with.attrs, without.attrs, "{net}");
+                accepted += 1;
+            }
+        }
+        assert!(accepted > 100);
+        assert!(!memo.steps.is_empty() && memo.steps.len() < 20);
+    }
+
     use iris_types::{RoaRecord, RouteAttrs, RouteDest, RouteSourceId};
     use std::net::Ipv4Addr;
 
@@ -3173,9 +3385,9 @@ mod tests {
         );
         assert_eq!(
             valid_rt.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath),
-            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![
-                65099, 65002, 65001
-            ])]))
+            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(
+                vec![65099, 65002, 65001]
+            )]))
         );
         assert_eq!(
             valid_rt.attrs.ext_attrs.get(&ExtAttrKey::BgpCommunity),
@@ -3271,7 +3483,7 @@ mod tests {
         let mut attrs = RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())].into()),
         );
         attrs.ext_attrs.insert(
             ExtAttrKey::BgpAsPath,
@@ -3309,13 +3521,15 @@ mod tests {
         );
         assert_eq!(
             rt.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath),
-            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![
-                65001, 65001, 65010
-            ])]))
+            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(
+                vec![65001, 65001, 65010]
+            )]))
         );
         assert_eq!(
             rt.attrs.ext_attrs.get(&ExtAttrKey::BgpNextHop),
-            Some(&ExtAttrValue::Ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))))
+            Some(&ExtAttrValue::Ip(IpAddr::V4(Ipv4Addr::new(
+                198, 51, 100, 1
+            ))))
         );
     }
 
@@ -3404,11 +3618,26 @@ accept;
                 Arc::new(RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole)),
             )
         };
-        assert_eq!(minus_filter.evaluate(&mut make_rt("10.50.0.0/16")), FilterAction::Accept);
-        assert_eq!(minus_filter.evaluate(&mut make_rt("10.0.0.0/8")), FilterAction::Accept);
-        assert_eq!(minus_filter.evaluate(&mut make_rt("0.0.0.0/0")), FilterAction::Accept);
-        assert_eq!(minus_filter.evaluate(&mut make_rt("10.50.1.0/24")), FilterAction::Reject);
-        assert_eq!(minus_filter.evaluate(&mut make_rt("11.0.0.0/8")), FilterAction::Reject);
+        assert_eq!(
+            minus_filter.evaluate(&mut make_rt("10.50.0.0/16")),
+            FilterAction::Accept
+        );
+        assert_eq!(
+            minus_filter.evaluate(&mut make_rt("10.0.0.0/8")),
+            FilterAction::Accept
+        );
+        assert_eq!(
+            minus_filter.evaluate(&mut make_rt("0.0.0.0/0")),
+            FilterAction::Accept
+        );
+        assert_eq!(
+            minus_filter.evaluate(&mut make_rt("10.50.1.0/24")),
+            FilterAction::Reject
+        );
+        assert_eq!(
+            minus_filter.evaluate(&mut make_rt("11.0.0.0/8")),
+            FilterAction::Reject
+        );
 
         // P0-6: `{lo, hi}` with lo < plen is allowed
         let range_filter = DslFilter::compile(
@@ -3418,18 +3647,38 @@ accept;
             None,
         )
         .unwrap();
-        assert_eq!(range_filter.evaluate(&mut make_rt("10.0.0.0/8")), FilterAction::Accept);
-        assert_eq!(range_filter.evaluate(&mut make_rt("10.50.1.0/24")), FilterAction::Accept);
-        assert_eq!(range_filter.evaluate(&mut make_rt("10.50.1.0/25")), FilterAction::Reject);
+        assert_eq!(
+            range_filter.evaluate(&mut make_rt("10.0.0.0/8")),
+            FilterAction::Accept
+        );
+        assert_eq!(
+            range_filter.evaluate(&mut make_rt("10.50.1.0/24")),
+            FilterAction::Accept
+        );
+        assert_eq!(
+            range_filter.evaluate(&mut make_rt("10.50.1.0/25")),
+            FilterAction::Reject
+        );
 
         // P0-7: undefined function & wrong argument count fail at compile time
-        assert!(DslFilter::compile("u", "if is_bogon_typo() then reject; accept;", FilterAction::Reject, None).is_err());
-        assert!(DslFilter::compile(
-            "arity",
-            "function f(int x) -> bool { return x == 1; } if f() then accept; reject;",
-            FilterAction::Reject,
-            None
-        ).is_err());
+        assert!(
+            DslFilter::compile(
+                "u",
+                "if is_bogon_typo() then reject; accept;",
+                FilterAction::Reject,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            DslFilter::compile(
+                "arity",
+                "function f(int x) -> bool { return x == 1; } if f() then accept; reject;",
+                FilterAction::Reject,
+                None
+            )
+            .is_err()
+        );
         // Recursion overflow rejects at runtime
         let rec = DslFilter::compile(
             "rec",
@@ -3438,7 +3687,10 @@ accept;
             None,
         )
         .unwrap();
-        assert_eq!(rec.evaluate(&mut make_rt("198.51.100.0/24")), FilterAction::Reject);
+        assert_eq!(
+            rec.evaluate(&mut make_rt("198.51.100.0/24")),
+            FilterAction::Reject
+        );
 
         // FLT-1: glob match (`proto ~ "bgp*"`), `gw ~ 10.0.0.0/24`, type mismatch rejects
         let glob_f = DslFilter::compile(
@@ -3454,7 +3706,7 @@ accept;
             Arc::new(RouteAttrs::new(
                 100,
                 RouteSource::Bgp,
-                RouteDest::Unicast(vec![Nexthop::via("192.0.2.5".parse().unwrap())]),
+                RouteDest::Unicast(vec![Nexthop::via("192.0.2.5".parse().unwrap())].into()),
             )),
         );
         assert_eq!(glob_f.evaluate(&mut gw_rt), FilterAction::Accept);
@@ -3476,7 +3728,10 @@ accept;
             None,
         )
         .unwrap();
-        assert_eq!(prec.evaluate(&mut make_rt("198.51.100.0/24")), FilterAction::Reject);
+        assert_eq!(
+            prec.evaluate(&mut make_rt("198.51.100.0/24")),
+            FilterAction::Reject
+        );
 
         // FLT-4: `bgp_path.delete([64999, 64998])` and int range `64512..65534`
         let del_f = DslFilter::compile(
@@ -3489,7 +3744,9 @@ accept;
         let mut attrs = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole);
         attrs.ext_attrs.insert(
             ExtAttrKey::BgpAsPath,
-            ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![65001, 64999, 64998, 65002])]),
+            ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![
+                65001, 64999, 64998, 65002,
+            ])]),
         );
         let mut path_rt = RouteEntry::new(
             NetAddr::from_str("198.51.100.0/24").unwrap(),
@@ -3499,7 +3756,9 @@ accept;
         assert_eq!(del_f.evaluate(&mut path_rt), FilterAction::Accept);
         assert_eq!(
             path_rt.attrs.ext_attrs.get(&ExtAttrKey::BgpAsPath),
-            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(vec![65001, 65002])]))
+            Some(&ExtAttrValue::AsPath(vec![AsPathSegment::AsSequence(
+                vec![65001, 65002]
+            )]))
         );
 
         // FLT-5: missing bgp_med is Void -> `bgp_med < 10` causes runtime error -> Reject
@@ -3510,7 +3769,10 @@ accept;
             None,
         )
         .unwrap();
-        assert_eq!(med_f.evaluate(&mut make_rt("198.51.100.0/24")), FilterAction::Reject);
+        assert_eq!(
+            med_f.evaluate(&mut make_rt("198.51.100.0/24")),
+            FilterAction::Reject
+        );
 
         // FLT-6: UTF-8 string literal & multi-stmt case arm & 3-arg roa_check
         let roa = RoaTable::new();
@@ -3638,7 +3900,11 @@ accept;
         let mut dev_rt = RouteEntry::new(
             NetAddr::from_str("10.0.0.0/24").unwrap(),
             RouteSourceId::new("direct1", 0),
-            Arc::new(RouteAttrs::new(240, RouteSource::Direct, RouteDest::Blackhole)),
+            Arc::new(RouteAttrs::new(
+                240,
+                RouteSource::Direct,
+                RouteDest::Blackhole,
+            )),
         );
         assert_eq!(f23.evaluate(&mut dev_rt), FilterAction::Accept);
         assert_eq!(dev_rt.attrs.preference, 245);
@@ -3651,11 +3917,19 @@ accept;
             let attrs = RouteAttrs::new(100, RouteSource::Static, RouteDest::Blackhole);
             let net = NetAddr::from_str("192.0.2.0/24").unwrap();
             let mut route = RouteEntry::new(net, RouteSourceId::new("s", 0), Arc::new(attrs));
-            assert_eq!(filter.evaluate(&mut route), FilterAction::Accept, "{script}");
-            route.attrs.ext_communities().iter().map(ToString::to_string).collect::<Vec<_>>()
+            assert_eq!(
+                filter.evaluate(&mut route),
+                FilterAction::Accept,
+                "{script}"
+            );
+            route
+                .attrs
+                .ext_communities()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
         };
-        let left = run(
-            "bgp_ext_community.add((rt, 2001:db8::1, 5));
+        let left = run("bgp_ext_community.add((rt, 2001:db8::1, 5));
             bgp_ext_community.add((rt, 65000, 1));
             bgp_ext_community.add((ro, 65000, 1));
             bgp_ext_community.add((link_bandwidth, 65000, 125000000));
@@ -3664,24 +3938,23 @@ accept;
             if !(bgp_ext_community ~ [ (rt, *, *) ]) then reject;
             bgp_ext_community.delete((rt, *, *));
             if (rt, *, *) ~ bgp_ext_community then reject;
-            accept;",
+            accept;");
+        assert_eq!(
+            left,
+            ["(ro, 65000, 1)", "(link_bandwidth, 65000, 125000000)"]
         );
-        assert_eq!(left, ["(ro, 65000, 1)", "(link_bandwidth, 65000, 125000000)"]);
         let left = run(
             "bgp_ext_community.add((link_bandwidth_transitive, 65000, 10));
             bgp_ext_community.delete((link_bandwidth, *, *));
             accept;",
         );
         assert!(left.is_empty());
-        let left = run(
-            "bgp_ext_community.add((color, 1, 100));
+        let left = run("bgp_ext_community.add((color, 1, 100));
             if !((color, *, *) ~ bgp_ext_community) then reject;
             if (color, 0, 100) ~ bgp_ext_community then reject;
-            accept;",
-        );
+            accept;");
         assert_eq!(left, ["(color, 1, 100)"]);
         let add_any = "bgp_ext_community.add((rt, *, *)); accept;";
         assert!(DslFilter::compile("t", add_any, FilterAction::Reject, None).is_err());
     }
-
 }

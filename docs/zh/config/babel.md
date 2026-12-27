@@ -7,8 +7,8 @@ babel mesh {
     hello-interval 4;
     update-interval 16;
     authentication hmac-sha256 "secret"; # 可以写多条，见下文
-    ipv4 { export direct babel; }        # 一个块可以同时处理两个地址族
-    ipv6 { export direct babel; }
+    table main4 { send only direct, babel; }   # 一个块可以同时处理两个地址族
+    table main6 { send only direct, babel; }
 }
 ```
 

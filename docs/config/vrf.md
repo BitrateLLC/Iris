@@ -4,15 +4,15 @@
 
 ```iris
 table blue4 ipv4;
-direct blue-links { vrf blue; ipv4 { table blue4; } }
-kernel blue4-out { vrf blue; kernel-table 10; ipv4 { table blue4; import none; export all; } }   # `ip vrf` shows the number
+direct blue-links { vrf blue; table blue4; }
+kernel blue4-out { vrf blue; kernel-table 10; table blue4 { receive nothing; send all; } }   # `ip vrf` shows the number
 bfd blue-bfd { vrf blue; }               # for the sessions with `bfd;` in this VRF
 bgp blue-peer {
     vrf blue;
     local as 65001;
     neighbor 10.0.0.2 as 65002;
     bfd;
-    ipv4 { table blue4; import all; export all; }
+    table blue4 { receive all; send all; }
 }
 ```
 

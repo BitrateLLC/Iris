@@ -126,21 +126,16 @@ impl Protocol for PipeProtocol {
         mut cmd_rx: mpsc::Receiver<ProtoCmd>,
     ) -> anyhow::Result<()> {
         let since = SystemTime::now();
-        let main_handle = ctx
-            .tables
-            .get(&self.table)
-            .await
-            .with_context(|| format!("pipe '{}' table '{}' not found", self.name, self.table))?;
-        let peer_handle = ctx
-            .tables
-            .get(&self.peer_table)
-            .await
-            .with_context(|| {
-                format!(
-                    "pipe '{}' peer_table '{}' not found",
-                    self.name, self.peer_table
-                )
+        let main_handle =
+            ctx.tables.get(&self.table).await.with_context(|| {
+                format!("pipe '{}' table '{}' not found", self.name, self.table)
             })?;
+        let peer_handle = ctx.tables.get(&self.peer_table).await.with_context(|| {
+            format!(
+                "pipe '{}' peer_table '{}' not found",
+                self.name, self.peer_table
+            )
+        })?;
         if main_handle.family() != peer_handle.family() {
             anyhow::bail!(
                 "pipe '{}' table family mismatch: {} ({}) vs {} ({})",
@@ -159,8 +154,8 @@ impl Protocol for PipeProtocol {
                 out_filter: Arc::clone(&self.import_filter),
                 export_enabled: true,
                 export_mode: self.export_mode(),
-            source_specific: true,
-            tunnels: false,
+                source_specific: true,
+                tunnels: false,
                 ..ChannelConfig::new(format!("{}:peer", self.name))
             })
             .await?;
@@ -191,7 +186,7 @@ impl Protocol for PipeProtocol {
                             let same_source = new.as_ref().is_some_and(|n| {
                                 n.source == old_rt.source && !trace_contains(n, &self.peer_table)
                             });
-                            if !same_source && forwarded_to_peer.remove(&(prefix, old_rt.source.clone())) {
+                            if !same_source && forwarded_to_peer.remove(&(prefix, old_rt.source)) {
                                 let _ = peer_channel.withdraw(prefix, old_rt.source).await;
                             }
                         }
@@ -201,7 +196,7 @@ impl Protocol for PipeProtocol {
                                 if peer_channel.update(forwarded).await.is_ok() {
                                     forwarded_to_peer.insert((prefix, route.source));
                                 }
-                            } else if forwarded_to_peer.remove(&(prefix, route.source.clone())) {
+                            } else if forwarded_to_peer.remove(&(prefix, route.source)) {
                                 let _ = peer_channel.withdraw(prefix, route.source).await;
                             }
                         }
@@ -214,7 +209,7 @@ impl Protocol for PipeProtocol {
                             let same_source = new.as_ref().is_some_and(|n| {
                                 n.source == old_rt.source && !trace_contains(n, &self.table)
                             });
-                            if !same_source && forwarded_to_main.remove(&(prefix, old_rt.source.clone())) {
+                            if !same_source && forwarded_to_main.remove(&(prefix, old_rt.source)) {
                                 let _ = ctx.channel.withdraw(prefix, old_rt.source).await;
                             }
                         }
@@ -224,7 +219,7 @@ impl Protocol for PipeProtocol {
                                 if ctx.channel.update(forwarded).await.is_ok() {
                                     forwarded_to_main.insert((prefix, route.source));
                                 }
-                            } else if forwarded_to_main.remove(&(prefix, route.source.clone())) {
+                            } else if forwarded_to_main.remove(&(prefix, route.source)) {
                                 let _ = ctx.channel.withdraw(prefix, route.source).await;
                             }
                         }
@@ -278,9 +273,18 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 1),
             Arc::new(MemoryKernelBackend::new()),
         );
-        let t_a = daemon.create_table("tab_a", AddrFamily::Ipv4).await.unwrap();
-        let t_b = daemon.create_table("tab_b", AddrFamily::Ipv4).await.unwrap();
-        let t_c = daemon.create_table("tab_c", AddrFamily::Ipv4).await.unwrap();
+        let t_a = daemon
+            .create_table("tab_a", AddrFamily::Ipv4)
+            .await
+            .unwrap();
+        let t_b = daemon
+            .create_table("tab_b", AddrFamily::Ipv4)
+            .await
+            .unwrap();
+        let t_c = daemon
+            .create_table("tab_c", AddrFamily::Ipv4)
+            .await
+            .unwrap();
 
         // Form a 3-table transparent ring: A <-> B <-> C <-> A
         for (name, l, r) in [
@@ -311,7 +315,11 @@ mod tests {
         ch_a.update(RouteEntry::new(
             pfx,
             RouteSourceId::new("src_a", 0),
-            Arc::new(RouteAttrs::new(100, RouteSource::Static, RouteDest::Blackhole)),
+            Arc::new(RouteAttrs::new(
+                100,
+                RouteSource::Static,
+                RouteDest::Blackhole,
+            )),
         ))
         .await
         .unwrap();
@@ -334,7 +342,11 @@ mod tests {
         ch_b.update(RouteEntry::new(
             pfx,
             RouteSourceId::new("src_b", 0),
-            Arc::new(RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole)),
+            Arc::new(RouteAttrs::new(
+                200,
+                RouteSource::Static,
+                RouteDest::Blackhole,
+            )),
         ))
         .await
         .unwrap();
@@ -342,7 +354,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let in_b = t_b.query_routes(Some(pfx)).await.unwrap();
         assert_eq!(in_b[0].routes[0].source.proto_name, "src_b");
-        assert!(in_b[0].routes.iter().any(|r| r.source.proto_name == "src_a"));
+        assert!(
+            in_b[0]
+                .routes
+                .iter()
+                .any(|r| r.source.proto_name == "src_a")
+        );
 
         // Withdrawing src_a from A must cleanly withdraw it from B and C (zero ghosts)
         ch_a.withdraw(pfx, RouteSourceId::new("src_a", 0))
@@ -364,8 +381,14 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 1),
             Arc::new(MemoryKernelBackend::new()),
         );
-        let t_a = daemon.create_table("tab_a", AddrFamily::Ipv4).await.unwrap();
-        let t_b = daemon.create_table("tab_b", AddrFamily::Ipv4).await.unwrap();
+        let t_a = daemon
+            .create_table("tab_a", AddrFamily::Ipv4)
+            .await
+            .unwrap();
+        let t_b = daemon
+            .create_table("tab_b", AddrFamily::Ipv4)
+            .await
+            .unwrap();
 
         daemon
             .spawn_protocol(Box::new(
@@ -392,7 +415,11 @@ mod tests {
         ch_a.update(RouteEntry::new(
             pfx,
             RouteSourceId::new("src_a", 0),
-            Arc::new(RouteAttrs::new(100, RouteSource::Static, RouteDest::Blackhole)),
+            Arc::new(RouteAttrs::new(
+                100,
+                RouteSource::Static,
+                RouteDest::Blackhole,
+            )),
         ))
         .await
         .unwrap();
@@ -408,7 +435,11 @@ mod tests {
         ch_b.update(RouteEntry::new(
             pfx,
             RouteSourceId::new("src_b", 0),
-            Arc::new(RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole)),
+            Arc::new(RouteAttrs::new(
+                200,
+                RouteSource::Static,
+                RouteDest::Blackhole,
+            )),
         ))
         .await
         .unwrap();
@@ -416,7 +447,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let in_b = t_b.query_routes(Some(pfx)).await.unwrap();
         assert_eq!(in_b[0].routes[0].source.proto_name, "src_b");
-        assert!(!in_b[0].routes.iter().any(|r| r.source.proto_name == "src_a"));
+        assert!(
+            !in_b[0]
+                .routes
+                .iter()
+                .any(|r| r.source.proto_name == "src_a")
+        );
 
         daemon.shutdown().await;
     }

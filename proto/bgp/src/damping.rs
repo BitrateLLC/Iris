@@ -82,7 +82,8 @@ impl Damper {
 
     /// Whether the path must stay out of the routing table for now.
     pub(crate) fn holds(&self, path: Path) -> bool {
-        self.state().holds(path, Instant::now())
+        let state = self.state();
+        state.cfg.is_some() && state.holds(path, Instant::now())
     }
 
     /// Waits until there is something to do for [`Damper::take_changed`].
@@ -114,7 +115,9 @@ impl Damper {
             return 0;
         }
         let paths = state.suppressed.iter();
-        paths.filter(|(_, (prefix, _))| prefix.family() == family).count()
+        paths
+            .filter(|(_, (prefix, _))| prefix.family() == family)
+            .count()
     }
 
     pub(crate) fn summary(&self) -> String {
@@ -277,7 +280,11 @@ impl State {
             if let Some(cfg) = new {
                 after.penalty = before.decayed(&old_cfg, now).min(cfg.max_penalty());
                 after.updated = now;
-                let limit = if before.suppressed { cfg.reuse } else { cfg.suppress };
+                let limit = if before.suppressed {
+                    cfg.reuse
+                } else {
+                    cfg.suppress
+                };
                 after.suppressed = after.penalty >= f64::from(limit);
                 self.schedule(&cfg, path, after);
             }
@@ -444,7 +451,12 @@ mod tests {
 
     #[test]
     fn full_history_drops_the_lowest_penalties_first() {
-        let nth = |i: usize| (NetAddr::V4(ipnet::Ipv4Net::new((i as u32).into(), 32).unwrap()), 0);
+        let nth = |i: usize| {
+            (
+                NetAddr::V4(ipnet::Ipv4Net::new((i as u32).into(), 32).unwrap()),
+                0,
+            )
+        };
         let mut d = state();
         let t0 = Instant::now();
         for _ in 0..5 {

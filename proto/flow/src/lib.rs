@@ -7,14 +7,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext, flow_actions};
+use iris_core::{
+    MainTables, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext, TableRegistry,
+    flow_actions,
+};
 use iris_rib::{ChannelConfig, RoutingTableHandle, TableChangeEvent};
 use iris_sys::{FlowFilter, KernelRoute, MARKS, RTPROT_IRIS, Steering};
 use iris_types::{
     AsPathSegment, ExtAttrKey, ExtAttrValue, ExtCommunity, FlowActions, FlowRule, NetAddr,
     ProtoClass, RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId, as_path_origin_as,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
@@ -105,6 +108,9 @@ struct Applied {
     problem: Option<String>,
     /// For IPv4 and IPv6: where to look for ways to other routers
     tables: [Option<Unicast>; 2],
+    /// Which ones these are
+    main: watch::Receiver<MainTables>,
+    registry: TableRegistry,
     /// Some rule sends packets to another router.
     has_targets: bool,
     /// In tables of our own
@@ -139,21 +145,32 @@ fn origin_as(route: &RouteEntry) -> Option<u32> {
 
 impl Applied {
     async fn new(ctx: &ProtocolContext) -> Self {
-        let mut tables = [None, None];
-        for (i, name) in ["master4", "master6"].into_iter().enumerate() {
-            tables[i] = ctx.tables.get(name).await.map(|table| Unicast {
-                changes: table.subscribe_changes(),
-                table,
-            });
-        }
-        Self {
+        let mut applied = Self {
             rules: None,
             left_out: 0,
             problem: None,
-            tables,
+            tables: [None, None],
+            main: ctx.tables.watch_main(),
+            registry: ctx.tables.clone(),
             has_targets: false,
             routes: Vec::new(),
             steering: None,
+        };
+        applied.open_tables().await;
+        applied
+    }
+
+    async fn open_tables(&mut self) {
+        let main = self.main.borrow_and_update().clone();
+        for (i, name) in [main.ipv4, main.ipv6].into_iter().enumerate() {
+            let table = match name {
+                Some(name) => self.registry.get(&name).await,
+                None => None,
+            };
+            self.tables[i] = table.map(|table| Unicast {
+                changes: table.subscribe_changes(),
+                table,
+            });
         }
     }
 
@@ -162,6 +179,7 @@ impl Applied {
         tokio::select! {
             () = next_change(v4) => {}
             () = next_change(v6) => {}
+            Ok(()) = self.main.changed() => self.open_tables().await,
         }
     }
 
@@ -193,12 +211,12 @@ impl Applied {
             let RouteDest::Unicast(hops) = table.resolve_nexthop(target).await.ok()?.dest else {
                 continue;
             };
-            all.extend(hops.into_iter().map(|mut hop| {
+            all.extend(hops.iter().cloned().map(|mut hop| {
                 hop.gateway.get_or_insert(target);
                 hop
             }));
         }
-        (!all.is_empty()).then_some(RouteDest::Unicast(all))
+        (!all.is_empty()).then_some(RouteDest::Unicast(all.into()))
     }
 
     /// Makes marked packets take these routes and tables.
@@ -427,7 +445,7 @@ mod tests {
     async fn the_kernel_gets_the_best_rules() {
         let kernel = Arc::new(MemoryKernelBackend::new());
         let daemon = IrisDaemon::new(Ipv4Addr::LOCALHOST, kernel.clone());
-        let table = daemon.create_table("master4", AddrFamily::Ipv4).await;
+        let table = daemon.create_table("main4", AddrFamily::Ipv4).await;
         let table = table.unwrap();
         let rule = |to: &str| {
             let part = FlowPart::Destination(to.parse().unwrap());
@@ -446,7 +464,7 @@ mod tests {
             ..Default::default()
         };
         let config = |name: &str, nftables, rules| {
-            let (name, table) = (name.to_string(), "master4".to_string());
+            let (name, table) = (name.to_string(), "main4".to_string());
             let cfg = FlowConfig {
                 name,
                 table,
@@ -486,7 +504,7 @@ mod tests {
             .set("vpn", vec![0x0002_fde8_0000_0001], 77);
         let channel = table.attach_channel(ChannelConfig::new("s")).await.unwrap();
         let hop = Nexthop::via("10.9.9.9".parse().unwrap());
-        let attrs = RouteAttrs::new(1, RouteSource::Static, RouteDest::Unicast(vec![hop]));
+        let attrs = RouteAttrs::new(1, RouteSource::Static, RouteDest::Unicast(vec![hop].into()));
         let source = RouteSourceId::new("s", 0);
         let net = "192.0.2.0/24".parse().unwrap();
         let route = RouteEntry::new(net, source, Arc::new(attrs));
@@ -534,12 +552,16 @@ mod tests {
         assert_eq!(actions(false).await, none);
         assert_eq!(actions(true).await, target("192.0.2.9"));
         let hop = Nexthop::via("10.9.9.9".parse().unwrap());
-        let hop = RouteDest::Unicast(vec![hop]);
+        let hop = RouteDest::Unicast(vec![hop].into());
         let link = Nexthop {
             interface: Some("eth0".into()),
             ..Default::default()
         };
-        let attrs = RouteAttrs::new(1, RouteSource::Static, RouteDest::Unicast(vec![link]));
+        let attrs = RouteAttrs::new(
+            1,
+            RouteSource::Static,
+            RouteDest::Unicast(vec![link].into()),
+        );
         let channel = table
             .attach_channel(ChannelConfig::new("link"))
             .await

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use iris_types::{NetAddr, RouteEntry, RouteSource};
+use iris_types::{NetAddr, RouteAttrs, RouteEntry, RouteSource};
 use serde::{Deserialize, Serialize};
 
 pub mod dsl;
@@ -19,10 +19,63 @@ pub enum FilterAction {
     Reject,
 }
 
+/// How a filter has just changed some attributes. It must not be used for another filter, and is
+/// only worth it as long as the attributes are the same.
+#[derive(Debug, Default)]
+pub struct Memo {
+    given: Option<Arc<RouteAttrs>>,
+    /// The places of statements, with the attributes before and after them
+    steps: Vec<(usize, Arc<RouteAttrs>, Arc<RouteAttrs>)>,
+}
+
+impl Memo {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether the route before had these attributes, too. Otherwise forgets about those.
+    fn is_same(&mut self, attrs: &Arc<RouteAttrs>) -> bool {
+        let is_same = self.given.as_ref().is_some_and(|a| Arc::ptr_eq(a, attrs));
+        if !is_same {
+            self.given = Some(Arc::clone(attrs));
+            self.steps.clear();
+        }
+        is_same
+    }
+
+    fn find(&self, step: usize, before: &Arc<RouteAttrs>) -> Option<&Arc<RouteAttrs>> {
+        let is_it = |s: &&(usize, Arc<_>, Arc<_>)| s.0 == step && Arc::ptr_eq(&s.1, before);
+        self.steps.iter().find(is_it).map(|(_, _, after)| after)
+    }
+
+    fn add(&mut self, step: usize, before: Arc<RouteAttrs>, after: &mut Arc<RouteAttrs>) {
+        if let Some(attrs) = Arc::get_mut(after) {
+            attrs.ext_attrs.compact();
+        }
+        self.steps.push((step, before, Arc::clone(after)));
+    }
+}
+
 /// Core filter trait evaluated on every route import/export.
 pub trait RouteFilter: Send + Sync {
     fn name(&self) -> &str;
     fn evaluate(&self, route: &mut RouteEntry) -> FilterAction;
+
+    /// The same for one of many routes. Those that come after each other often have the same
+    /// attributes, which then need not be copied and changed again.
+    fn evaluate_next(&self, route: &mut RouteEntry, _memo: &mut Memo) -> FilterAction {
+        self.evaluate(route)
+    }
+
+    /// Whether it lets everything pass as it is.
+    fn accepts_all(&self) -> bool {
+        false
+    }
+
+    /// Whether the outcome depends on nothing but the route, so that it stays the same.
+    fn is_constant(&self) -> bool {
+        true
+    }
 }
 
 /// Always accepts routes without modification.
@@ -32,6 +85,10 @@ pub struct AcceptAllFilter;
 impl RouteFilter for AcceptAllFilter {
     fn name(&self) -> &str {
         "accept_all"
+    }
+
+    fn accepts_all(&self) -> bool {
+        true
     }
 
     fn evaluate(&self, _route: &mut RouteEntry) -> FilterAction {
@@ -75,26 +132,31 @@ pub struct FilterRule {
 impl FilterRule {
     pub fn matches(&self, route: &RouteEntry) -> bool {
         if let Some(ref net) = self.match_prefix
-            && !net.contains_net(&route.prefix) {
-                return false;
-            }
+            && !net.contains_net(&route.prefix)
+        {
+            return false;
+        }
         let plen = route.prefix.prefix_len();
         if let Some(min) = self.min_prefix_len
-            && plen < min {
-                return false;
-            }
+            && plen < min
+        {
+            return false;
+        }
         if let Some(max) = self.max_prefix_len
-            && plen > max {
-                return false;
-            }
+            && plen > max
+        {
+            return false;
+        }
         if let Some(src) = self.match_source
-            && route.attrs.source != src {
-                return false;
-            }
+            && route.attrs.source != src
+        {
+            return false;
+        }
         if let Some(ref proto) = self.match_proto
-            && route.source.proto_name != *proto {
-                return false;
-            }
+            && route.source.proto_name != *proto
+        {
+            return false;
+        }
         true
     }
 }

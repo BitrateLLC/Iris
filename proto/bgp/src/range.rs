@@ -43,7 +43,8 @@ pub(crate) async fn run(
     let addr = cfg
         .listen_addr
         .ok_or_else(|| anyhow::anyhow!("a range of neighbors needs an address to listen on"))?;
-    let mut listener = Subscription::register(ctx.vrf.device(), addr, Peer::Range(range), &cfg.tcp_auth).await?;
+    let mut listener =
+        Subscription::register(ctx.vrf.device(), addr, Peer::Range(range), &cfg.tcp_auth).await?;
     info!(protocol = %cfg.name, %addr, %range, "waiting for BGP neighbors");
 
     let mut neighbors: HashMap<IpAddr, Neighbor> = HashMap::new();

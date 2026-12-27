@@ -13,11 +13,11 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use clap::Parser;
 use iris_config::{IrisConfig, ProtocolConfig};
-use iris_core::{IrisDaemon, Protocol};
+use iris_core::{IrisDaemon, MainTables, Protocol};
 use iris_rpc::{ActiveConfig, Change, ReconfigureHandler};
 use iris_sys::memory::MemoryKernelBackend;
 use iris_sys::{KernelBackend, MplsRoute};
-use iris_types::DampingConfig;
+use iris_types::{AddrFamily, DampingConfig};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -484,6 +484,12 @@ async fn apply_config(
     }
 
     // Phase 4: Commit protocol stops, hitless filter reloads, restarts, and starts
+    let main = |family| cfg.main_table(family).map(str::to_string);
+    let main = MainTables {
+        ipv4: main(AddrFamily::Ipv4),
+        ipv6: main(AddrFamily::Ipv6),
+    };
+    daemon.tables().set_main(main);
     let mut stopped = 0usize;
     for name in &to_stop {
         daemon.stop_protocol(name).await?;
@@ -1019,6 +1025,23 @@ mod tests {
     use iris_types::RoaStatus;
 
     #[tokio::test]
+    async fn protocols_without_routes_need_no_table() {
+        let cfg = IrisConfig::from_text("router-id 10.255.0.1; rpki r { roa 10.0.0.0/8 as 1; }");
+        let cfg = cfg.unwrap();
+        let kernel = Arc::new(MemoryKernelBackend::new());
+        let daemon = IrisDaemon::new(cfg.router_id, kernel);
+        let disabled = HashSet::new();
+        apply_config(&daemon, &cfg, None, &disabled).await.unwrap();
+        let protocols = daemon.list_protocols().await;
+        assert_eq!((protocols.len(), protocols[0].table.as_str()), (1, ""));
+        assert!(daemon.list_tables().await.is_empty());
+        let address = "192.0.2.1".parse().unwrap();
+        let error = daemon.lookup_lpm(None, address).await.unwrap_err();
+        assert_eq!(error.to_string(), "there is no table for ipv4 routes");
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn irisd_unix_rpc_lifecycle_and_hitless_reload() {
         let dir = std::env::temp_dir().join(format!("irisd-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1037,6 +1060,7 @@ mod tests {
                 r#"
 router-id 10.255.0.1;
 control-socket "{}";
+table main4 ipv4;
 table vrf100 ipv4;
 
 filter pipe_out {{
@@ -1049,20 +1073,18 @@ rpki rpki1 {{
 }}
 
 static static4 {{
-    ipv4;
+    table main4;
     route 198.51.100.0/24 blackhole;
     route 203.0.113.0/24 blackhole;
 }}
 
 pipe p_vrf {{
-    table master4;
-    peer-table vrf100;
-    import none;
-    export filter pipe_out;
+    from vrf100 to main4 nothing;
+    from main4 to vrf100 filter pipe_out;
 }}
 
 kernel kernel4 {{
-    ipv4 {{ import none; export all; }}
+    table main4 {{ receive nothing; send all; }}
 }}
 "#,
                 sock_path.display()

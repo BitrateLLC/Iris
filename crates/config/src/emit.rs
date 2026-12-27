@@ -7,11 +7,11 @@ use iris_auth::{BfdAuth, OspfAuth, TcpAuth};
 use iris_rib::{ChannelLimit, LimitAction};
 use iris_sys::{KRT_DEFAULT_METRIC, RT_TABLE_MAIN};
 use iris_types::{
-    AddrFamily, AdvertisementConfig, AigpMode, BfdTimers, BgpRole, DampingConfig, DelayCost,
-    FlowPart, FlowSpecMode, GracefulRestart, OrfConfig, OverlayFamily, SidAction, SpfDelay, Vrf,
-    label_stack,
+    AdvertisementConfig, AigpMode, BfdTimers, BgpRole, DampingConfig, DelayCost, FlowPart,
+    FlowSpecMode, GracefulRestart, OrfConfig, OverlayFamily, SidAction, SpfDelay, Vrf, label_stack,
 };
 
+use crate::native::SOURCES;
 use crate::*;
 
 mod isis;
@@ -67,15 +67,10 @@ pub(crate) fn emit(cfg: &IrisConfig) -> String {
         w.depth -= 1;
         w.out.push_str("}\n");
     }
-    let tables: Vec<_> = cfg
-        .tables
-        .iter()
-        .filter(|t| !["master4", "master6"].contains(&t.name.as_str()))
-        .collect();
-    if !tables.is_empty() {
+    if !cfg.tables.is_empty() {
         w.out.push('\n');
     }
-    for t in tables {
+    for t in &cfg.tables {
         w.line(format!("table {} {}", t.name, t.family));
     }
     for f in &cfg.functions {
@@ -219,26 +214,21 @@ impl Writer {
             return self.line(format!("{key} {name}"));
         }
         match cfg.filters.get(name) {
-            Some(f) if is_inline(name) => match where_condition(&f.script) {
-                Some(condition) => self.line(format!("{key} where {condition}")),
-                None => self.script(&format!("{key} filter"), &f.script),
-            },
+            Some(f) if is_inline(name) => {
+                if let Some(sources) = only_sources(&f.script) {
+                    self.line(format!("{key} only {sources}"));
+                } else if let Some(condition) = where_condition(&f.script) {
+                    self.line(format!("{key} where {condition}"));
+                } else {
+                    self.script(&format!("{key} filter"), &f.script);
+                }
+            }
             _ => self.line(format!("{key} filter {name}")),
         }
     }
 
-    fn channel(&mut self, cfg: &IrisConfig, table: &str, body: impl FnOnce(&mut Self)) {
-        let family = cfg
-            .tables
-            .iter()
-            .find(|t| t.name == table)
-            .map_or(AddrFamily::Ipv4, |t| t.family);
-        self.block(&family.to_string(), |w| {
-            if table != "master4" && table != "master6" {
-                w.line(format!("table {table}"));
-            }
-            body(w);
-        });
+    fn channel(&mut self, table: &str, body: impl FnOnce(&mut Self)) {
+        self.block(&format!("table {table}"), body);
     }
 
     fn limit(&mut self, key: &str, limit: Option<ChannelLimit>) {
@@ -252,6 +242,18 @@ impl Writer {
             self.line(format!("{key} {}{action}", l.max_routes));
         }
     }
+}
+
+/// The sources of a script that came from an `only` clause.
+fn only_sources(script: &str) -> Option<String> {
+    let list = script
+        .strip_prefix("if source ~ [ ")?
+        .strip_suffix(" ] then accept; reject;")?;
+    let names = list.split(", ").map(|constant| {
+        let source = SOURCES.iter().find(|(_, known)| *known == constant);
+        source.map(|(name, _)| *name)
+    });
+    Some(names.collect::<Option<Vec<_>>>()?.join(", "))
 }
 
 /// The condition of a script that came from a `where` clause.
@@ -348,11 +350,11 @@ fn next_hops(hops: &[StaticNexthopConfig]) -> String {
 }
 
 fn static_routes(w: &mut Writer, cfg: &IrisConfig, c: &StaticProtoConfig) {
-    w.channel(cfg, &c.table, |w| {
+    w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 200);
         w.flag("keep-filtered", c.keep_filtered);
-        w.limit("import-limit", c.import_limit);
-        w.policy(cfg, "import", &c.import_filter);
+        w.limit("accept-limit", c.import_limit);
+        w.policy(cfg, "receive", &c.import_filter);
     });
     for r in &c.routes {
         let mut s = format!("route {}", r.prefix);
@@ -371,9 +373,9 @@ fn direct(w: &mut Writer, cfg: &IrisConfig, c: &DirectProtoConfig) {
     w.opt("scan-interval", c.scan_interval_secs, 10);
     w.opt("interfaces", word_list(&c.interfaces), String::new());
     w.opt("exclude-interfaces", word_list(&c.exclude), String::new());
-    w.channel(cfg, &c.table, |w| {
+    w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 240);
-        w.policy(cfg, "import", &c.import_filter);
+        w.policy(cfg, "receive", &c.import_filter);
     });
 }
 
@@ -385,19 +387,18 @@ fn kernel(w: &mut Writer, cfg: &IrisConfig, c: &KernelProtoConfig) {
     w.flag("persist", c.persist);
     w.some("ecmp-limit", c.ecmp_limit);
     w.some("preferred-source", c.preferred_source);
-    w.channel(cfg, &c.table, |w| {
+    w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 10);
-        w.policy(cfg, "import", &c.import_filter);
-        w.policy(cfg, "export", &c.export_filter);
+        w.policy(cfg, "receive", &c.import_filter);
+        w.policy(cfg, "send", &c.export_filter);
     });
 }
 
 fn pipe(w: &mut Writer, cfg: &IrisConfig, c: &PipeProtoConfig) {
-    w.line(format!("table {}", c.table));
-    w.line(format!("peer-table {}", c.peer_table));
+    let (table, peer) = (&c.table, &c.peer_table);
     w.flag("mode opaque", !c.transparent);
-    w.policy(cfg, "import", &c.import_filter);
-    w.policy(cfg, "export", &c.export_filter);
+    w.policy(cfg, &format!("from {table} to {peer}"), &c.export_filter);
+    w.policy(cfg, &format!("from {peer} to {table}"), &c.import_filter);
 }
 
 fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
@@ -546,7 +547,7 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
     );
     w.flag("prefer-older", c.prefer_older);
     w.flag("srv6", c.srv6);
-    w.channel(cfg, &c.table, |w| {
+    w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 100);
         w.flag("labeled", c.labeled);
         w.some("srv6-sid", c.srv6_sid.as_ref().map(|s| s.address));
@@ -557,16 +558,16 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
         w.some("igp-table", c.igp_table.as_ref());
         add_paths(w, c.add_path_rx, c.add_path_tx);
         w.flag("keep-filtered", c.keep_filtered);
-        w.limit("import-limit", c.import_limit);
+        w.limit("accept-limit", c.import_limit);
         w.limit("receive-limit", c.receive_limit);
-        w.limit("export-limit", c.export_limit);
+        w.limit("send-limit", c.export_limit);
         orf(w, &c.orf);
-        w.policy(cfg, "import", &c.import_filter);
-        w.policy(cfg, "export", &c.export_filter);
+        w.policy(cfg, "receive", &c.import_filter);
+        w.policy(cfg, "send", &c.export_filter);
     });
     if let Some(table) = &c.secondary_table {
         let on = |v: Option<bool>| v == Some(true);
-        w.channel(cfg, table, |w| {
+        w.channel(table, |w| {
             w.opt("preference", c.secondary_preference.unwrap_or(100), 100);
             w.some("next-hop-address", c.secondary_local_addr);
             w.flag("labeled", c.secondary_labeled);
@@ -586,12 +587,12 @@ fn bgp(w: &mut Writer, cfg: &IrisConfig, c: &BgpProtoConfig) {
             w.some("igp-table", c.secondary_igp_table.as_ref());
             add_paths(w, on(c.secondary_add_path_rx), on(c.secondary_add_path_tx));
             w.flag("keep-filtered", on(c.secondary_keep_filtered));
-            w.limit("import-limit", c.secondary_import_limit);
+            w.limit("accept-limit", c.secondary_import_limit);
             w.limit("receive-limit", c.secondary_receive_limit);
-            w.limit("export-limit", c.secondary_export_limit);
+            w.limit("send-limit", c.secondary_export_limit);
             orf(w, &c.secondary_orf);
-            w.policy(cfg, "import", &c.secondary_import_filter);
-            w.policy(cfg, "export", &c.secondary_export_filter);
+            w.policy(cfg, "receive", &c.secondary_import_filter);
+            w.policy(cfg, "send", &c.secondary_export_filter);
         });
     }
 }
@@ -688,10 +689,10 @@ fn ospf(w: &mut Writer, cfg: &IrisConfig, c: &OspfProtoConfig) {
             }
         });
     }
-    w.channel(cfg, &c.table, |w| {
+    w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 150);
-        w.policy(cfg, "import", &c.import_filter);
-        w.policy(cfg, "export", &c.export_filter);
+        w.policy(cfg, "receive", &c.import_filter);
+        w.policy(cfg, "send", &c.export_filter);
     });
 }
 
@@ -847,10 +848,10 @@ fn aggregate(w: &mut Writer, cfg: &IrisConfig, c: &AggregatorProtoConfig) {
             w.opt("min-contributors", s.min_contributors, 1);
         });
     }
-    w.channel(cfg, &c.table, |w| {
+    w.channel(&c.table, |w| {
         w.opt("preference", c.preference, 190);
-        w.policy(cfg, "import", &c.import_filter);
-        w.policy(cfg, "export", &c.export_filter);
+        w.policy(cfg, "receive", &c.import_filter);
+        w.policy(cfg, "send", &c.export_filter);
     });
 }
 
@@ -954,9 +955,9 @@ fn ldp(w: &mut Writer, cfg: &IrisConfig, c: &LdpProtoConfig) {
         });
     }
     for ch in &c.channels {
-        w.channel(cfg, &ch.table, |w| {
+        w.channel(&ch.table, |w| {
             w.some("transport-address", ch.transport_address);
-            w.policy(cfg, "export", &ch.export_filter);
+            w.policy(cfg, "send", &ch.export_filter);
         });
     }
 }
@@ -1000,10 +1001,10 @@ fn babel(w: &mut Writer, cfg: &IrisConfig, c: &BabelProtoConfig) {
         });
     }
     for c in std::iter::once(&c.channel).chain(&c.second) {
-        w.channel(cfg, &c.table, |w| {
+        w.channel(&c.table, |w| {
             w.opt("preference", c.preference, 130);
-            w.policy(cfg, "import", &c.import_filter);
-            w.policy(cfg, "export", &c.export_filter);
+            w.policy(cfg, "receive", &c.import_filter);
+            w.policy(cfg, "send", &c.export_filter);
         });
     }
 }

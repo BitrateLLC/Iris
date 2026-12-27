@@ -61,6 +61,12 @@ cargo build --release --bin irisd --bin irisctl
 
 The programs are then in `target/release`.
 
+The compiler needs up to 2 GB of memory, as it optimizes `irisd` as a whole. On a small server, this needs less memory and half the time, for a program that is somewhat slower:
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release --bin irisd --bin irisctl
+```
+
 ### Fewer protocols
 
 Each protocol can be left out. This builds Iris with BGP, BFD and RPKI only, which halves the size of `irisd`:

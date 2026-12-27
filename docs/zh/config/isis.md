@@ -15,8 +15,8 @@ isis core {
     }
     interface lo { passive; }            # 通告它的网络，但不在上面建立邻居
     authentication hmac-sha256 key 1 "secret";   # RFC 5310；也可写 `hmac-md5 "…"`、`simple "…"`
-    ipv4 { export static; }
-    ipv6;
+    table main4 { send only static; }
+    table main6;
 }
 ```
 
@@ -46,8 +46,8 @@ isis core {
     locator fc00:1::/48;                 # 用于 SRv6；段来自 `srv6` 块
     interface eth* { network-type ptp; }
     interface lo { passive; }
-    ipv4;
-    ipv6;
+    table main4;
+    table main6;
 }
 ```
 

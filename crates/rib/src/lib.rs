@@ -3,16 +3,20 @@
 pub mod best_path;
 pub mod hostcache;
 pub mod intern;
+mod mailbox;
+mod memory;
+mod session;
+mod stored;
 pub mod table;
 pub mod trie;
 
 pub use hostcache::{HostCache, HostEntry};
 pub use intern::AttrInterner;
+pub use mailbox::{Export, PathChange, Ready, RouteEvent};
 pub use table::{
     ChannelConfig, ChannelFilters, ChannelHandle, ChannelId, ChannelLimit, ExportMode,
-    ExportPreFilter,
-    LimitAction, PrefixRoutes, RibError, RouteEvent, RouteWalk, RoutingTableHandle, TableChangeEvent,
-    TableStats, Tunnel, spawn_routing_table,
+    ExportPreFilter, LimitAction, PrefixRoutes, RibError, RouteChange, RouteWalk,
+    RoutingTableHandle, TableChangeEvent, TableStats, Tunnel, spawn_routing_table,
 };
 pub use trie::PrefixTrie;
 
@@ -30,7 +34,7 @@ mod tests {
     #[tokio::test]
     async fn source_specific_routes_only_reach_channels_that_want_them() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master6", AddrFamily::Ipv6, Arc::clone(&interner));
+        let table = spawn_routing_table("main6", AddrFamily::Ipv6, Arc::clone(&interner));
         let from = table.attach_channel(ChannelConfig {
             export_enabled: false,
             ..ChannelConfig::new("from")
@@ -42,7 +46,7 @@ mod tests {
         let nets = ["2001:db8::/32", "2001:db8::/32 from 2001:db8:1::/48"];
         let nets = nets.map(|n| NetAddr::from_str(n).unwrap());
         for net in nets {
-            let route = RouteEntry::new(net, source.clone(), attrs.clone());
+            let route = RouteEntry::new(net, source, attrs.clone());
             from.update(route).await.unwrap();
         }
         for (source_specific, expected) in [(false, &nets[..1]), (true, &nets[..])] {
@@ -70,7 +74,7 @@ mod tests {
     #[tokio::test]
     async fn best_path_feed_flush_and_hostcache_lifecycle() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
 
         let direct_ch = table
             .attach_channel(ChannelConfig {
@@ -105,7 +109,7 @@ mod tests {
                 interner.intern(RouteAttrs::new(
                     240,
                     RouteSource::Direct,
-                    RouteDest::Unicast(vec![Nexthop::dev("eth0")]),
+                    RouteDest::Unicast(vec![Nexthop::dev("eth0")].into()),
                 )),
             ))
             .await
@@ -117,10 +121,14 @@ mod tests {
         let bgp_attrs = interner.intern(RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())].into()),
         ));
         bgp_ch
-            .update(RouteEntry::new(pfx, RouteSourceId::new("bgp1", 0), bgp_attrs))
+            .update(RouteEntry::new(
+                pfx,
+                RouteSourceId::new("bgp1", 0),
+                bgp_attrs,
+            ))
             .await
             .unwrap();
 
@@ -131,7 +139,11 @@ mod tests {
             RouteDest::Blackhole,
         ));
         static_ch
-            .update(RouteEntry::new(pfx, RouteSourceId::new("static4", 0), static_attrs))
+            .update(RouteEntry::new(
+                pfx,
+                RouteSourceId::new("static4", 0),
+                static_attrs,
+            ))
             .await
             .unwrap();
 
@@ -141,11 +153,18 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(matches!(kernel_ch.recv_event().await, Some(RouteEvent::FeedBegin)));
+        assert!(matches!(
+            kernel_ch.recv_event().await,
+            Some(RouteEvent::FeedBegin)
+        ));
         let mut fed = Vec::new();
         loop {
             match kernel_ch.recv_event().await {
-                Some(RouteEvent::RouteChanged { prefix, new: Some(r), .. }) => fed.push((prefix, r)),
+                Some(RouteEvent::RouteChanged {
+                    prefix,
+                    new: Some(r),
+                    ..
+                }) => fed.push((prefix, r)),
                 Some(RouteEvent::FeedEnd) => break,
                 other => panic!("unexpected feed event: {other:?}"),
             }
@@ -158,7 +177,11 @@ mod tests {
         static_ch.detach().await.unwrap();
 
         match kernel_ch.recv_event().await {
-            Some(RouteEvent::RouteChanged { prefix, new: Some(r), old: Some(old) }) => {
+            Some(RouteEvent::RouteChanged {
+                prefix,
+                new: Some(r),
+                old: Some(old),
+            }) => {
                 assert_eq!(prefix, pfx);
                 assert_eq!(old.source.proto_name, "static4");
                 assert_eq!(r.source.proto_name, "bgp1");
@@ -196,7 +219,7 @@ mod tests {
                 interner.intern(RouteAttrs::new(
                     150,
                     RouteSource::Ospf,
-                    RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+                    RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())].into()),
                 )),
             ))
             .await
@@ -207,7 +230,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             resolved.dest,
-            RouteDest::Unicast(vec![Nexthop::via_dev("192.0.2.1".parse().unwrap(), "eth0")])
+            RouteDest::Unicast(vec![Nexthop::via_dev("192.0.2.1".parse().unwrap(), "eth0")].into())
         );
 
         // RIB-2: Family mismatch (IPv6 target in IPv4 table) MUST return Unreachable
@@ -240,7 +263,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_sweeps_stale_routes_and_filters_work() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
 
         let in_filter = RuleFilter::new(
             "drop_default",
@@ -266,7 +289,11 @@ mod tests {
             .await
             .unwrap();
 
-        let attrs = interner.intern(RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole));
+        let attrs = interner.intern(RouteAttrs::new(
+            200,
+            RouteSource::Static,
+            RouteDest::Blackhole,
+        ));
         ch.update(RouteEntry::new(
             NetAddr::from_str("0.0.0.0/0").unwrap(),
             RouteSourceId::new("static4", 0),
@@ -277,12 +304,20 @@ mod tests {
 
         let p1 = NetAddr::from_str("198.51.100.0/24").unwrap();
         let p2 = NetAddr::from_str("203.0.113.0/24").unwrap();
-        ch.update(RouteEntry::new(p1, RouteSourceId::new("static4", 0), Arc::clone(&attrs)))
-            .await
-            .unwrap();
-        ch.update(RouteEntry::new(p2, RouteSourceId::new("static4", 0), Arc::clone(&attrs)))
-            .await
-            .unwrap();
+        ch.update(RouteEntry::new(
+            p1,
+            RouteSourceId::new("static4", 0),
+            Arc::clone(&attrs),
+        ))
+        .await
+        .unwrap();
+        ch.update(RouteEntry::new(
+            p2,
+            RouteSourceId::new("static4", 0),
+            Arc::clone(&attrs),
+        ))
+        .await
+        .unwrap();
 
         assert_eq!(table.stats().await.unwrap().prefix_count, 2);
 
@@ -302,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn lpm_skips_filtered_only_more_specific_and_family_mismatch_safe() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
 
         // Cover route 10.0.0.0/8 (valid)
         let cover_ch = table
@@ -340,11 +375,7 @@ mod tests {
             .update(RouteEntry::new(
                 NetAddr::from_str("10.1.0.0/16").unwrap(),
                 RouteSourceId::new("filtered_src", 0),
-                interner.intern(RouteAttrs::new(
-                    200,
-                    RouteSource::Bgp,
-                    RouteDest::Blackhole,
-                )),
+                interner.intern(RouteAttrs::new(200, RouteSource::Bgp, RouteDest::Blackhole)),
             ))
             .await
             .unwrap();
@@ -370,7 +401,7 @@ mod tests {
     #[tokio::test]
     async fn hitless_channel_filter_reload_updates_exports_and_imports_in_place() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
 
         let in_ch = table
             .attach_channel(ChannelConfig {
@@ -389,8 +420,14 @@ mod tests {
             .unwrap();
 
         // Drain initial empty feed
-        assert!(matches!(out_ch.recv_event().await, Some(RouteEvent::FeedBegin)));
-        assert!(matches!(out_ch.recv_event().await, Some(RouteEvent::FeedEnd)));
+        assert!(matches!(
+            out_ch.recv_event().await,
+            Some(RouteEvent::FeedBegin)
+        ));
+        assert!(matches!(
+            out_ch.recv_event().await,
+            Some(RouteEvent::FeedEnd)
+        ));
 
         let pfx = NetAddr::from_str("198.51.100.0/24").unwrap();
         in_ch
@@ -405,7 +442,11 @@ mod tests {
         // Swap out_filter from RejectAll -> AcceptAll hitlessly -> route immediately exported!
         assert!(
             table
-                .update_channel_filters("bgp_out", None, Some(Arc::new(iris_filter::AcceptAllFilter)))
+                .update_channel_filters(
+                    "bgp_out",
+                    None,
+                    Some(Arc::new(iris_filter::AcceptAllFilter))
+                )
                 .await
                 .unwrap()
         );
@@ -457,7 +498,7 @@ mod tests {
     #[tokio::test]
     async fn rib_handles_10k_prefixes_interning_lpm_and_clean_flush() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
         let ch = table
             .attach_channel(ChannelConfig {
                 export_enabled: false,
@@ -469,7 +510,7 @@ mod tests {
         let shared_attrs = interner.intern(RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())].into()),
         ));
 
         // Insert 10,000 unique /24 prefixes sharing 1 interned RouteAttrs allocation
@@ -533,7 +574,7 @@ mod tests {
     #[tokio::test]
     async fn rev41_channel_flush_is_incremental_and_keeps_reimported_routes() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
         let bgp = table
             .attach_channel(ChannelConfig {
                 export_enabled: false,
@@ -553,7 +594,7 @@ mod tests {
             interner.intern(RouteAttrs::new(
                 pref,
                 RouteSource::Bgp,
-                RouteDest::Unicast(vec![Nexthop::via(gw.parse().unwrap())]),
+                RouteDest::Unicast(vec![Nexthop::via(gw.parse().unwrap())].into()),
             ))
         };
         let pfx = |i: u32| {
@@ -641,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn rev4_direct_ebgp_resolves_nexthop_and_rev17_p2p_peer_not_treated_as_local() {
         let interner = Arc::new(AttrInterner::new());
-        let table = spawn_routing_table("master4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
         let mut changes = table.subscribe_changes();
 
         let ch = table
@@ -656,7 +697,7 @@ mod tests {
         let mut ebgp_attrs = RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())].into()),
         );
         ebgp_attrs.ext_attrs.insert(
             iris_types::ExtAttrKey::BgpIsEbgp,
@@ -694,7 +735,7 @@ mod tests {
         let mut ibgp_attrs = RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())].into()),
         );
         ibgp_attrs.ext_attrs.insert(
             iris_types::ExtAttrKey::BgpIsEbgp,
@@ -717,7 +758,11 @@ mod tests {
         let mut labeled = Nexthop::via("10.0.0.2".parse().unwrap());
         labeled.labels = vec![100];
         labeled.interface = Some("eth0".into());
-        let mut attrs = RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Unicast(vec![labeled]));
+        let mut attrs = RouteAttrs::new(
+            100,
+            RouteSource::Bgp,
+            RouteDest::Unicast(vec![labeled].into()),
+        );
         attrs.igp_metric = Some(0);
         attrs.ext_attrs.insert(
             iris_types::ExtAttrKey::BgpLabel,
@@ -743,7 +788,7 @@ mod tests {
         let p2p_attrs = RouteAttrs::new(
             240,
             RouteSource::Direct,
-            RouteDest::Unicast(vec![Nexthop::dev("wg0")]),
+            RouteDest::Unicast(vec![Nexthop::dev("wg0")].into()),
         );
         ch.update(RouteEntry::new(
             NetAddr::from_str("10.255.0.2/32").unwrap(),

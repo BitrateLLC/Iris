@@ -74,12 +74,12 @@ async fn rfc9256_the_best_valid_path_is_used() {
         "10.0.0.1".parse().unwrap(),
         Arc::new(MemoryKernelBackend::new()),
     );
-    d.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+    d.create_table("main4", AddrFamily::Ipv4).await.unwrap();
     let mut dropping = path(3, 1, &[(1, &[999])]);
     dropping.candidate.drop_if_invalid = true;
     let cfg = SrPolicyConfig {
         name: "p".into(),
-        table: "master4".into(),
+        table: "main4".into(),
         paths: vec![
             path(1, 100, &[(1, &[101, 5])]),
             path(2, 200, &[(1, &[102, 5]), (3, &[103])]),

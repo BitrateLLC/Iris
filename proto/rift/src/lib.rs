@@ -239,7 +239,7 @@ impl Speaker<'_> {
             let wanted = routes.map(|(prefix, route)| {
                 let dest = match route.hops.is_empty() {
                     true => RouteDest::Unreachable,
-                    false => RouteDest::Unicast(route.hops.clone()),
+                    false => RouteDest::Unicast(route.hops.clone().into()),
                 };
                 let mut attrs = RouteAttrs::new(channel.preference, RouteSource::Rift, dest);
                 attrs.igp_metric = Some(route.metric);

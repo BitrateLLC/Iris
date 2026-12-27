@@ -33,12 +33,15 @@ async fn main() {
         let mut raw = RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(
-                192,
-                0,
-                2,
-                (i % distinct_attr_groups) as u8,
-            )))]),
+            RouteDest::Unicast(
+                vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(
+                    192,
+                    0,
+                    2,
+                    (i % distinct_attr_groups) as u8,
+                )))]
+                .into(),
+            ),
         );
         raw.ext_attrs.insert(
             ExtAttrKey::BgpAsPath,
@@ -48,7 +51,10 @@ async fn main() {
             ])]),
         );
         let shared = interner.intern(raw);
-        trie.insert(pfx, RouteEntry::new(pfx, RouteSourceId::new("bgp1", 0), shared));
+        trie.insert(
+            pfx,
+            RouteEntry::new(pfx, RouteSourceId::new("bgp1", 0), shared),
+        );
     }
     let insert_elapsed = t0.elapsed();
 
@@ -98,7 +104,8 @@ async fn main() {
         .await
         .unwrap();
 
-    let shared_attrs = interner.intern(RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole));
+    let shared_attrs =
+        interner.intern(RouteAttrs::new(100, RouteSource::Bgp, RouteDest::Blackhole));
     let t2 = Instant::now();
     for i in 0..actor_routes {
         let b = ((i >> 8) & 0xFF) as u8;

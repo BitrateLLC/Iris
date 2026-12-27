@@ -206,7 +206,7 @@ mod tests {
     async fn slow_watchers_are_let_go() {
         let watchers = Watchers::default();
         let request = WatchRequest {
-            table: "master4".into(),
+            table: "main4".into(),
             received: true,
             sent: false,
         };

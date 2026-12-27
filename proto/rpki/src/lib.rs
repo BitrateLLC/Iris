@@ -652,12 +652,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let kernel = Arc::new(MemoryKernelBackend::new());
         let daemon = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), kernel);
-        let table = daemon.create_table("master4", AddrFamily::Ipv4);
+        let table = daemon.create_table("main4", AddrFamily::Ipv4);
         table.await.unwrap();
         let interval = |secs| Interval { secs, keep: false };
         let mut cfg = RpkiConfig {
             name: "rpki1".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             server: Some(Server {
                 host: "localhost".into(),
                 port: listener.local_addr().unwrap().port(),

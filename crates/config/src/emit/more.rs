@@ -45,14 +45,14 @@ pub(super) fn more(w: &mut Writer, cfg: &IrisConfig, c: &MoreProtoConfig) {
         }
     }
     for channel in &c.channels {
-        w.channel(cfg, &channel.table, |w| {
+        w.channel(&channel.table, |w| {
             w.opt(
                 "preference",
                 channel.preference,
                 c.kind.default_preference(),
             );
-            w.policy(cfg, "import", &channel.import_filter);
-            w.policy(cfg, "export", &channel.export_filter);
+            w.policy(cfg, "receive", &channel.import_filter);
+            w.policy(cfg, "send", &channel.export_filter);
         });
     }
 }
@@ -61,8 +61,8 @@ fn both_targets(w: &mut Writer, import: &BTreeSet<u64>, export: &BTreeSet<u64>) 
     if import == export {
         targets(w, "target", import);
     } else {
-        targets(w, "import-target", import);
-        targets(w, "export-target", export);
+        targets(w, "receive-target", import);
+        targets(w, "send-target", export);
     }
 }
 

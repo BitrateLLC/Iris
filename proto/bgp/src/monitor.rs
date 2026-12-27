@@ -6,13 +6,17 @@ use iris_core::{WatchSender, WatchedUpdate, Watchers};
 use iris_types::{AddrFamily, NetAddr};
 use tokio::sync::watch;
 
-use crate::adj_rib_in::PathKey;
 use crate::packet::{
     AFI_IPV4, AFI_IPV6, BgpCodecOpts, BgpMessage, PathAttribute, UpdateMessage, encode_message_opts,
 };
 
 /// How many routes to tell about at a time
-const CHUNK: usize = 256;
+pub(crate) const CHUNK: usize = 256;
+
+/// A prefix and its path ID (RFC 7911)
+type PathKey = (NetAddr, u32);
+
+pub(crate) const FAMILIES: [AddrFamily; 2] = [AddrFamily::Ipv4, AddrFamily::Ipv6];
 
 /// The address families whose routes an UPDATE is about
 fn families(update: &UpdateMessage) -> [bool; 2] {
@@ -33,20 +37,34 @@ fn families(update: &UpdateMessage) -> [bool; 2] {
     found
 }
 
+/// How far a watcher is with what the neighbor had already in one address family
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// The routes after this prefix, or all
+    Next(Option<NetAddr>),
+    /// The table was asked for some of them.
+    Asked(Option<NetAddr>),
+    Done,
+}
+
 struct Watcher {
     sender: WatchSender,
     /// Of the address families that this is about
     families: [bool; 2],
     /// What this session had when the watcher came
     received: Vec<PathKey>,
-    sent: Vec<NetAddr>,
+    sent: [Sent; 2],
     is_behind: bool,
 }
 
 impl Watcher {
     /// Whether to tell more about what this session had already.
     fn is_next(&self) -> bool {
-        self.is_behind && self.sender.has_room()
+        self.is_behind && !self.is_waiting() && self.sender.has_room()
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.sent.iter().any(|sent| matches!(sent, Sent::Asked(_)))
     }
 
     fn wants(&self, is_sent: bool) -> bool {
@@ -75,7 +93,8 @@ pub(crate) struct Monitor {
 /// What to tell the watcher with this index
 pub(crate) enum Backlog {
     Received(usize, Vec<PathKey>),
-    Sent(usize, Vec<NetAddr>),
+    /// Routes of the address family with this index in [`FAMILIES`], from [`Monitor::sent_after`] on
+    Sent(u64, usize),
 }
 
 impl Monitor {
@@ -119,7 +138,7 @@ impl Monitor {
                     sender,
                     families,
                     received: Vec::new(),
-                    sent: Vec::new(),
+                    sent: [Sent::Done; 2],
                     is_behind: true,
                 });
             }
@@ -139,7 +158,7 @@ impl Monitor {
                 return;
             }
             // Nobody tells when a queue has become shorter.
-            let is_behind = self.watchers.iter().any(|w| w.is_behind);
+            let is_behind = self.watchers.iter().any(|w| w.is_behind && !w.is_waiting());
             let again = if is_behind { 20 } else { 3_600_000 };
             tokio::select! {
                 _ = self.changes.changed() => {
@@ -152,16 +171,13 @@ impl Monitor {
     }
 
     /// Notes what new watchers have to hear about.
-    pub fn update_backlog(
-        &mut self,
-        received: impl Fn() -> Vec<PathKey>,
-        sent: impl Fn() -> Vec<NetAddr>,
-    ) {
+    pub fn update_backlog(&mut self, received: impl Fn() -> Vec<PathKey>) {
         if !self.changes.has_changed().unwrap_or(false) || !self.update() {
             return;
         }
         for watcher in &mut self.watchers {
-            if !watcher.is_behind || !watcher.received.is_empty() || !watcher.sent.is_empty() {
+            if !watcher.is_behind || !watcher.received.is_empty() || watcher.sent != [Sent::Done; 2]
+            {
                 continue;
             }
             let wants = |prefix: &NetAddr| {
@@ -172,8 +188,10 @@ impl Monitor {
                 watcher.received.retain(|(prefix, _)| wants(prefix));
             }
             if watcher.sender.request.sent {
-                watcher.sent = sent();
-                watcher.sent.retain(wants);
+                watcher.sent = watcher.families.map(|is_wanted| match is_wanted {
+                    true => Sent::Next(None),
+                    false => Sent::Done,
+                });
             }
         }
     }
@@ -186,23 +204,53 @@ impl Monitor {
         if !watcher.received.is_empty() {
             return Some(Backlog::Received(index, watcher.received.split_off(rest)));
         }
-        let rest = watcher.sent.len().saturating_sub(CHUNK);
-        if !watcher.sent.is_empty() {
-            return Some(Backlog::Sent(index, watcher.sent.split_off(rest)));
+        for (family, sent) in watcher.sent.iter_mut().enumerate() {
+            if let Sent::Next(after) = *sent {
+                *sent = Sent::Asked(after);
+                return Some(Backlog::Sent(watcher.sender.id(), family));
+            }
         }
         watcher.is_behind = false;
         let request = &watcher.sender.request;
         let ends = [(request.received, false), (request.sent, true)];
         let families = watcher.families;
         for is_sent in ends.iter().filter(|(wanted, _)| *wanted).map(|(_, s)| *s) {
-            for family in [AddrFamily::Ipv4, AddrFamily::Ipv6] {
-                if families[usize::from(family == AddrFamily::Ipv6)] {
+            for (family, is_wanted) in FAMILIES.into_iter().zip(families) {
+                if is_wanted {
                     let end = crate::record::end_of_rib(family);
                     self.tell(index, is_sent, end);
                 }
             }
         }
         self.backlog()
+    }
+
+    fn index(&self, id: u64) -> Option<usize> {
+        self.watchers.iter().position(|w| w.sender.id() == id)
+    }
+
+    /// The prefix after which this watcher has to hear about routes that were sent. Without it,
+    /// that begins with the first one. `None` if nobody waits for that.
+    pub fn sent_after(&self, id: u64, family: usize) -> Option<Option<NetAddr>> {
+        match self.watchers[self.index(id)?].sent[family] {
+            Sent::Asked(after) => Some(after),
+            _ => None,
+        }
+    }
+
+    /// The watcher was told about the routes up to `last`, or up to the end.
+    pub fn told_sent(&mut self, id: u64, family: usize, last: Option<NetAddr>) {
+        if let Some(index) = self.index(id) {
+            let next = last.map_or(Sent::Done, |last| Sent::Next(Some(last)));
+            self.watchers[index].sent[family] = next;
+        }
+    }
+
+    /// Tells a watcher about a route that was sent before.
+    pub fn tell_sent(&self, id: u64, update: UpdateMessage) {
+        if let Some(index) = self.index(id) {
+            self.tell(index, true, update);
+        }
     }
 
     /// Tells a single watcher.

@@ -103,7 +103,11 @@ impl Labels {
         let Some(hops) = self.configured.get(&label) else {
             return;
         };
-        if self.entries.get(&label).is_none_or(|e| e.protocol == CONFIG) {
+        if self
+            .entries
+            .get(&label)
+            .is_none_or(|e| e.protocol == CONFIG)
+        {
             let entry = LabelEntry {
                 label,
                 protocol: CONFIG.into(),
@@ -200,13 +204,7 @@ impl LabelTable {
     }
 
     /// Says where packets with `label` go. Returns false if the label is somebody else's.
-    pub fn set(
-        &self,
-        owner: &str,
-        label: u32,
-        purpose: &str,
-        hops: Option<Vec<Nexthop>>,
-    ) -> bool {
+    pub fn set(&self, owner: &str, label: u32, purpose: &str, hops: Option<Vec<Nexthop>>) -> bool {
         let entry = LabelEntry {
             label,
             protocol: owner.into(),
@@ -214,7 +212,11 @@ impl LabelTable {
             hops: hops.filter(|h| h.iter().all(|h| h.segments.is_empty())),
         };
         let mut labels = self.lock();
-        if labels.entries.get(&label).is_some_and(|e| e.protocol == owner) {
+        if labels
+            .entries
+            .get(&label)
+            .is_some_and(|e| e.protocol == owner)
+        {
             labels.adopted.remove(&label);
         }
         match labels.entries.get(&label) {
@@ -247,7 +249,11 @@ impl LabelTable {
         if labels.leave_to_others(owner, label) {
             return;
         }
-        if labels.entries.get(&label).is_some_and(|e| e.protocol == owner) {
+        if labels
+            .entries
+            .get(&label)
+            .is_some_and(|e| e.protocol == owner)
+        {
             labels.remove(label);
             drop(labels);
             self.changes.send_replace(());
@@ -418,7 +424,10 @@ impl LabelTable {
             state.labels.remove(&label);
         }
         for route in installed {
-            if wanted.get(&route.label).is_some_and(|hops| same_way(hops, &route.hops)) {
+            if wanted
+                .get(&route.label)
+                .is_some_and(|hops| same_way(hops, &route.hops))
+            {
                 wanted.remove(&route.label);
             }
         }
@@ -437,8 +446,13 @@ impl LabelTable {
         if !several.is_empty() && result.is_ok() {
             // Linux 6.19 accepts such routes, but drops the packets and does not list the hops.
             let now = kernel.list_mpls_routes().await?;
-            if several.iter().any(|l| now.iter().all(|r| r.label != *l || r.hops.len() < 2)) {
-                warn!("this kernel cannot spread labeled packets; using one next hop for each label");
+            if several
+                .iter()
+                .any(|l| now.iter().all(|r| r.label != *l || r.hops.len() < 2))
+            {
+                warn!(
+                    "this kernel cannot spread labeled packets; using one next hop for each label"
+                );
                 state.one_hop_only = true;
                 return Box::pin(self.sync_once(kernel, state)).await;
             }
@@ -486,7 +500,10 @@ mod tests {
             let routes = kernel.list_mpls_routes().await.unwrap();
             routes.iter().map(|r| r.label).collect::<Vec<_>>()
         };
-        let local = |label| MplsRoute { label, hops: vec![] };
+        let local = |label| MplsRoute {
+            label,
+            hops: vec![],
+        };
         table.configure(30..=31, vec![], vec![local(100), local(101)]);
         assert_eq!(table.assign("a", "x"), Some(30));
         assert_eq!(table.assign("b", "x"), Some(31));
@@ -524,7 +541,10 @@ mod tests {
             let list = table.list().into_iter();
             list.map(|e| (e.label, e.protocol)).collect::<Vec<_>>()
         };
-        let route = |label| MplsRoute { label, hops: vec![] };
+        let route = |label| MplsRoute {
+            label,
+            hops: vec![],
+        };
         table.configure(30..=32, vec![], vec![]);
         assert_eq!(table.assign("a", "x"), Some(30));
         table.configure(30..=32, vec![], vec![route(30), route(31)]);

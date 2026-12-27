@@ -11,7 +11,7 @@ Without a command, `irisctl` opens a console; see [below](#console). `irisctl <c
 | Command | Shows |
 | :--- | :--- |
 | `irisctl show route` | All tables. `*` marks the best route of a prefix. |
-| `… show route -t master6` | One table |
+| `… show route -t main6` | One table |
 | `… show route -p 198.51.100.0/24` | Exactly this prefix |
 | `… show route --in 10.0.0.0/8` | Everything inside this prefix |
 | `… show route --for 198.51.100.7` | The route that is used for this address |
@@ -68,7 +68,7 @@ Without a command, `irisctl` opens a console; see [below](#console). `irisctl <c
 In the console, options need no dashes:
 
 ```text
-show route master4 all
+show route main4 all
 show route 198.51.100.0/24 all
 show route for 198.51.100.7
 show route in 10.0.0.0/8

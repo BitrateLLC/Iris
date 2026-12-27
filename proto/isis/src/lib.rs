@@ -223,7 +223,7 @@ impl Speaker<'_> {
             let routes = routes.filter(|(_, route)| !route.hops.is_empty());
             let routes = routes.filter(|(prefix, _)| family_of(prefix) == channel.family);
             let wanted = routes.map(|(prefix, route)| {
-                let dest = RouteDest::Unicast(route.hops.clone());
+                let dest = RouteDest::Unicast(route.hops.clone().into());
                 let mut attrs = RouteAttrs::new(channel.preference, RouteSource::Isis, dest);
                 attrs.igp_metric = Some(route.metric);
                 attrs.from = Some(IpAddr::V4(self.engine.address_of(route.from)));

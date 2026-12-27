@@ -13,8 +13,9 @@ Iris 只读取一种格式，默认路径是 `/etc/iris/iris.conf`。用 `irisd 
 ```iris
 router-id 10.0.0.1;                      # 必填
 control-socket "/run/iris/iris.ctl";     # 默认值
-table cust4 ipv4;                        # master4 和 master6 始终存在
-define MY_AS = 65001;                    # 用 $MY_AS 引用；可以是任意过滤器表达式
+table main4 ipv4;                        # 路由表；每个地址族的第一张表是主表
+table main6 ipv6;
+let MY_AS = 65001;                       # 用 $MY_AS 引用；可以是任意过滤器表达式
 include "peers/*.conf";                  # 相对于本文件；文件名里可用 * 和 ?
 
 function is_private() -> bool { return net ~ [ 10.0.0.0/8+ ]; }
@@ -27,26 +28,39 @@ filter upstream-in {
 
 函数和过滤器的写法见[过滤器语言](./filters)。
 
-## 地址族
+## 路由表和策略 {#tables}
 
-与路由表交换路由的协议都有一个 `ipv4` 或 `ipv6` 块，只写 `ipv4;` 表示全部用默认值。`bgp`、`babel`、`ldp`、`l3vpn`、`isis` 和 `rift` 可以同时写两个，其他协议每个地址族单独写一个。
+Iris 没有内置的路由表，每张表都要用 `table <名称> ipv4;` 或 `table <名称> ipv6;` 创建。名称可以自己取，本手册的示例使用 `main4` 和 `main6`。只有表与表之间的先后顺序有意义：**每个地址族写在最前面的那张表是主表**。Iris 在主表里查找通往其他路由器的路径，`irisctl` 没有指定表时也使用它。
+
+协议要写明与哪张表交换路由。`table main4;` 表示全部用默认值，带块时可以写选项。`bgp`、`babel`、`ldp`、`l3vpn`、`isis` 和 `rift` 可以各写一张 IPv4 表和一张 IPv6 表，其他协议每个地址族单独写一个。
 
 ```iris
-ipv4 {
-    table cust4;                         # 默认 master4 / master6
-    preference 120;
-    import all;                          # 默认值（eBGP 除外）
-    export none;                         # 默认值（eBGP 除外）
-    # 其他写法：
-    #   filter upstream-in;              具名过滤器
-    #   filter { if net.len > 24 then reject; accept; }
-    #   where net ~ [ 10.0.0.0/8+ ];     只接受符合条件的
-    #   static direct;                   按来源：static direct kernel bgp ospf pipe babel aggregate
-    #                                    rip isis rift rsvp nhrp
+bgp peer {
+    local as $MY_AS;
+    neighbor 192.0.2.2 as 65002;
+    table main4 {
+        receive filter upstream-in;      # 从邻居收进 main4
+        send only static, bgp;           # 从 main4 发给邻居
+        preference 120;
+        accept-limit 1000;               # 最多接受这么多条路由
+    }
 }
 ```
 
-`static` 和 `direct` 只有 `import`。
+`receive`（接收）和 `send`（发送）后面可以写：
+
+| 策略 | 放行 |
+| :--- | :--- |
+| `all` | 全部 |
+| `nothing` | 全部拒绝 |
+| `only static, bgp` | 只放行这些来源的路由：`static`、`direct`、`kernel`、`bgp`、`ospf`、`pipe`、`babel`、`aggregate`、`rip`、`isis`、`rift`、`rsvp`、`nhrp` |
+| `where net ~ [ 10.0.0.0/8+ ]` | 符合条件的路由 |
+| `filter upstream-in` | 具名过滤器接受的路由 |
+| `filter { if net.len > 24 then reject; accept; }` | 同上，直接写在这里 |
+
+不写时，协议接收全部路由，不发送任何路由。与其他 AS 的 BGP 没有默认值，两个都必须写明。
+
+`static` 和 `direct` 只有 `receive`。
 
 ## 所有配置块
 

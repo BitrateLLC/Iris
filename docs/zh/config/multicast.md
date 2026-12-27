@@ -7,11 +7,11 @@ pim groups {
     rendezvous-point 10.9.0.1 { group 239.0.0.0/8; }   # 不写块表示所有组；可以重复
     interface eth0;                      # 通往其他路由器
     interface eth1 { igmp; }             # 连接主机；IPv6 用 `mld`
-    ipv4;                                # 每个块一种地址族
+    table main4;                         # 每个块一种地址族
 }
 ```
 
-- 路由表（`ipv4 { table …; }`）里必须有到组播源和汇聚点（RP）的路由，包括直连网络，可以用 `direct` 提供。IP 转发需要自行开启。`rp_filter` 处于严格模式时可能丢弃报文。
+- 路由表里必须有到组播源和汇聚点（RP）的路由，包括直连网络，可以用 `direct` 提供。IP 转发需要自行开启。`rp_filter` 处于严格模式时可能丢弃报文。
 - 所有路由器配置的汇聚点必须相同。对于 232.0.0.0/8 或 ff3x::/32（可用 `source-specific` 修改）中的组，由主机指定源，不需要汇聚点。
 - 靠近主机的路由器会切换到离源最近的路径；`shortest-path off;` 则一直使用经过汇聚点的路径。
 - `igmp` 和 `mld` 后面可以带块，选项有 `version`、`query-interval`、`response-interval`、`robustness` 和 `last-member-interval`。`interface` 的其他选项有 `dr-priority`、`hello-interval` 和 `passive`，整个块的选项有 `join-interval`、`keepalive` 和 `register-source`。
@@ -30,6 +30,6 @@ pim groups {
         originator 10.9.0.1;             # 其他路由器使用同一个汇聚点地址时必须写
         peer 10.9.0.2 { mesh-group all; password "secret"; }
     }
-    ipv4;
+    table main4;
 }
 ```

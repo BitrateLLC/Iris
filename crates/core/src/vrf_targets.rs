@@ -29,6 +29,7 @@ impl VrfTargets {
     }
 
     pub fn release_all(&self, protocol: &str) {
-        self.0.send_if_modified(|all| all.remove(protocol).is_some());
+        self.0
+            .send_if_modified(|all| all.remove(protocol).is_some());
     }
 }

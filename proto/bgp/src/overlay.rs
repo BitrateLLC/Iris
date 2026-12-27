@@ -178,10 +178,7 @@ impl OverlaySession {
     }
 
     /// Ends the session, but not the routes of the families that `stay` has something for.
-    pub fn keep(
-        mut self,
-        stay: impl Fn(OverlayFamily) -> Option<Stay>,
-    ) -> KeptRoutes {
+    pub fn keep(mut self, stay: impl Fn(OverlayFamily) -> Option<Stay>) -> KeptRoutes {
         let mut kept = KeptRoutes {
             table: self.table.clone(),
             protocol: self.protocol.clone(),

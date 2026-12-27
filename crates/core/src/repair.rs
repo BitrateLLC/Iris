@@ -233,11 +233,7 @@ impl<V: Vertex, H: Clone + Ord> Failure<'_, V, H> {
     }
 
     /// Follows the new shortest path with as few segments as possible (RFC 9855).
-    fn segments(
-        &self,
-        paths: &BTreeMap<V, (u32, V)>,
-        to: V,
-    ) -> Option<Detour<'_, V, H>> {
+    fn segments(&self, paths: &BTreeMap<V, (u32, V)>, to: V) -> Option<Detour<'_, V, H>> {
         let g = self.graph;
         let mut path = vec![to];
         while let Some((_, before)) = paths.get(path.last()?) {

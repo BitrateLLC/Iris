@@ -94,7 +94,9 @@ impl LinkStateSession {
 
     /// Starts to send everything again. Returns the message that has to come first.
     pub fn resend(&mut self, enhanced: bool) -> Option<BgpMessage> {
-        self.sent.values_mut().for_each(|attribute| *attribute = None);
+        self.sent
+            .values_mut()
+            .for_each(|attribute| *attribute = None);
         self.compare();
         if !enhanced {
             return None;

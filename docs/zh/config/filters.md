@@ -17,24 +17,24 @@ filter from-peer {
 
 ## 用在哪里
 
-写在 `ipv4` 或 `ipv6` 块的 `import` 或 `export` 后面：
+写在协议的 `table` 块里，跟在 `receive` 或 `send` 后面；也可以用在 `pipe` 里：
 
 ```iris
 bgp peer {
     local as 65001;
     neighbor 192.0.2.2 as 65002;
-    ipv4 {
-        import filter from-peer;                       # 具名过滤器
-        export where net ~ [ 203.0.113.0/24 ];         # 只接受符合条件的
+    table main4 {
+        receive filter from-peer;        # 具名过滤器
+        send where net ~ [ 203.0.113.0/24 ];   # 只接受符合条件的
     }
-    ipv6 {
-        import filter { if net.len > 48 then reject; accept; }   # 直接写在这里
-        export static direct;                          # 按来源，不用过滤器
+    table main6 {
+        receive filter { if net.len > 48 then reject; accept; }   # 直接写在这里
+        send only static, direct;        # 按来源，不用过滤器
     }
 }
 ```
 
-导入过滤器看到的是邻居发来的路由，导出过滤器看到的是表里的路由。导出过滤器所做的修改只影响发给这个邻居的内容。
+`receive` 过滤器看到的是邻居发来的路由，`send` 过滤器看到的是表里的路由。`send` 过滤器所做的修改只影响发给这个邻居的内容。
 
 执行 `irisctl configure` 后，修改过的过滤器会作用于现有的全部路由，不需要重启会话。必要时，BGP 会请邻居重新发送路由。
 
@@ -111,7 +111,7 @@ filter sane {
 一个集合里只能有同一种元素。要多次使用时，给它起个名字：
 
 ```iris
-define MY_NETS = [ 203.0.113.0/24, 198.51.100.0/24{24,25} ];
+let MY_NETS = [ 203.0.113.0/24, 198.51.100.0/24{24,25} ];
 filter to-peer { if net ~ $MY_NETS then accept; reject; }
 ```
 

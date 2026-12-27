@@ -323,7 +323,7 @@ impl ActivePolicy {
     pub fn dest(&self) -> RouteDest {
         match self.is_dropped {
             true => RouteDest::Blackhole,
-            false => RouteDest::Unicast(self.hops.clone()),
+            false => RouteDest::Unicast(self.hops.clone().into()),
         }
     }
 }

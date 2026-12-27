@@ -42,7 +42,7 @@ async fn start(d: &IrisDaemon, vrf: &str, number: u64, import: &[u64]) -> Routin
 
 /// Adds a route to a table, or to the others' routes into VPNs.
 fn route(net: &str, dest: Nexthop, metric: Option<u32>) -> RouteEntry {
-    let dest = RouteDest::Unicast(vec![dest]);
+    let dest = RouteDest::Unicast(vec![dest].into());
     let mut attrs = RouteAttrs::new(150, RouteSource::Static, dest);
     attrs.igp_metric = metric;
     let source = RouteSourceId::new("other", 0);
@@ -91,7 +91,7 @@ async fn rfc4364_routes_of_vrfs_come_and_go() {
         interface("blue", Some(20)),
     ]);
     let d = IrisDaemon::new("10.0.0.1".parse().unwrap(), kernel);
-    let main = d.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+    let main = d.create_table("main4", AddrFamily::Ipv4).await.unwrap();
     let red = start(&d, "red", 1, &[1, 2, 7]).await;
     let blue = start(&d, "blue", 2, &[2]).await;
 
@@ -198,7 +198,7 @@ async fn rfc9136_vpns_over_vxlan() {
         port: 4789,
     };
     let d = IrisDaemon::new("10.0.0.1".parse().unwrap(), kernel.clone());
-    let main = d.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+    let main = d.create_table("main4", AddrFamily::Ipv4).await.unwrap();
     let table = d.create_table("red", AddrFamily::Ipv4).await.unwrap();
     let cfg = L3vpnConfig {
         name: "vpn".into(),

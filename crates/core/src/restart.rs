@@ -42,7 +42,10 @@ impl GracefulRestart {
         self.0.send_modify(|s| s.recovering = true);
         let this = self.clone();
         tokio::spawn(async move {
-            if tokio::time::timeout(Self::LIMIT, this.recovered()).await.is_err() {
+            if tokio::time::timeout(Self::LIMIT, this.recovered())
+                .await
+                .is_err()
+            {
                 let missing = this.waiting_for().join(", ");
                 warn!(%missing, "graceful restart: not waiting any longer");
                 this.0.send_modify(|s| s.recovering = false);

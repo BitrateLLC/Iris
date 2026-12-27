@@ -27,15 +27,15 @@ ldp core {                               # 只能有一个
     keepalive-time 180;
     prefer-ipv4;                         # 两种地址族都可用时，会话优先走 IPv4
     targeted;                            # 接受非直连路由器发起的会话
-    ipv4 {
+    table main4 {
         transport-address 10.0.0.1;      # 默认为 router ID，IPv6 则为一个全局地址
-        export where net.len = 32;       # 把哪些路由的标签发给邻居；默认全部
+        send where net.len = 32;         # 把哪些路由的标签发给邻居；默认全部
     }
-    ipv6;
+    table main6;
 }
 ```
 
-同时写了 `ipv4` 和 `ipv6` 时，会话走 IPv6。如果链路上只有 IPv4 地址，双方都要写 `prefer-ipv4`，否则会话无法建立。
+两个地址族的表都写了时，会话走 IPv6。如果链路上只有 IPv4 地址，双方都要写 `prefer-ipv4`，否则会话无法建立。
 
 邻居在直连链路上自动发现；OSPF 的 `fast-reroute` 还会与更远的路由器建立会话。修改任何选项都会重启该协议。不支持环路检测和 Downstream on Demand。
 
@@ -53,7 +53,7 @@ ospf core {
         # ... index 1 no-php;            # 标签一直保留到本机；也可写 `explicit-null`
     }
     area 0 { interface eth0; interface lo; }
-    ipv4;
+    table main4;
 }
 ```
 
@@ -61,7 +61,7 @@ ospf core {
 
 ## 带标签的 BGP
 
-**带标签的 BGP**（RFC 8277）：在 `ipv4` 或 `ipv6` 块里写 `labeled;`，就会交换带标签的路由，而不是普通路由。邻居也要有同样的设置。通往这类邻居的接口必须写在 `mpls { interfaces ...; }` 里。每条路由只有一个标签，IPv6 路由必须使用 IPv6 下一跳（不支持 6PE）。
+**带标签的 BGP**（RFC 8277）：在 `table` 块里写 `labeled;`，就会交换带标签的路由，而不是普通路由。邻居也要有同样的设置。通往这类邻居的接口必须写在 `mpls { interfaces ...; }` 里。每条路由只有一个标签，IPv6 路由必须使用 IPv6 下一跳（不支持 6PE）。
 
 在 `bgp` 块里写 `segment-routing { global-block 16000-23999; prefix-sid 10.0.0.1/32 index 1; }` 后，带标签的路由还会携带标签的编号（RFC 8669），这样同一前缀在所有路由器上的标签都相同。OSPF、IS-IS 和 BGP 可以共用同一个标签块。
 

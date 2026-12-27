@@ -43,8 +43,9 @@ pub(crate) fn last_resort(route: &RouteEntry) -> Option<RouteEntry> {
     let mut attrs = (*route.attrs).clone();
     let list = attrs
         .ext_attrs
-        .entry(ExtAttrKey::BgpCommunity)
-        .or_insert_with(|| ExtAttrValue::Communities(Vec::new()));
+        .get_or_insert_with(ExtAttrKey::BgpCommunity, || {
+            ExtAttrValue::Communities(Vec::new())
+        });
     if let ExtAttrValue::Communities(list) = list {
         if list.contains(&COMM_NO_LLGR) {
             return None;

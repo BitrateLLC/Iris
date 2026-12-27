@@ -64,8 +64,14 @@ pub struct Node {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ObjectKind {
     Node,
-    Link { remote: Node, descriptors: Tlvs },
-    Prefix { v6: bool, descriptors: Tlvs },
+    Link {
+        remote: Node,
+        descriptors: Tlvs,
+    },
+    Prefix {
+        v6: bool,
+        descriptors: Tlvs,
+    },
     /// An SRv6 segment
     Sid(Ipv6Addr),
 }

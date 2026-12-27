@@ -2,7 +2,7 @@
 
 ## 以 YANG 数据输出状态
 
-`irisctl show yang` 按标准模块输出接口、协议和路由，格式为 JSON（RFC 7951）：`ietf-interfaces`、`ietf-ip`、`ietf-routing`（RFC 8349）、`ietf-ospf`（RFC 9129）、`ietf-bfd`（RFC 9314）和 `ietf-babel`（RFC 9647）。加上 `-t master4` 则只输出这一张表的路由。标准模块里没有位置的内容，例如路由的优先级，由 [iris-routing.yang](https://github.com/BitrateLLC/Iris/blob/main/docs/yang/iris-routing.yang) 定义。
+`irisctl show yang` 按标准模块输出接口、协议和路由，格式为 JSON（RFC 7951）：`ietf-interfaces`、`ietf-ip`、`ietf-routing`（RFC 8349）、`ietf-ospf`（RFC 9129）、`ietf-bfd`（RFC 9314）和 `ietf-babel`（RFC 9647）。加上 `-t main4` 则只输出这一张表的路由。标准模块里没有位置的内容，例如路由的优先级，由 [iris-routing.yang](https://github.com/BitrateLLC/Iris/blob/main/docs/yang/iris-routing.yang) 定义。
 
 IS-IS、RIP 和 RIFT 只列出名称和状态。OSPF 的 LSA 只给出报文头和原始数据，不解码内容。不包含虚链路、VRF 中的 BFD 会话、限定来源地址的 Babel 路由，以及没有写 `interface` 的 Babel 邻居。
 
@@ -33,6 +33,6 @@ location ~ ^/(restconf|\.well-known/host-meta) {      # nginx，在启用 TLS �
 }
 ```
 
-能访问这个套接字的人都可以修改配置。通过 RESTCONF 修改的配置立即生效，并写入配置文件；`If-Match` 可以防止覆盖别人的修改。支持 JSON 和 XML，以及查询参数 `depth`、`fields` 和 `content`。`/restconf/data/ietf-routing:routing/ribs/rib=master4` 只读取一张表。
+能访问这个套接字的人都可以修改配置。通过 RESTCONF 修改的配置立即生效，并写入配置文件；`If-Match` 可以防止覆盖别人的修改。支持 JSON 和 XML，以及查询参数 `depth`、`fields` 和 `content`。`/restconf/data/ietf-routing:routing/ribs/rib=main4` 只读取一张表。
 
 `irisctl show config` 输出正在使用的配置。如果配置文件里有 `include`，输出的是合并之后的内容，不含注释。

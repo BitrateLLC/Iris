@@ -71,13 +71,12 @@ fn needs_delete_before_replace(prefix: NetAddr, prev: &KernelRoute, next: &Kerne
             return true;
         }
         // Linux IPv6 NLM_F_REPLACE fails or duplicates when toggling single-hop <-> ECMP multipath
-        if let (
-            iris_types::RouteDest::Unicast(a),
-            iris_types::RouteDest::Unicast(b),
-        ) = (&prev.dest, &next.dest)
-            && (a.len() > 1) != (b.len() > 1) {
-                return true;
-            }
+        if let (iris_types::RouteDest::Unicast(a), iris_types::RouteDest::Unicast(b)) =
+            (&prev.dest, &next.dest)
+            && (a.len() > 1) != (b.len() > 1)
+        {
+            return true;
+        }
     }
     false
 }
@@ -191,7 +190,8 @@ impl KernelProtocol {
                 continue;
             }
             if self.learn && kr.protocol != RTPROT_KERNEL {
-                let mut attrs = RouteAttrs::new(self.preference, RouteSource::Kernel, kr.dest.clone());
+                let mut attrs =
+                    RouteAttrs::new(self.preference, RouteSource::Kernel, kr.dest.clone());
                 attrs.igp_metric = kr.metric;
                 let path_id = (u64::from(kr.protocol) << 32) | u64::from(kr.metric.unwrap_or(0));
                 let entry = RouteEntry::new(
@@ -226,9 +226,7 @@ impl KernelProtocol {
                         }
                     }
                     for stale in stale_to_delete {
-                        if !exact_match
-                            && !needs_delete_before_replace(*pfx, stale, expected)
-                        {
+                        if !exact_match && !needs_delete_before_replace(*pfx, stale, expected) {
                             // Single drifted route that can be replaced in-place
                             continue;
                         }
@@ -315,8 +313,12 @@ impl Protocol for KernelProtocol {
 
         if self.learn {
             match self.scan_and_reconcile(&ctx, &installed, false).await {
-                Ok(n) => info!(protocol = %self.name, learned = n, "initial kernel route scan complete"),
-                Err(e) => warn!(protocol = %self.name, error = %e, "initial kernel route scan failed"),
+                Ok(n) => {
+                    info!(protocol = %self.name, learned = n, "initial kernel route scan complete")
+                }
+                Err(e) => {
+                    warn!(protocol = %self.name, error = %e, "initial kernel route scan failed")
+                }
             }
         }
 
@@ -594,13 +596,13 @@ mod tests {
         let daemon = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), backend.clone());
 
         let table = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
 
         let kproto = KernelProtocol::new(
             "kernel4",
-            "master4",
+            "main4",
             AddrFamily::Ipv4,
             254,
             10,
@@ -624,7 +626,7 @@ mod tests {
         let attrs = Arc::new(RouteAttrs::new(
             200,
             RouteSource::Static,
-            RouteDest::Unicast(vec![Nexthop::via("192.168.1.1".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("192.168.1.1".parse().unwrap())].into()),
         ));
         ch.update(RouteEntry::new(
             pfx,

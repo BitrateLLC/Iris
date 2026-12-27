@@ -13,7 +13,7 @@ rip lan {
         authentication hmac-sha256 key 1 "secret";   # RFC 4822; not for IPv6
     }
     interface lo { passive; }            # only announce its networks
-    ipv4 { export static; }              # or ipv6
+    table main4 { send only static; }    # or an IPv6 table
 }
 ```
 

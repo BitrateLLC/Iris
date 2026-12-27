@@ -180,7 +180,7 @@ impl Speaker<'_> {
         let preference = self.cfg.channel.preference;
         let mut wanted = BTreeMap::new();
         for route in self.engine.routes() {
-            let dest = RouteDest::Unicast(vec![route.hop]);
+            let dest = RouteDest::Unicast(vec![route.hop].into());
             let mut attrs = RouteAttrs::new(preference, RouteSource::Rsvp, dest);
             attrs.igp_metric = route.metric;
             wanted.insert(prefix(route.prefix), attrs);

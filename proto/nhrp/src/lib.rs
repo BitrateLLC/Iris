@@ -270,7 +270,7 @@ impl Speaker<'_> {
                     onlink: via.is_some(),
                     ..Nexthop::dev(&self.cfg.interface)
                 };
-                let dest = RouteDest::Unicast(vec![hop]);
+                let dest = RouteDest::Unicast(vec![hop].into());
                 let preference = self.cfg.channel.preference;
                 let attrs = RouteAttrs::new(preference, RouteSource::Nhrp, dest);
                 wanted.insert(NetAddr::from(net), attrs);

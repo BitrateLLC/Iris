@@ -22,7 +22,7 @@ bgp peer {
     local as 65001;
     neighbor 192.0.2.2 as 65002;
     bfd;
-    ipv4 { import none; export none; }
+    table main4 { receive nothing; send nothing; }
 }
 ```
 

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 
-use iris_rib::best_path::compare_best_path;
 use ipnet::Ipv4Net;
+use iris_rib::best_path::compare_best_path;
 use iris_types::{
     ExtAttrKey, ExtAttrValue, ExtCommunity, NetAddr, OverlayFamily, OverlayInfo, OverlayKey,
     RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId, format_ext_community,
@@ -91,7 +91,10 @@ impl OverlayRoute {
 
     /// Where packets for its VRF go inside of the tunnel (RFC 9135 8.1)
     pub fn router_mac(&self) -> Option<[u8; 6]> {
-        let [_, _, mac @ ..] = self.communities().find(|c| c >> 48 == 0x0603)?.to_be_bytes();
+        let [_, _, mac @ ..] = self
+            .communities()
+            .find(|c| c >> 48 == 0x0603)?
+            .to_be_bytes();
         Some(mac)
     }
 

@@ -430,7 +430,9 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
                     }
                     tlvs.push(BabelTlv::WildcardRetraction { interval_cs, seqno });
                 } else {
-                    let wire_pfx_len = usize::from(plen).div_ceil(8).saturating_sub(usize::from(omitted));
+                    let wire_pfx_len = usize::from(plen)
+                        .div_ceil(8)
+                        .saturating_sub(usize::from(omitted));
                     if 10 + wire_pfx_len > data.len() {
                         continue;
                     }
@@ -450,7 +452,8 @@ pub fn decode_packet(buf: &[u8]) -> Result<Vec<BabelTlv>, BabelCodecError> {
                     );
                     let sub = &data[10 + wire_pfx_len..];
                     let prefix = plain.and_then(|prefix| with_source(prefix, sub));
-                    if let (Some(NetAddr::V6(net)), None, true) = (plain, prefix, flags & 0x40 != 0) {
+                    if let (Some(NetAddr::V6(net)), None, true) = (plain, prefix, flags & 0x40 != 0)
+                    {
                         let id = u128::from(net.network()) as u64;
                         tlvs.push(BabelTlv::RouterId(id));
                     }
@@ -758,7 +761,11 @@ mod tests {
             b[3] = 0x40;
             b.extend([200, 0]);
         });
-        assert_eq!(ignored, [BabelTlv::RouterId(0)], "it still sets the router ID");
+        assert_eq!(
+            ignored,
+            [BabelTlv::RouterId(0)],
+            "it still sets the router ID"
+        );
     }
 
     #[test]

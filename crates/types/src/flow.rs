@@ -874,11 +874,10 @@ mod tests {
         }
         assert_eq!(FlowActions::read_redirect("4200000000:65536"), None);
         // Less than one byte per second is not nothing, but less than nothing is.
-        let rate =
-            |rate: f32| {
-                let community = RATE << 48 | u64::from(rate.to_bits());
-                FlowActions::from_communities(&[ExtCommunity::Plain(community)])
-            };
+        let rate = |rate: f32| {
+            let community = RATE << 48 | u64::from(rate.to_bits());
+            FlowActions::from_communities(&[ExtCommunity::Plain(community)])
+        };
         let to = |community| FlowActions::from_communities(&[ExtCommunity::Plain(community)]);
         assert_eq!(to(0x010c_0a00_0001_0000).to_string(), "redirect 10.0.0.1");
         assert_eq!(to(0x010c_0a00_0001_0001).target, None, "only copies");

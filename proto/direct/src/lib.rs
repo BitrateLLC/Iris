@@ -55,7 +55,11 @@ impl DirectProtocol {
     }
 
     fn iface_allowed(&self, ifname: &str) -> bool {
-        if self.exclude.iter().any(|pat| iris_types::interface_matches(pat, ifname)) {
+        if self
+            .exclude
+            .iter()
+            .any(|pat| iris_types::interface_matches(pat, ifname))
+        {
             return false;
         }
         if self.interfaces.is_empty() {
@@ -95,11 +99,13 @@ impl DirectProtocol {
                 let mut raw_attrs = RouteAttrs::new(
                     self.preference,
                     RouteSource::Direct,
-                    RouteDest::Unicast(vec![Nexthop::dev(iface.name.clone())]),
+                    RouteDest::Unicast(vec![Nexthop::dev(iface.name.clone())].into()),
                 );
                 let local_ip = match addr {
                     iris_types::NetAddr::V4(v4) => std::net::IpAddr::V4(v4.addr()),
-                    iris_types::NetAddr::V6(v6) | iris_types::NetAddr::V6From(v6, _) => std::net::IpAddr::V6(v6.addr()),
+                    iris_types::NetAddr::V6(v6) | iris_types::NetAddr::V6From(v6, _) => {
+                        std::net::IpAddr::V6(v6.addr())
+                    }
                 };
                 // REV-17: Only mark `from = Some(local_ip)` for OUR OWN local interface addresses,
                 // NOT for P2P peer addresses (`iface.peer_addrs`), so HostCache accepts P2P peers as next-hops!
@@ -278,13 +284,13 @@ mod tests {
 
         let daemon = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), backend);
         let table = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
 
         let direct = DirectProtocol::new(
             "direct4",
-            "master4",
+            "main4",
             AddrFamily::Ipv4,
             240,
             Duration::from_secs(30),
@@ -300,7 +306,7 @@ mod tests {
         assert_eq!(routes[0].prefix, NetAddr::from_str("10.0.1.0/24").unwrap());
         assert_eq!(
             routes[0].routes[0].attrs.dest,
-            RouteDest::Unicast(vec![Nexthop::dev("eth0")])
+            RouteDest::Unicast(vec![Nexthop::dev("eth0")].into())
         );
 
         daemon.shutdown().await;

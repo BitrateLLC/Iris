@@ -7,8 +7,8 @@ use iris_types::{FlowActions, FlowField, FlowPart, FlowPrefix, FlowRule, FlowTes
 use netlink_sys::{Socket, SocketAddr};
 
 use crate::bridge::BridgeFilter;
-use crate::{FlowFilter, SysError};
 use crate::tcp_auth::set_option;
+use crate::{FlowFilter, SysError};
 
 const TABLE: &str = "iris-flow";
 /// The chain that all packets start in

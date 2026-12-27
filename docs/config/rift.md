@@ -8,13 +8,13 @@ rift fabric {
     interface lo { passive; }
     authentication hmac-sha256 key 1 "secret";        # between neighbors
     origin-authentication hmac-sha256 key 1 "secret"; # who says something about the fabric
-    ipv4 { export static; }
-    ipv6;
+    table main4 { send only static; }
+    table main6;
 }
 ```
 
 - Only the nodes at the top need `level top-of-fabric;`. All others find their level by themselves. `level leaf;` keeps a node at the bottom, `level leaf-to-leaf;` also uses links between leaves, and a number from 0 to 24 sets it.
-- Nodes at the top drop packets to unknown destinations, as the standard asks for: they get an `unreachable` default route. **With another way out of the fabric, set `discard-default off;` there and export a default route.**
+- Nodes at the top drop packets to unknown destinations, as the standard asks for: they get an `unreachable` default route. **With another way out of the fabric, set `discard-default off;` there and send a default route.**
 - Traffic is divided by the `bandwidth` of the way up. `metric` in an `interface` block makes a link worse.
 - `overload;` lets no traffic between others through. `flood-reduction off;`, `holding-time`, `lifetime`, `pod`, `hostname` and `system-id 0000.0000.0a00.0001;` are rarely needed.
 - Filters can read and set `rift_metric` and `rift_tag`. The ports are 914 and 915. BFD needs IPv4 addresses on the link; without any, IPv4 routes use IPv6 next hops.

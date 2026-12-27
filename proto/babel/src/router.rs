@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use iris_core::ProtocolContext;
 use iris_rib::{ChannelHandle, RouteEvent};
 use iris_types::{
-    AddrFamily, DelayCost, InterfaceInfo, NetAddr, Nexthop, RouteAttrs, RouteDest, RouteEntry, RouteSource,
-    RouteSourceId, interface_matches,
+    AddrFamily, DelayCost, InterfaceInfo, NetAddr, Nexthop, RouteAttrs, RouteDest, RouteEntry,
+    RouteSource, RouteSourceId, interface_matches,
 };
 use tracing::{debug, info, warn};
 
@@ -175,7 +175,10 @@ impl Router {
                 rxcost: config.rxcost,
                 delay_cost: config.delay_cost,
                 ipv4: announce_ipv4(Some(info)),
-                hello_seqno: self.interfaces.get(&info.index).map_or(1, |i| i.hello_seqno),
+                hello_seqno: self
+                    .interfaces
+                    .get(&info.index)
+                    .map_or(1, |i| i.hello_seqno),
             };
             interfaces.insert(info.index, interface);
         }
@@ -504,7 +507,7 @@ impl Router {
         let mut attrs = RouteAttrs::new(
             config.preference,
             RouteSource::Babel,
-            RouteDest::Unicast(vec![hop]),
+            RouteDest::Unicast(vec![hop].into()),
         );
         attrs.igp_metric = Some(route.metric.into());
         let entry = RouteEntry::new(

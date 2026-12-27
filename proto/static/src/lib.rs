@@ -52,13 +52,11 @@ fn resolve_static_dest(dest: &RouteDest, ifaces: &[InterfaceInfo]) -> Option<Rou
                     }),
                     (Some(gw), None) => {
                         gw.is_loopback()
-                            || ifaces.iter().any(|ifi| {
-                                ifi.up && ifi.addrs.iter().any(|a| a.contains_ip(*gw))
-                            })
+                            || ifaces
+                                .iter()
+                                .any(|ifi| ifi.up && ifi.addrs.iter().any(|a| a.contains_ip(*gw)))
                     }
-                    (None, Some(ifname)) => {
-                        ifaces.iter().any(|ifi| ifi.up && ifi.name == *ifname)
-                    }
+                    (None, Some(ifname)) => ifaces.iter().any(|ifi| ifi.up && ifi.name == *ifname),
                     (None, None) => false,
                 };
                 if reachable {
@@ -68,7 +66,7 @@ fn resolve_static_dest(dest: &RouteDest, ifaces: &[InterfaceInfo]) -> Option<Rou
             if active.is_empty() {
                 None
             } else {
-                Some(RouteDest::Unicast(active))
+                Some(RouteDest::Unicast(active.into()))
             }
         }
     }
@@ -145,11 +143,9 @@ impl StaticProtocol {
                 continue;
             };
             let pref = spec.preference.unwrap_or(self.default_preference);
-            let attrs = ctx.interner.intern(RouteAttrs::new(
-                pref,
-                RouteSource::Static,
-                resolved_dest,
-            ));
+            let attrs =
+                ctx.interner
+                    .intern(RouteAttrs::new(pref, RouteSource::Static, resolved_dest));
             // DEV-2: Distinct path_id per configured route entry so multiple static routes for
             // the same prefix coexist in the RIB instead of overwriting each other!
             let entry = RouteEntry::new(
@@ -290,7 +286,7 @@ mod tests {
 
         let daemon = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), kernel.clone());
         let tbl = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
 
@@ -298,31 +294,31 @@ mod tests {
         let unreachable_pfx = NetAddr::from_str("203.0.113.0/24").unwrap();
         let proto = StaticProtocol::new(
             "static4",
-            "master4",
+            "main4",
             200,
             Arc::new(AcceptAllFilter),
             vec![
                 // DEV-2: Two distinct static routes for the same prefix -> both retained!
                 StaticRouteSpec {
                     prefix: pfx,
-                    dest: RouteDest::Unicast(vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(
-                        10, 0, 1, 2,
-                    )))]),
+                    dest: RouteDest::Unicast(
+                        vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)))].into(),
+                    ),
                     preference: Some(200),
                 },
                 StaticRouteSpec {
                     prefix: pfx,
-                    dest: RouteDest::Unicast(vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(
-                        10, 0, 1, 3,
-                    )))]),
+                    dest: RouteDest::Unicast(
+                        vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3)))].into(),
+                    ),
                     preference: Some(180),
                 },
                 // DEV-1: Gateway 172.16.99.1 is NOT on any connected subnet -> must not be announced!
                 StaticRouteSpec {
                     prefix: unreachable_pfx,
-                    dest: RouteDest::Unicast(vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(
-                        172, 16, 99, 1,
-                    )))]),
+                    dest: RouteDest::Unicast(
+                        vec![Nexthop::via(IpAddr::V4(Ipv4Addr::new(172, 16, 99, 1)))].into(),
+                    ),
                     preference: None,
                 },
             ],

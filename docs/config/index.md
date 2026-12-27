@@ -13,8 +13,9 @@ Iris reads one format, by default from `/etc/iris/iris.conf`. Check a file with 
 ```iris
 router-id 10.0.0.1;                      # required
 control-socket "/run/iris/iris.ctl";     # default
-table cust4 ipv4;                        # master4 and master6 always exist
-define MY_AS = 65001;                    # use as $MY_AS; any filter expression works
+table main4 ipv4;                        # a routing table; the first one of a family is its main table
+table main6 ipv6;
+let MY_AS = 65001;                       # use as $MY_AS; any filter expression works
 include "peers/*.conf";                  # relative to this file; * and ? in the file name
 
 function is_private() -> bool { return net ~ [ 10.0.0.0/8+ ]; }
@@ -27,26 +28,39 @@ filter upstream-in {
 
 [Filter language](./filters) explains functions and filters.
 
-## Address families
+## Tables and policies {#tables}
 
-Protocols that exchange routes with a table have an `ipv4` or `ipv6` block. `ipv4;` alone takes the defaults. `bgp`, `babel`, `ldp`, `l3vpn`, `isis` and `rift` can have both; for the others, write one protocol per family.
+There are no built-in tables: create each one with `table <name> ipv4;` or `table <name> ipv6;`. The names are up to you; the examples in this manual use `main4` and `main6`. The order in the file only matters among tables: **the first one of each address family is the main table**. Iris looks there for the way to other routers, and `irisctl` uses it when no table is named.
+
+A protocol names the tables that it exchanges routes with. `table main4;` takes the defaults, and a block has options. `bgp`, `babel`, `ldp`, `l3vpn`, `isis` and `rift` can have one IPv4 and one IPv6 table; for the others, write one protocol per family.
 
 ```iris
-ipv4 {
-    table cust4;                         # master4 / master6 by default
-    preference 120;
-    import all;                          # the default, except on eBGP
-    export none;                         # the default, except on eBGP
-    # Other policies:
-    #   filter upstream-in;              a named filter
-    #   filter { if net.len > 24 then reject; accept; }
-    #   where net ~ [ 10.0.0.0/8+ ];     accept only what matches
-    #   static direct;                   by source: static direct kernel bgp ospf pipe babel aggregate
-    #                                    rip isis rift rsvp nhrp
+bgp peer {
+    local as $MY_AS;
+    neighbor 192.0.2.2 as 65002;
+    table main4 {
+        receive filter upstream-in;      # from the neighbor into main4
+        send only static, bgp;           # from main4 to the neighbor
+        preference 120;
+        accept-limit 1000;               # stop at this many routes
+    }
 }
 ```
 
-`static` and `direct` only have `import`.
+`receive` and `send` take one of these:
+
+| Policy | Lets through |
+| :--- | :--- |
+| `all` | Everything |
+| `nothing` | Nothing |
+| `only static, bgp` | Routes from these sources: `static`, `direct`, `kernel`, `bgp`, `ospf`, `pipe`, `babel`, `aggregate`, `rip`, `isis`, `rift`, `rsvp`, `nhrp` |
+| `where net ~ [ 10.0.0.0/8+ ]` | What meets the condition |
+| `filter upstream-in` | What a filter with a name accepts |
+| `filter { if net.len > 24 then reject; accept; }` | The same, written in place |
+
+Without them, a protocol receives everything and sends nothing. BGP with another AS has no defaults: both must be written.
+
+`static` and `direct` only have `receive`.
 
 ## All blocks
 

@@ -112,7 +112,7 @@ impl Vpn {
         let mut attrs = RouteAttrs {
             preference: PREFERENCE,
             source: RouteSource::Static,
-            dest: RouteDest::Unicast(vec![into]),
+            dest: RouteDest::Unicast(vec![into].into()),
             igp_metric: None,
             from: None,
             ext_attrs: route.attrs.ext_attrs.clone(),
@@ -183,7 +183,7 @@ impl Vpn {
                 .tunnel
                 .as_mut()?
                 .hop(net, next_hop, route.router_mac()?);
-            return Some((RouteDest::Unicast(vec![hop]), Some(way)));
+            return Some((RouteDest::Unicast(vec![hop].into()), Some(way)));
         }
         let label = route.info.labels.first().copied().unwrap_or(0);
         if let Some(policy) = self.ctx.policies.steer(&route.route.attrs, next_hop) {
@@ -204,7 +204,7 @@ impl Vpn {
             };
             let dest = match policy.is_dropped {
                 true => RouteDest::Blackhole,
-                false => RouteDest::Unicast(hops),
+                false => RouteDest::Unicast(hops.into()),
             };
             return Some((dest, Some(way)));
         }
@@ -215,7 +215,7 @@ impl Vpn {
                 hop.labels.clear();
                 hop.segments = vec![sid];
             }
-            return Some((RouteDest::Unicast(way.hops.clone()), Some(way)));
+            return Some((RouteDest::Unicast(way.hops.clone().into()), Some(way)));
         }
         let mut way = self.next_hops.way(next_hop).await?;
         if !(way.is_tunnel || self.cfg.without_tunnels) || label < 16 {
@@ -224,7 +224,7 @@ impl Vpn {
         for hop in &mut way.hops {
             hop.labels.extend(&route.info.labels);
         }
-        Some((RouteDest::Unicast(way.hops.clone()), Some(way)))
+        Some((RouteDest::Unicast(way.hops.clone().into()), Some(way)))
     }
 
     /// Which route in the table comes from something that is known, if any
@@ -325,7 +325,7 @@ impl Vpn {
                 continue;
             };
             let next = self.ids.len() as u64;
-            let id = *self.ids.entry((rd, source.clone())).or_insert(next);
+            let id = *self.ids.entry((rd, *source)).or_insert(next);
             let Some((channel, handle)) = self.channel(net.family()) else {
                 break;
             };
@@ -345,7 +345,7 @@ impl Vpn {
             handle.update(entry).await?;
             old.retain(|(_, _, i)| *i != id);
             let next_hop = route.next_hop().unwrap_or(Ipv4Addr::UNSPECIFIED.into());
-            new.push((source.clone(), next_hop, id));
+            new.push((*source, next_hop, id));
         }
         for (_, _, id) in old {
             if let Some((_, handle)) = self.channel(net.family()) {

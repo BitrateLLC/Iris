@@ -56,7 +56,10 @@ impl FlowTable {
     }
 
     pub fn is_trusted(&self, protocol: &str) -> bool {
-        self.trusted.lock().expect("flow lock poisoned").contains(protocol)
+        self.trusted
+            .lock()
+            .expect("flow lock poisoned")
+            .contains(protocol)
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<FlowRule, Vec<Candidate>>> {

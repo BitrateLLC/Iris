@@ -17,24 +17,24 @@ filter from-peer {
 
 ## Where filters are used
 
-In an `ipv4` or `ipv6` block, after `import` or `export`:
+In the `table` block of a protocol, after `receive` or `send`, and in a `pipe`:
 
 ```iris
 bgp peer {
     local as 65001;
     neighbor 192.0.2.2 as 65002;
-    ipv4 {
-        import filter from-peer;                       # a filter with a name
-        export where net ~ [ 203.0.113.0/24 ];         # accept only what matches
+    table main4 {
+        receive filter from-peer;        # a filter with a name
+        send where net ~ [ 203.0.113.0/24 ];   # accept only what matches
     }
-    ipv6 {
-        import filter { if net.len > 48 then reject; accept; }   # written in place
-        export static direct;                          # by source, without a filter
+    table main6 {
+        receive filter { if net.len > 48 then reject; accept; }   # written in place
+        send only static, direct;        # by source, without a filter
     }
 }
 ```
 
-Import filters see routes as the neighbor sent them, export filters as they are in the table. Changes in an export filter only affect what this neighbor gets.
+A `receive` filter sees routes as the neighbor sent them, a `send` filter as they are in the table. Changes in a `send` filter only affect what this neighbor gets.
 
 After `irisctl configure`, changed filters apply to all routes that are there, without a restart of the session. BGP asks the neighbor to send its routes again if necessary.
 
@@ -111,7 +111,7 @@ Functions are written at the top level of the file. They see the route, but not 
 A set has elements of one kind only. To use one several times, give it a name:
 
 ```iris
-define MY_NETS = [ 203.0.113.0/24, 198.51.100.0/24{24,25} ];
+let MY_NETS = [ 203.0.113.0/24, 198.51.100.0/24{24,25} ];
 filter to-peer { if net ~ $MY_NETS then accept; reject; }
 ```
 

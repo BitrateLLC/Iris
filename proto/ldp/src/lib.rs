@@ -107,7 +107,7 @@ impl LdpProtocol {
         ChannelConfig {
             out_filter: Arc::clone(&family.filter),
             // BGP has labels of its own, and too many routes.
-            export_pre_filter: Some(Arc::new(|r| r.attrs.source != RouteSource::Bgp)),
+            export_pre_filter: Some(Arc::new(|_, attrs| attrs.source != RouteSource::Bgp)),
             ..ChannelConfig::new(self.cfg.name.clone())
         }
     }
@@ -849,7 +849,7 @@ fn own_networks(
                 _ => false,
             });
             let prefix = net.map_or_else(|| session::host(address), |net| net.trunc());
-            let dest = RouteDest::Unicast(vec![Nexthop::dev(i.name.clone())]);
+            let dest = RouteDest::Unicast(vec![Nexthop::dev(i.name.clone())].into());
             let attrs = RouteAttrs::new(0, RouteSource::Direct, dest);
             let source = RouteSourceId::new(cfg.name.clone(), 0);
             let mut route = RouteEntry::new(prefix, source, Arc::new(attrs));

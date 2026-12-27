@@ -67,7 +67,7 @@ const TOP_LEVEL: [&str; 26] = [
     "mpls",
     "srv6",
     "table",
-    "define",
+    "let",
     "include",
     "function",
     "filter",
@@ -90,8 +90,8 @@ const TOP_LEVEL: [&str; 26] = [
     "flowspec",
 ];
 
-/// Route sources usable directly after `import` / `export`, with their filter constants.
-const SOURCES: [(&str, &str); 13] = [
+/// Route sources usable directly after `only`, with their filter constants.
+pub(crate) const SOURCES: [(&str, &str); 13] = [
     ("static", "RTS_STATIC"),
     ("direct", "RTS_DIRECT"),
     ("kernel", "RTS_KERNEL"),
@@ -110,6 +110,9 @@ const SOURCES: [(&str, &str); 13] = [
 /// MPLS labels without a special meaning
 const LABELS: RangeInclusive<u32> = 16..=0xf_ffff;
 
+/// For protocols that exchange routes with tables
+const NO_TABLE: &str = "needs a `table <name>;`, or a block `table <name> { ... }` with options";
+
 type Result<T> = std::result::Result<T, ConfigError>;
 
 pub(crate) fn parse(text: &str, path: &Path) -> Result<IrisConfig> {
@@ -122,6 +125,25 @@ pub(crate) fn parse(text: &str, path: &Path) -> Result<IrisConfig> {
         (_, e) => e,
     })
 }
+
+/// What options of tables were called before
+const RENAMED: [(&str, &str); 9] = [
+    (
+        "ipv4",
+        "`table <name> { ... }` with the name of an IPv4 table",
+    ),
+    (
+        "ipv6",
+        "`table <name> { ... }` with the name of an IPv6 table",
+    ),
+    ("import", "`receive`"),
+    ("export", "`send`"),
+    ("import-limit", "`accept-limit`"),
+    ("export-limit", "`send-limit`"),
+    ("import-target", "`receive-target`"),
+    ("export-target", "`send-target`"),
+    ("peer-table", "`from <table> to <table> all;`"),
+];
 
 /// Recognizes the format that Iris used to load, to say what to do instead of only what is wrong.
 fn old_format(text: &str) -> Option<&'static str> {
@@ -137,8 +159,11 @@ fn old_format(text: &str) -> Option<&'static str> {
 fn parse_config(text: &str, path: &Path) -> Result<IrisConfig> {
     let start = Loc::new(path, 1);
     let mut b = Builder::default();
-    for stmt in load(text, path)? {
-        b.top_level(&stmt)?;
+    let stmts = load(text, path)?;
+    // The other statements need to know the address families of the tables.
+    let (tables, others): (Vec<_>, Vec<_>) = stmts.iter().partition(|s| s.key() == "table");
+    for stmt in tables.into_iter().chain(others) {
+        b.top_level(stmt)?;
     }
     b.finish(&start)
 }
@@ -435,29 +460,24 @@ impl<'a> Block<'a> {
         })
     }
 
-    /// Takes the `ipv4` and `ipv6` blocks, in the order they are written.
-    fn channels(&mut self) -> Result<Vec<(AddrFamily, Block<'a>)>> {
-        let mut found = Vec::new();
-        for (key, family) in [("ipv4", AddrFamily::Ipv4), ("ipv6", AddrFamily::Ipv6)] {
-            if let Some(args) = self.take(key)? {
-                let pos = self.stmts.iter().position(|s| s.key() == key);
-                let what = format!("{} {key}", self.what);
-                found.push((pos, family, args.block(what)?));
-            }
-        }
-        found.sort_by_key(|(pos, ..)| *pos);
-        Ok(found
-            .into_iter()
-            .map(|(_, family, block)| (family, block))
-            .collect())
-    }
-
     /// Rejects every option that was not taken.
     fn finish(self) -> Result<()> {
         let Some(i) = self.taken.iter().position(|taken| !taken) else {
             return Ok(());
         };
         let stmt = &self.stmts[i];
+        // A pipe is the only one that names its tables in another way.
+        let key = match stmt.key() {
+            "table" if self.what.starts_with("pipe ") => "peer-table",
+            key => key,
+        };
+        if let Some((_, new)) = RENAMED.iter().find(|(old, _)| *old == key) {
+            let old = stmt.key();
+            let what = &self.what;
+            return Err(stmt
+                .loc
+                .err(format!("`{old}` in `{what}` is now written {new}")));
+        }
         Err(stmt.loc.err(format!(
             "unknown option `{}` in `{}`{}",
             stmt.key(),
@@ -541,7 +561,7 @@ fn vrrp(name: String, mut b: Block<'_>) -> Result<VrrpProtoConfig> {
     }
     let config = VrrpProtoConfig {
         name,
-        table: default_table(AddrFamily::Ipv4),
+        table: NO_TABLE_NAME.into(),
         disabled,
         interface: String::new(),
         vrid: 0,
@@ -578,7 +598,7 @@ fn radv(name: String, mut b: Block<'_>) -> Result<RadvProtoConfig> {
     b.finish()?;
     Ok(RadvProtoConfig {
         name,
-        table: default_table(AddrFamily::Ipv6),
+        table: NO_TABLE_NAME.into(),
         disabled,
         interfaces,
     })
@@ -645,7 +665,7 @@ fn flowspec(name: String, mut b: Block<'_>) -> Result<FlowspecProtoConfig> {
     b.finish()?;
     Ok(FlowspecProtoConfig {
         name,
-        table: default_table(AddrFamily::Ipv4),
+        table: NO_TABLE_NAME.into(),
         disabled,
         rules,
         nftables,
@@ -901,8 +921,7 @@ struct Builder {
     protocols: Vec<ProtocolConfig>,
     protocol_locs: HashMap<String, Loc>,
     bgp_templates: HashMap<String, Vec<Stmt>>,
-    // Tables and filters may be used before they are defined, so uses are checked at the end.
-    table_uses: Vec<(Loc, String, Option<AddrFamily>)>,
+    // Filters may be used before they are defined, so uses are checked at the end.
     filter_uses: Vec<(Loc, String)>,
     /// The segments that routes of these families refer to
     sid_uses: Vec<(Loc, Ipv6Addr, AddrFamily)>,
@@ -935,9 +954,6 @@ impl Builder {
                 } else {
                     return Err(args.err("expected `table <name> ipv4;` or `table <name> ipv6;`"));
                 };
-                if ["master4", "master6"].contains(&name.as_str()) {
-                    return Err(args.err(format!("table `{name}` always exists; remove this line")));
-                }
                 if self.tables.iter().any(|t| t.name == name) {
                     return Err(args.err(format!("table `{name}` is already defined")));
                 }
@@ -1040,7 +1056,9 @@ impl Builder {
                 Body::Block(stmts) => stmts.as_slice(),
                 _ => &[],
             };
-            let merged = merge(base, own);
+            let merged = merge(base, own, &|a, b| {
+                self.table_named(a).map(|t| t.family) == self.table_named(b).map(|t| t.family)
+            });
             args.no_more_words()?;
             let mut block = Block::new(stmt.loc.clone(), what, &merged);
             let vrf = block.vrf()?;
@@ -1087,77 +1105,160 @@ impl Builder {
         Ok(())
     }
 
+    fn reject_all(&mut self) -> String {
+        let filter = FilterConfig {
+            script: "reject;".into(),
+        };
+        self.filters.insert(REJECT_ALL_FILTER.into(), filter);
+        REJECT_ALL_FILTER.into()
+    }
+
     fn add_filter(&mut self, name: String, script: String, loc: Loc) {
         self.filter_locs.insert(name.clone(), loc);
         self.filters.insert(name, FilterConfig { script });
     }
 
-    /// Takes a `table` option; `family` is what the table has to hold.
-    fn table(&mut self, b: &mut Block<'_>, family: Option<AddrFamily>) -> Result<Option<String>> {
-        self.table_option(b, "table", family)
-    }
-
+    /// Takes an option that names a table; `family` is what the table has to hold.
     fn table_option(
-        &mut self,
+        &self,
         b: &mut Block<'_>,
         key: &'static str,
         family: Option<AddrFamily>,
     ) -> Result<Option<String>> {
         b.get(key, |a| {
-            let table = a.word("a table name")?.to_string();
-            self.table_uses
-                .push((a.stmt.loc.clone(), table.clone(), family));
-            Ok(table)
+            let table = self.known_table(a.word("a table name")?, &a.stmt.loc)?;
+            if let Some(want) = family
+                && table.family != want
+            {
+                return Err(a.err(format!(
+                    "table `{}` holds {} routes, but {want} is needed here",
+                    table.name, table.family
+                )));
+            }
+            Ok(table.name.clone())
         })
     }
 
-    /// Takes an `import` or `export` policy and returns the name of the filter that implements it.
+    /// The table with this name, or an error that says what to do
+    fn known_table(&self, name: &str, loc: &Loc) -> Result<&TableConfig> {
+        self.table_named(name).ok_or_else(|| {
+            let names: Vec<&str> = self.tables.iter().map(|t| t.name.as_str()).collect();
+            let hint = match suggest(name, &names) {
+                hint if hint.is_empty() => {
+                    format!("; create it with `table {name} ipv4;` or `table {name} ipv6;`")
+                }
+                hint => hint,
+            };
+            loc.err(format!("there is no table `{name}`{hint}"))
+        })
+    }
+
+    fn table_named(&self, name: &str) -> Option<&TableConfig> {
+        self.tables.iter().find(|t| t.name == name)
+    }
+
+    /// Takes the `table` blocks, in the order they are written. There is at most one for each
+    /// address family.
+    fn channels<'a>(&self, b: &mut Block<'a>) -> Result<Vec<(TableConfig, Block<'a>)>> {
+        let mut found: Vec<(TableConfig, Block<'a>)> = Vec::new();
+        for mut args in b.take_all("table") {
+            let name = args.word("a table name")?;
+            let table = self.known_table(name, &args.stmt.loc)?.clone();
+            let is_same = |(t, _): &&(TableConfig, _)| t.family == table.family;
+            if let Some((first, block)) = found.iter().find(is_same) {
+                let line = block.loc.line();
+                return Err(args.err(format!(
+                    "there already is the {} table `{}` on line {line}, and only one for each \
+                     address family is possible",
+                    first.family, first.name
+                )));
+            }
+            let what = format!("{} table {name}", b.what);
+            found.push((table, args.block(what)?));
+        }
+        Ok(found)
+    }
+
+    /// Finishes `b` and returns its only `table` block.
+    fn one_channel<'a>(
+        &self,
+        b: Block<'a>,
+        channels: Vec<(TableConfig, Block<'a>)>,
+    ) -> Result<(TableConfig, Block<'a>)> {
+        let wrong_count = b.err(if channels.is_empty() {
+            NO_TABLE
+        } else {
+            "only has one table; add a second block with another name for the other"
+        });
+        b.finish()?;
+        match <[_; 1]>::try_from(channels) {
+            Ok([channel]) => Ok(channel),
+            Err(_) => Err(wrong_count),
+        }
+    }
+
+    /// Takes a `receive` or `send` policy and returns the name of the filter that implements it.
     fn policy(&mut self, b: &mut Block<'_>, key: &'static str) -> Result<Option<String>> {
-        let Some(mut args) = b.take(key)? else {
+        let Some(args) = b.take(key)? else {
             return Ok(None);
         };
-        let stmt = args.stmt;
         // Names cannot contain spaces, so this never clashes with a filter from the file.
-        let inline = format!("{} {key}", b.what);
-        const WANT: &str = "`all`, `none`, `filter <name>`, `filter { ... }`, `where <condition>` \
-                            or route sources such as `static bgp`";
+        self.policy_of(args, format!("{} {key}", b.what)).map(Some)
+    }
+
+    /// Reads the policy at the end of a statement. If it is written in place, `inline` becomes the
+    /// name of its filter.
+    fn policy_of(&mut self, mut args: Args<'_>, inline: String) -> Result<String> {
+        const WANT: &str = "`all`, `nothing`, `filter <name>`, `filter { ... }`, \
+                            `where <condition>` or `only <sources>`, such as `only static, bgp`";
+        let stmt = args.stmt;
         match args.word(WANT)? {
             ACCEPT_ALL_FILTER => {
                 self.add_filter(ACCEPT_ALL_FILTER.into(), "accept;".into(), stmt.loc.clone());
                 args.done()?;
-                Ok(Some(ACCEPT_ALL_FILTER.to_string()))
+                Ok(ACCEPT_ALL_FILTER.to_string())
             }
             REJECT_ALL_FILTER => {
                 self.add_filter(REJECT_ALL_FILTER.into(), "reject;".into(), stmt.loc.clone());
                 args.done()?;
-                Ok(Some(REJECT_ALL_FILTER.to_string()))
+                Ok(REJECT_ALL_FILTER.to_string())
             }
             "filter" => {
                 if let Body::Raw(text, line) = &stmt.body {
                     self.add_filter(inline.clone(), text.clone(), stmt.loc.at(*line));
-                    return Ok(Some(inline));
+                    return Ok(inline);
                 }
                 let name = args.word("a filter name")?.to_string();
                 self.filter_uses.push((stmt.loc.clone(), name.clone()));
                 args.done()?;
-                Ok(Some(name))
+                Ok(name)
             }
             "where" => {
                 let Body::Raw(expr, line) = &stmt.body else {
-                    return Err(args.err(format!("expected `{key} where <condition>;`")));
+                    return Err(args.err("expected a condition after `where`"));
                 };
                 // The newline ends a trailing `#` comment in the condition.
                 let script = format!("if {expr}\nthen accept; reject;");
                 self.add_filter(inline.clone(), script, stmt.loc.at(*line));
-                Ok(Some(inline))
+                Ok(inline)
             }
-            _ => {
-                args.pos -= 1;
-                let mut sources = Vec::new();
+            "only" => {
+                let mut text = args
+                    .word("route sources, such as `static, bgp`")?
+                    .to_string();
                 while args.peek().is_some() {
-                    let word = args.word(WANT)?;
+                    text = text + " " + args.word("a route source")?;
+                }
+                let mut sources = Vec::new();
+                for word in text.split(',').map(str::trim) {
                     let Some((_, constant)) = SOURCES.iter().find(|(name, _)| *name == word) else {
-                        return Err(args.invalid(word, &format!("a policy; expected {WANT}")));
+                        let names: Vec<&str> = SOURCES.iter().map(|(name, _)| *name).collect();
+                        let hint = if word.contains(' ') {
+                            "; put commas between them, as in `only static, bgp`".to_string()
+                        } else {
+                            suggest(word, &names)
+                        };
+                        return Err(args.err(format!("`{word}` is no route source{hint}")));
                     };
                     sources.push(*constant);
                 }
@@ -1165,33 +1266,36 @@ impl Builder {
                 let script = format!("if source ~ [ {list} ] then accept; reject;");
                 self.add_filter(inline.clone(), script, stmt.loc.clone());
                 args.done()?;
-                Ok(Some(inline))
+                Ok(inline)
             }
+            "none" => Err(args.err("`none` is now written `nothing`")),
+            word => Err(args.invalid(word, &format!("a policy; expected {WANT}"))),
         }
     }
 
-    fn channel(&mut self, b: &mut Block<'_>, family: AddrFamily) -> Result<Channel> {
+    fn channel(&mut self, b: &mut Block<'_>, table: &TableConfig) -> Result<Channel> {
         Ok(Channel {
-            table: self
-                .table(b, Some(family))?
-                .unwrap_or_else(|| default_table(family)),
+            table: table.name.clone(),
             preference: b.get("preference", |a| a.num(U16))?,
-            import: self.policy(b, "import")?,
+            import: self.policy(b, "receive")?,
         })
     }
 
     fn static_routes(&mut self, name: String, mut b: Block<'_>) -> Result<StaticProtoConfig> {
         let disabled = b.flag("disabled", false)?;
         let routes = b.take_all("route");
-        let channel = b.channels()?;
+        let channel = self.channels(&mut b)?;
         let what = b.what.clone();
-        let (family, mut ch) = one_channel(b, channel)?;
+        let (table, mut ch) = self.one_channel(b, channel)?;
 
         let mut parsed = Vec::with_capacity(routes.len());
         for mut a in routes {
             let prefix = a.prefix()?;
-            if prefix.family() != family {
-                return Err(a.err(format!("{prefix} does not belong in the {family} `{what}`")));
+            if prefix.family() != table.family {
+                return Err(a.err(format!(
+                    "{prefix} does not belong in the {} table of `{what}`",
+                    table.family
+                )));
             }
             let from = if a.eat("from") {
                 let source = match IpNet::from(a.prefix()?) {
@@ -1206,7 +1310,7 @@ impl Builder {
             };
             parsed.push(static_route(a, from.unwrap_or(prefix))?);
         }
-        let common = self.channel(&mut ch, family)?;
+        let common = self.channel(&mut ch, &table)?;
         let cfg = StaticProtoConfig {
             name,
             table: common.table,
@@ -1214,7 +1318,7 @@ impl Builder {
             vrf: Vrf::Any,
             preference: common.preference.unwrap_or(200),
             keep_filtered: ch.flag("keep-filtered", false)?,
-            import_limit: limit(&mut ch, "import-limit", false)?,
+            import_limit: limit(&mut ch, "accept-limit", false)?,
             import_filter: common.import,
             routes: parsed,
         };
@@ -1227,9 +1331,9 @@ impl Builder {
         let scan_interval_secs = b.get("scan-interval", |a| a.secs(SECS))?.unwrap_or(10);
         let interfaces = b.get("interfaces", word_list)?.unwrap_or_default();
         let exclude = b.get("exclude-interfaces", word_list)?.unwrap_or_default();
-        let channel = b.channels()?;
-        let (family, mut ch) = one_channel(b, channel)?;
-        let common = self.channel(&mut ch, family)?;
+        let channel = self.channels(&mut b)?;
+        let (table, mut ch) = self.one_channel(b, channel)?;
+        let common = self.channel(&mut ch, &table)?;
         ch.finish()?;
         Ok(DirectProtoConfig {
             name,
@@ -1253,10 +1357,10 @@ impl Builder {
         let persist = b.flag("persist", false)?;
         let ecmp_limit = b.get("ecmp-limit", |a| a.num(1..=256))?;
         let preferred_source = b.get("preferred-source", Args::ip)?;
-        let channel = b.channels()?;
-        let (family, mut ch) = one_channel(b, channel)?;
-        let common = self.channel(&mut ch, family)?;
-        let export_filter = self.policy(&mut ch, "export")?;
+        let channel = self.channels(&mut b)?;
+        let (table, mut ch) = self.one_channel(b, channel)?;
+        let common = self.channel(&mut ch, &table)?;
+        let export_filter = self.policy(&mut ch, "send")?;
         ch.finish()?;
         Ok(KernelProtoConfig {
             name,
@@ -1278,28 +1382,53 @@ impl Builder {
 
     fn pipe(&mut self, name: String, mut b: Block<'_>) -> Result<PipeProtoConfig> {
         let disabled = b.flag("disabled", false)?;
-        let table = self.table(&mut b, None)?;
-        let peer_table = self.table_option(&mut b, "peer-table", None)?;
         let transparent = b.get("mode", |a| match a.word("`transparent` or `opaque`")? {
             "transparent" => Ok(true),
             "opaque" => Ok(false),
             other => Err(a.invalid(other, "`transparent` or `opaque`")),
         })?;
-        let import_filter = self.policy(&mut b, "import")?;
-        let export_filter = self.policy(&mut b, "export")?;
-        let missing = b.err("needs `table <name>;` and `peer-table <name>;`");
+        const WANT: &str = "`from <table> to <table>` and what to pass on, such as `all`";
+        let mut ways: Vec<(String, String, String)> = Vec::new();
+        for mut a in b.take_all("from") {
+            let table = |a: &mut Args<'_>| -> Result<String> {
+                let table = a.word(WANT)?;
+                self.known_table(table, &a.stmt.loc)?;
+                Ok(table.to_string())
+            };
+            let from = table(&mut a)?;
+            if !a.eat("to") {
+                return Err(a.err(format!("expected {WANT}")));
+            }
+            let to = table(&mut a)?;
+            if let Some((first_from, first_to, _)) = ways.first()
+                && (&from, &to) != (first_to, first_from)
+            {
+                return Err(a.err(format!(
+                    "the only other way possible here is `from {first_to} to {first_from}`"
+                )));
+            }
+            if ways.len() == 2 {
+                return Err(a.err("both ways are already set"));
+            }
+            let policy = self.policy_of(a, format!("{} from {from} to {to}", b.what))?;
+            ways.push((from, to, policy));
+        }
+        let missing = b.err(format!("needs {WANT}"));
         b.finish()?;
-        let (Some(table), Some(peer_table)) = (table, peer_table) else {
-            return Err(missing);
-        };
+        let mut ways = ways.into_iter();
+        let (table, peer_table, there) = ways.next().ok_or(missing)?;
         Ok(PipeProtoConfig {
             name,
             table,
             peer_table,
             disabled,
             transparent: transparent.unwrap_or(true),
-            import_filter,
-            export_filter,
+            // A way that is not there is closed.
+            import_filter: Some(match ways.next() {
+                Some((_, _, back)) => back,
+                None => self.reject_all(),
+            }),
+            export_filter: Some(there),
         })
     }
 
@@ -1400,19 +1529,19 @@ impl Builder {
         let graceful_shutdown = b.flag("graceful-shutdown", false)?;
         let graceful_shutdown_auto_lp = b.flag("honor-graceful-shutdown", false)?;
 
-        let mut channels = b.channels()?.into_iter();
+        let mut channels = self.channels(&mut b)?.into_iter();
         let no_local = b.err("needs `local [<address>] as <asn>;`");
         let no_neighbor = b.err("needs `neighbor <address> as <asn>;`");
         let no_srv6 =
             b.err("`srv6-sid` needs `srv6;` in the block, and does not go with `labeled`");
-        let no_channel = b.err("needs an `ipv4` or `ipv6` block");
+        let no_channel = b.err(NO_TABLE);
         b.finish()?;
         let (local_addr, local_as) = local.ok_or(no_local)?;
         let neighbor = neighbor.ok_or(no_neighbor)?;
-        let (family, ch) = channels.next().ok_or(no_channel)?;
-        let first = self.bgp_channel(ch, family, false)?;
+        let (table, ch) = channels.next().ok_or(no_channel)?;
+        let first = self.bgp_channel(ch, &table, false)?;
         let second = match channels.next() {
-            Some((family, ch)) => Some(self.bgp_channel(ch, family, true)?),
+            Some((table, ch)) => Some(self.bgp_channel(ch, &table, true)?),
             None => None,
         };
 
@@ -1494,6 +1623,7 @@ impl Builder {
             srv6_sid: first.srv6_sid,
             secondary_srv6_sid: None,
             secondary_table: None,
+            other_table: None,
             secondary_local_addr: None,
             secondary_igp_table: None,
             secondary_preference: None,
@@ -1539,9 +1669,10 @@ impl Builder {
     fn bgp_channel(
         &mut self,
         mut b: Block<'_>,
-        family: AddrFamily,
+        table: &TableConfig,
         second: bool,
     ) -> Result<BgpChannel> {
+        let family = table.family;
         let next_hop_address = b.get("next-hop-address", |a| {
             if !second {
                 return Err(a.err(
@@ -1552,8 +1683,8 @@ impl Builder {
             a.ip()
         })?;
         let channel = BgpChannel {
-            common: self.channel(&mut b, family)?,
-            export: self.policy(&mut b, "export")?,
+            common: self.channel(&mut b, table)?,
+            export: self.policy(&mut b, "send")?,
             next_hop_address,
             labeled: b.flag("labeled", false)?,
             srv6_sid: b.get("srv6-sid", |a| {
@@ -1583,9 +1714,9 @@ impl Builder {
                 })?
                 .unwrap_or_default(),
             keep_filtered: b.flag("keep-filtered", false)?,
-            import_limit: limit(&mut b, "import-limit", true)?,
+            import_limit: limit(&mut b, "accept-limit", true)?,
             receive_limit: limit(&mut b, "receive-limit", true)?,
-            export_limit: limit(&mut b, "export-limit", true)?,
+            export_limit: limit(&mut b, "send-limit", true)?,
             orf: orf(&mut b, family)?,
         };
         b.finish()?;
@@ -1658,13 +1789,14 @@ impl Builder {
         {
             return Err(b.err("`flex-algorithm` needs `segment-routing` or a `locator`"));
         }
-        let channel = b.channels()?;
-        let (family, mut ch) = one_channel(b, channel)?;
+        let channel = self.channels(&mut b)?;
+        let (table, mut ch) = self.one_channel(b, channel)?;
+        let family = table.family;
         if version == 2 && family == AddrFamily::Ipv6 {
-            return Err(ch.err("OSPFv2 needs an `ipv4` block instead"));
+            return Err(ch.err("OSPFv2 needs an IPv4 table"));
         }
-        let common = self.channel(&mut ch, family)?;
-        let export_filter = self.policy(&mut ch, "export")?;
+        let common = self.channel(&mut ch, &table)?;
+        let export_filter = self.policy(&mut ch, "send")?;
         ch.finish()?;
         let mut ospf = OspfProtoConfig {
             name,
@@ -1722,7 +1854,7 @@ impl Builder {
         b.finish()?;
         Ok(BfdProtoConfig {
             name,
-            table: default_table(AddrFamily::Ipv4),
+            table: NO_TABLE_NAME.into(),
             disabled,
             vrf: Vrf::Any,
             bind_addr,
@@ -1862,7 +1994,7 @@ impl Builder {
         b.finish()?;
         Ok(RpkiProtoConfig {
             name,
-            table: default_table(AddrFamily::Ipv4),
+            table: NO_TABLE_NAME.into(),
             disabled,
             server,
             ssh,
@@ -1881,7 +2013,7 @@ impl Builder {
 
     fn mrt(&mut self, name: String, mut b: Block<'_>) -> Result<MrtProtoConfig> {
         let disabled = b.flag("disabled", false)?;
-        let table = self.table(&mut b, None)?;
+        let table = self.table_option(&mut b, "table", None)?;
         let filename = b.get("file", |a| a.word("a file name").map(str::to_string))?;
         let period_secs = b.get("interval", |a| a.secs(SECS))?.unwrap_or(300);
         let local_as = b.get("local-as", |a| a.num(ASN))?;
@@ -1902,7 +2034,7 @@ impl Builder {
 
     fn bmp(&mut self, name: String, mut b: Block<'_>) -> Result<BmpProtoConfig> {
         let disabled = b.flag("disabled", false)?;
-        let table = self.table(&mut b, None)?;
+        let table = self.table_option(&mut b, "table", None)?;
         let collector = b.get("collector", |a| a.endpoint(None))?;
         let sys_name = b.get("system-name", |a| a.word("a name").map(str::to_string))?;
         let local_as = b.get("local-as", |a| a.num(ASN))?;
@@ -1937,13 +2069,16 @@ impl Builder {
         let local_as = b.get("local-as", |a| a.num(ASN))?;
         let summary_args = b.take_all("summary");
         let what = b.what.clone();
-        let channel = b.channels()?;
-        let (family, mut ch) = one_channel(b, channel)?;
+        let channel = self.channels(&mut b)?;
+        let (table, mut ch) = self.one_channel(b, channel)?;
         let mut summaries = Vec::new();
         for mut a in summary_args {
             let prefix = a.prefix()?;
-            if prefix.family() != family {
-                return Err(a.err(format!("{prefix} does not belong in the {family} `{what}`")));
+            if prefix.family() != table.family {
+                return Err(a.err(format!(
+                    "{prefix} does not belong in the {} table of `{what}`",
+                    table.family
+                )));
             }
             let mut s = a.block(format!("{what} summary {prefix}"))?;
             summaries.push(AggregateSummaryConfig {
@@ -1957,8 +2092,8 @@ impl Builder {
             });
             s.finish()?;
         }
-        let common = self.channel(&mut ch, family)?;
-        let export_filter = self.policy(&mut ch, "export")?;
+        let common = self.channel(&mut ch, &table)?;
+        let export_filter = self.policy(&mut ch, "send")?;
         ch.finish()?;
         Ok(AggregatorProtoConfig {
             name,
@@ -2023,17 +2158,17 @@ impl Builder {
             return Err(b.err("`accept-unauthenticated` needs `authentication`"));
         }
         let mut channels = Vec::new();
-        for (family, mut ch) in b.channels()? {
-            let common = self.channel(&mut ch, family)?;
+        for (table, mut ch) in self.channels(&mut b)? {
+            let common = self.channel(&mut ch, &table)?;
             channels.push(BabelChannelConfig {
                 table: common.table,
                 preference: common.preference.unwrap_or(130),
                 import_filter: common.import,
-                export_filter: self.policy(&mut ch, "export")?,
+                export_filter: self.policy(&mut ch, "send")?,
             });
             ch.finish()?;
         }
-        let missing = b.err("needs an `ipv4` or `ipv6` block (`ipv4;` is enough for the defaults)");
+        let missing = b.err(NO_TABLE);
         b.finish()?;
         let mut channels = channels.into_iter();
         Ok(BabelProtoConfig {
@@ -2091,7 +2226,8 @@ impl Builder {
         let prefer_ipv4 = b.flag("prefer-ipv4", false)?;
         let targeted = b.flag("targeted", false)?;
         let mut channels = Vec::new();
-        for (family, mut ch) in b.channels()? {
+        for (table, mut ch) in self.channels(&mut b)? {
+            let family = table.family;
             let transport_address = ch.get("transport-address", |a| {
                 let ip = a.ip()?;
                 let usable = match ip {
@@ -2104,18 +2240,15 @@ impl Builder {
                     Err(a.err(format!("sessions over {family} cannot use {ip}")))
                 }
             })?;
-            let table = self.table(&mut ch, Some(family))?;
             channels.push(LdpChannelConfig {
-                table: table.unwrap_or_else(|| default_table(family)),
+                table: table.name,
                 transport_address,
-                export_filter: self.policy(&mut ch, "export")?,
+                export_filter: self.policy(&mut ch, "send")?,
             });
             ch.finish()?;
         }
         if channels.is_empty() {
-            return Err(
-                b.err("needs an `ipv4` or `ipv6` block (`ipv4;` is enough for the defaults)")
-            );
+            return Err(b.err(NO_TABLE));
         }
         b.finish()?;
         Ok(LdpProtoConfig {
@@ -2131,34 +2264,6 @@ impl Builder {
     }
 
     fn finish(mut self, start: &Loc) -> Result<IrisConfig> {
-        let mut tables = vec![
-            TableConfig {
-                name: default_table(AddrFamily::Ipv4),
-                family: AddrFamily::Ipv4,
-            },
-            TableConfig {
-                name: default_table(AddrFamily::Ipv6),
-                family: AddrFamily::Ipv6,
-            },
-        ];
-        tables.extend(self.tables);
-        for (loc, name, want) in &self.table_uses {
-            let Some(table) = tables.iter().find(|t| t.name == *name) else {
-                let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
-                return Err(loc.err(format!(
-                    "there is no table `{name}`{}",
-                    suggest(name, &names)
-                )));
-            };
-            if let Some(want) = want
-                && table.family != *want
-            {
-                return Err(loc.err(format!(
-                    "table `{name}` holds {} routes, but {want} is needed here",
-                    table.family
-                )));
-            }
-        }
         for (loc, name) in &self.filter_uses {
             if !self.filters.contains_key(name) {
                 let names: Vec<&str> = self.filters.keys().map(String::as_str).collect();
@@ -2177,6 +2282,22 @@ impl Builder {
             }
         }
         for protocol in &mut self.protocols {
+            if let ProtocolConfig::Bgp(bgp) = protocol
+                && bgp.secondary_table.is_none()
+                && (bgp.srv6 || bgp.extended_next_hop && bgp.igp_table.is_some())
+            {
+                // Only where it matters, as sessions restart when it changes.
+                let is_v6 = self
+                    .tables
+                    .iter()
+                    .any(|t| t.name == bgp.table && t.family == AddrFamily::Ipv6);
+                let other = if is_v6 {
+                    AddrFamily::Ipv4
+                } else {
+                    AddrFamily::Ipv6
+                };
+                bgp.other_table = main_table(&self.tables, other).map(str::to_string);
+            }
             if let ProtocolConfig::More(more) = protocol
                 && let Some(sid) = more.sid_mut()
             {
@@ -2199,7 +2320,7 @@ impl Builder {
                 .unwrap_or_else(|| "/run/iris/iris.ctl".to_string()),
             mpls: self.mpls,
             srv6: self.srv6,
-            tables,
+            tables: self.tables,
             functions: self.functions,
             filters: self.filters,
             protocols: self.protocols,
@@ -2253,19 +2374,24 @@ fn check_script(
 }
 
 /// Applies a protocol's own options on top of its template's. An option replaces the template's
-/// option of the same name; `ipv4` and `ipv6` blocks are merged option by option.
-fn merge(base: &[Stmt], own: &[Stmt]) -> Vec<Stmt> {
-    let is_channel = |s: &Stmt| matches!(s.key(), "ipv4" | "ipv6");
+/// option of the same name; `table` blocks are merged option by option if the two names are of the
+/// `same` address family.
+fn merge(base: &[Stmt], own: &[Stmt], same: &dyn Fn(&str, &str) -> bool) -> Vec<Stmt> {
+    let is_channel = |s: &Stmt| s.key() == "table" && s.words.len() == 2;
+    let is_same = |a: &Stmt, b: &Stmt| {
+        a.key() == b.key()
+            && (!is_channel(a) || !is_channel(b) || same(&a.words[1].text, &b.words[1].text))
+    };
     let mut out: Vec<Stmt> = Vec::new();
     for stmt in base {
-        match own.iter().find(|o| o.key() == stmt.key()) {
+        match own.iter().find(|o| is_same(o, stmt)) {
             Some(o) if is_channel(stmt) => {
                 let body = |s: &Stmt| match &s.body {
                     Body::Block(stmts) => stmts.clone(),
                     _ => Vec::new(),
                 };
                 out.push(Stmt {
-                    body: Body::Block(merge(&body(stmt), &body(o))),
+                    body: Body::Block(merge(&body(stmt), &body(o), &|_, _| false)),
                     ..o.clone()
                 });
             }
@@ -2273,38 +2399,14 @@ fn merge(base: &[Stmt], own: &[Stmt]) -> Vec<Stmt> {
             None => out.push(stmt.clone()),
         }
     }
-    // Only the first block of a family was merged; `Block::take` rejects a repeated one.
+    // Only the first block of a family was merged; `Builder::channels` rejects a repeated one.
     for (i, o) in own.iter().enumerate() {
-        let first = own[..i].iter().all(|earlier| earlier.key() != o.key());
-        if !(first && is_channel(o) && base.iter().any(|s| s.key() == o.key())) {
+        let first = own[..i].iter().all(|earlier| !is_same(earlier, o));
+        if !(first && is_channel(o) && base.iter().any(|s| is_same(s, o))) {
             out.push(o.clone());
         }
     }
     out
-}
-
-/// Finishes `b` and returns its only address family block.
-fn one_channel<'a>(
-    b: Block<'a>,
-    channels: Vec<(AddrFamily, Block<'a>)>,
-) -> Result<(AddrFamily, Block<'a>)> {
-    let wrong_count = b.err(if channels.is_empty() {
-        "needs an `ipv4` or `ipv6` block (`ipv4;` is enough for the defaults)"
-    } else {
-        "handles one address family; add a second block with another name for the other"
-    });
-    b.finish()?;
-    match <[_; 1]>::try_from(channels) {
-        Ok([channel]) => Ok(channel),
-        Err(_) => Err(wrong_count),
-    }
-}
-
-fn default_table(family: AddrFamily) -> String {
-    match family {
-        AddrFamily::Ipv4 => "master4".to_string(),
-        AddrFamily::Ipv6 => "master6".to_string(),
-    }
 }
 
 fn word_list(a: &mut Args<'_>) -> Result<Vec<String>> {

@@ -30,7 +30,7 @@ ospf core {
         range 10.2.0.0/16 cost 20;       # for other areas, one network instead of many; or `hide`
         interface eth1;
     }
-    ipv4 { export static; }              # or ipv6 in version 3; exported routes become external ones
+    table main4 { send only static; }    # or an IPv6 table in version 3; these routes become external ones
 }
 ```
 
@@ -104,7 +104,7 @@ When a neighbor announces a graceful restart (RFC 3623, RFC 5187), Iris keeps it
 
 ## IPv4 with version 3
 
-**IPv4 with version 3** (RFC 5838): use an `ipv4` block instead of `ipv6`. The neighbors must support that, and find each other through link-local IPv6 addresses. `instance` is then 64 by default, and may go up to 95. Virtual links and SRv6 do not work with this.
+**IPv4 with version 3** (RFC 5838): name an IPv4 table instead of an IPv6 one. The neighbors must support that, and find each other through link-local IPv6 addresses. `instance` is then 64 by default, and may go up to 95. Virtual links and SRv6 do not work with this.
 
 ## See also
 

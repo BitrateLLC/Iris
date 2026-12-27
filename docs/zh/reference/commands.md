@@ -11,7 +11,7 @@
 | 命令 | 显示内容 |
 | :--- | :--- |
 | `irisctl show route` | 所有路由表，`*` 表示该前缀的最优路由 |
-| `… show route -t master6` | 某一张表 |
+| `… show route -t main6` | 某一张表 |
 | `… show route -p 198.51.100.0/24` | 正好是这个前缀的路由 |
 | `… show route --in 10.0.0.0/8` | 这个前缀内部的所有路由 |
 | `… show route --for 198.51.100.7` | 发往这个地址时使用的路由 |
@@ -68,7 +68,7 @@
 在控制台里，选项前面不需要加短横线：
 
 ```text
-show route master4 all
+show route main4 all
 show route 198.51.100.0/24 all
 show route for 198.51.100.7
 show route in 10.0.0.0/8

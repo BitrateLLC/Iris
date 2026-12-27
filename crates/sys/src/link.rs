@@ -89,13 +89,20 @@ pub fn send_labeled(
     let start = data.len();
     data.extend(packet);
     let header = usize::from(packet.first().map_or(0, |b| b & 0x0f)) * 4;
-    if let Some(header) = data.get_mut(start..start + header).filter(|h| h.len() >= 20) {
+    if let Some(header) = data
+        .get_mut(start..start + header)
+        .filter(|h| h.len() >= 20)
+    {
         let sum = crate::internet_checksum(&[&*header]);
         header[10..12].copy_from_slice(&sum.to_be_bytes());
     }
     let table = std::fs::read_to_string("/proc/net/arp")?;
     let mac = parse_arp(&table, device, neighbor);
-    let to = address(ETHERTYPE_MPLS, index, mac.as_ref().map_or(&[][..], |mac| mac));
+    let to = address(
+        ETHERTYPE_MPLS,
+        index,
+        mac.as_ref().map_or(&[][..], |mac| mac),
+    );
     // It is for no protocol, so that it does not receive anything.
     let socket = Socket::new(Domain::PACKET, Type::DGRAM, None::<Protocol>)?;
     socket.send_to(&data, &to).map(drop)

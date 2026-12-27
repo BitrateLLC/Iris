@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use iris_rib::{RoutingTableHandle, TableChangeEvent};
 use iris_types::{Nexthop, RouteDest};
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
 
-use crate::{IMPLICIT_NULL, ProtocolContext, TableRegistry};
+use crate::{IMPLICIT_NULL, MainTables, ProtocolContext, TableRegistry};
 
 /// How long to wait for more changes
 const SETTLE: Duration = Duration::from_millis(100);
@@ -41,12 +41,26 @@ impl Unicast {
     }
 }
 
+type MainWatch = (TableRegistry, watch::Receiver<MainTables>);
+
 pub struct NextHops {
     /// For IPv4 and IPv6
     tables: [Option<Unicast>; 2],
+    /// Set if these are the main tables, which can become others
+    main: Option<MainWatch>,
     known: BTreeMap<IpAddr, Option<Way>>,
     /// When to look at them again, because something has changed
     due: Option<Instant>,
+}
+
+/// Waits for other main tables.
+async fn main_changed(main: &mut Option<MainWatch>) {
+    let Some((_, main)) = main else {
+        return std::future::pending().await;
+    };
+    if main.changed().await.is_err() {
+        std::future::pending().await
+    }
 }
 
 async fn next_change(unicast: &mut Option<Unicast>) {
@@ -65,11 +79,23 @@ impl NextHops {
     }
 
     pub(crate) async fn of_main(registry: &TableRegistry) -> Self {
-        let mut tables = [None, None];
-        for (i, name) in ["master4", "master6"].into_iter().enumerate() {
-            tables[i] = Unicast::open(registry, name).await;
+        let mut next_hops = Self::new([None, None]);
+        next_hops.main = Some((registry.clone(), registry.watch_main()));
+        next_hops.open_main().await;
+        next_hops
+    }
+
+    async fn open_main(&mut self) {
+        let Some((registry, main)) = &mut self.main else {
+            return;
+        };
+        let main = main.borrow_and_update().clone();
+        for (i, name) in [main.ipv4, main.ipv6].into_iter().enumerate() {
+            self.tables[i] = match name {
+                Some(name) => Unicast::open(registry, &name).await,
+                None => None,
+            };
         }
-        Self::new(tables)
     }
 
     /// Looks them up in a table, which only has routes for one IP version.
@@ -82,6 +108,7 @@ impl NextHops {
     fn new(tables: [Option<Unicast>; 2]) -> Self {
         Self {
             tables,
+            main: None,
             known: BTreeMap::new(),
             due: None,
         }
@@ -90,9 +117,10 @@ impl NextHops {
     async fn look_up(&self, router: IpAddr) -> Option<Way> {
         let table = &self.tables[usize::from(router.is_ipv6())].as_ref()?.table;
         let found = table.resolve_tunnel(router).await.ok()?;
-        let RouteDest::Unicast(mut hops) = found.dest else {
+        let RouteDest::Unicast(hops) = found.dest else {
             return None;
         };
+        let mut hops = hops.to_vec();
         let mut is_tunnel = true;
         for hop in &mut hops {
             // They are used in VRFs, where the kernel does not know the links.
@@ -126,6 +154,7 @@ impl NextHops {
             tokio::select! {
                 () = next_change(v4) => {}
                 () = next_change(v6) => {}
+                () = main_changed(&mut self.main) => self.open_main().await,
             }
             // The caller may give up during the pause and come back. The pause must not begin
             // again then, or it never ends for somebody who is busy.
@@ -164,7 +193,8 @@ impl NextHops {
 mod tests {
     use std::sync::Arc;
 
-    use iris_types::AddrFamily;
+    use iris_rib::ChannelConfig;
+    use iris_types::{AddrFamily, RouteAttrs, RouteEntry, RouteSource, RouteSourceId};
 
     use super::*;
 
@@ -189,5 +219,39 @@ mod tests {
             }
         }
         panic!("the change is never seen");
+    }
+
+    #[tokio::test]
+    async fn main_tables_can_become_others() {
+        let tables = TableRegistry::new();
+        let mut channels = Vec::new();
+        for (name, gateway) in [("a", "10.0.0.2"), ("b", "10.0.0.3")] {
+            let table = iris_rib::spawn_routing_table(name, AddrFamily::Ipv4, Arc::default());
+            let channel = table.attach_channel(ChannelConfig::new("s")).await.unwrap();
+            let hop = Nexthop::via_dev(gateway.parse().unwrap(), "eth0");
+            let dest = RouteDest::Unicast(vec![hop].into());
+            let attrs = Arc::new(RouteAttrs::new(200, RouteSource::Static, dest));
+            let (prefix, source) = ("192.0.2.0/24".parse(), RouteSourceId::new("s", 0));
+            let route = RouteEntry::new(prefix.unwrap(), source, attrs);
+            channel.update(route).await.unwrap();
+            channel.sync().await.unwrap();
+            channels.push(channel);
+            tables.insert(name.into(), table).await.unwrap();
+        }
+        assert_eq!(tables.main().ipv4.as_deref(), Some("a"));
+        let mut next_hops = NextHops::of_main(&tables).await;
+        let router = "192.0.2.1".parse().unwrap();
+        let first = next_hops.way(router).await.expect("a way through a");
+        assert_eq!(first.hops[0].gateway, "10.0.0.2".parse().ok());
+        tables.set_main(MainTables {
+            ipv4: Some("b".into()),
+            ipv6: None,
+        });
+        next_hops.changed().await;
+        assert!(next_hops.refresh().await.contains(&router));
+        let second = next_hops.way(router).await.expect("a way through b");
+        assert_eq!(second.hops[0].gateway, "10.0.0.3".parse().ok());
+        tables.remove("b").await;
+        assert_eq!(tables.main(), MainTables::default());
     }
 }

@@ -11,16 +11,16 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use iris_types::{
     AddrFamily, FlowRule, InterfaceInfo, NetAddr, Nexthop, RouteDest, Sid, SidAction,
 };
+use netlink_packet_core::{DefaultNla, NetlinkPayload};
 use netlink_packet_route::address::{AddressAttribute, AddressHeaderFlags};
 use netlink_packet_route::link::{
     InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlags, LinkInfo, MacVlanMode,
 };
 use netlink_packet_route::route::{
-    MplsLabel, RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteLwEnCapType, RouteLwTunnelEncap,
-    RouteMessage, RouteMplsIpTunnel, RouteNextHop, RouteNextHopFlags, RouteProtocol, RouteScope,
-    RouteSeg6IpTunnel, RouteType, RouteVia, Seg6Header, Seg6Mode,
+    MplsLabel, RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteLwEnCapType,
+    RouteLwTunnelEncap, RouteMessage, RouteMplsIpTunnel, RouteNextHop, RouteNextHopFlags,
+    RouteProtocol, RouteScope, RouteSeg6IpTunnel, RouteType, RouteVia, Seg6Header, Seg6Mode,
 };
-use netlink_packet_core::{DefaultNla, NetlinkPayload};
 use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{AsyncSocket, SocketAddr as NetlinkSocketAddr};
@@ -31,13 +31,12 @@ use rtnetlink::constants::{
 use rtnetlink::{Handle, IpVersion, LinkMacVlan, LinkUnspec, new_connection};
 use tracing::{debug, info, warn};
 
-use crate::bridge::{
-    self, BridgeFilter, Ethernet, FdbEntry, LabelPorts, MdbEntry, NeighborEntry,
-};
+use crate::bridge::{self, BridgeFilter, Ethernet, FdbEntry, LabelPorts, MdbEntry, NeighborEntry};
 use crate::rtnl;
 use crate::stand_ins::StandIns;
 use crate::{
-    FlowFilter, KernelBackend, KernelRoute, MARKS, MplsRoute, RTPROT_IRIS, Steering, SysError, VirtualLink,
+    FlowFilter, KernelBackend, KernelRoute, MARKS, MplsRoute, RTPROT_IRIS, Steering, SysError,
+    VirtualLink,
 };
 
 pub struct LinuxNetlinkBackend {
@@ -85,12 +84,7 @@ impl LinuxNetlinkBackend {
     /// Resolves an interface name to its live kernel `ifindex` without stale caching (KRT-9).
     async fn resolve_ifindex(&self, name: &str) -> Result<u32, SysError> {
         let _guard = self.links_lock.lock().await;
-        let mut links = self
-            .links
-            .link()
-            .get()
-            .match_name(name)
-            .execute();
+        let mut links = self.links.link().get().match_name(name).execute();
         if let Some(link) = links
             .try_next()
             .await
@@ -196,7 +190,9 @@ impl LinuxNetlinkBackend {
             );
         }
         for (index, controller) in controllers {
-            let vrf = by_idx.get(&controller).filter(|_| vrfs.contains(&controller));
+            let vrf = by_idx
+                .get(&controller)
+                .filter(|_| vrfs.contains(&controller));
             let name = vrf.map(|v| v.name.clone());
             if let Some(interface) = by_idx.get_mut(&index) {
                 interface.vrf = name;
@@ -344,7 +340,10 @@ impl LinuxNetlinkBackend {
 
     async fn build_virtual_link(&self, link: &VirtualLink) -> Result<(), SysError> {
         let failed = |e: rtnetlink::Error| {
-            SysError::Netlink(format!("cannot create {} on {}: {e}", link.name, link.parent))
+            SysError::Netlink(format!(
+                "cannot create {} on {}: {e}",
+                link.name, link.parent
+            ))
         };
 
         // Otherwise the parent also answers for the virtual addresses, with its own MAC address,
@@ -454,9 +453,7 @@ impl KernelBackend for LinuxNetlinkBackend {
             };
             match res {
                 Ok(v) => return Ok(v),
-                Err(SysError::Netlink(ref msg))
-                    if attempt < 3 && is_transient_netlink_err(msg) =>
-                {
+                Err(SysError::Netlink(ref msg)) if attempt < 3 && is_transient_netlink_err(msg) => {
                     tokio::time::sleep(Duration::from_millis(15 * u64::from(attempt + 1))).await;
                 }
                 Err(e) => return Err(e),
@@ -477,9 +474,7 @@ impl KernelBackend for LinuxNetlinkBackend {
             };
             match res {
                 Ok(v) => return Ok(v),
-                Err(SysError::Netlink(ref msg))
-                    if attempt < 3 && is_transient_netlink_err(msg) =>
-                {
+                Err(SysError::Netlink(ref msg)) if attempt < 3 && is_transient_netlink_err(msg) => {
                     tokio::time::sleep(Duration::from_millis(15 * u64::from(attempt + 1))).await;
                 }
                 Err(e) => return Err(e),
@@ -629,8 +624,17 @@ impl KernelBackend for LinuxNetlinkBackend {
             NeighbourAddress, NeighbourAttribute, NeighbourState,
         };
         let _guard = self.dump_lock.lock().await;
-        let family = if ip.is_ipv4() { AddressFamily::Inet } else { AddressFamily::Inet6 };
-        let mut stream = self.handle.neighbours().get().set_address_family(family).execute();
+        let family = if ip.is_ipv4() {
+            AddressFamily::Inet
+        } else {
+            AddressFamily::Inet6
+        };
+        let mut stream = self
+            .handle
+            .neighbours()
+            .get()
+            .set_address_family(family)
+            .execute();
         let failed = |e: rtnetlink::Error| SysError::Netlink(e.to_string());
         let mut found = None;
         while let Some(msg) = stream.try_next().await.map_err(failed)? {
@@ -698,7 +702,11 @@ impl KernelBackend for LinuxNetlinkBackend {
 
     async fn list_sids(&self) -> Result<Vec<Ipv6Net>, SysError> {
         let _guard = self.dump_lock.lock().await;
-        let mut stream = self.handle.route().get(every_route(AddressFamily::Inet6)).execute();
+        let mut stream = self
+            .handle
+            .route()
+            .get(every_route(AddressFamily::Inet6))
+            .execute();
         let mut sids = Vec::new();
         let failed = |e: rtnetlink::Error| SysError::Netlink(e.to_string());
         while let Some(msg) = stream.try_next().await.map_err(failed)? {
@@ -731,7 +739,8 @@ impl KernelBackend for LinuxNetlinkBackend {
 
     async fn delete_sid(&self, prefix: Ipv6Net) -> Result<(), SysError> {
         let prefix = NetAddr::from(IpNet::from(prefix));
-        self.delete_route(RouteHeader::RT_TABLE_MAIN.into(), prefix, None).await
+        self.delete_route(RouteHeader::RT_TABLE_MAIN.into(), prefix, None)
+            .await
     }
 
     async fn replace_flow_rules(
@@ -767,7 +776,12 @@ impl KernelBackend for LinuxNetlinkBackend {
                 request.execute().await.map_err(failed)?;
             }
             for rule in old {
-                self.handle.rule().del(rule).execute().await.map_err(failed)?;
+                self.handle
+                    .rule()
+                    .del(rule)
+                    .execute()
+                    .await
+                    .map_err(failed)?;
             }
         }
         Ok(())
@@ -783,8 +797,7 @@ impl KernelBackend for LinuxNetlinkBackend {
     }
 
     async fn delete_virtual_link(&self, name: &str) -> Result<(), SysError> {
-        let failed =
-            |e: rtnetlink::Error| SysError::Netlink(format!("cannot delete {name}: {e}"));
+        let failed = |e: rtnetlink::Error| SysError::Netlink(format!("cannot delete {name}: {e}"));
         let found = {
             let _guard = self.links_lock.lock().await;
             let mut links = self.links.link().get().match_name(name).execute();
@@ -981,7 +994,9 @@ fn seg6_local(sid: &Sid) -> Result<Vec<RouteLwTunnelEncap>, SysError> {
     let neighbor = |hop: &Nexthop| match hop.gateway {
         Some(IpAddr::V4(ip)) => Ok((NH4, ip.octets().to_vec())),
         Some(IpAddr::V6(ip)) => Ok((NH6, ip.octets().to_vec())),
-        None => Err(SysError::UnsupportedDest("this segment needs a gateway".into())),
+        None => Err(SysError::UnsupportedDest(
+            "this segment needs a gateway".into(),
+        )),
     };
     let table = |table: &u32| table.to_ne_bytes().to_vec();
     let (number, argument) = match &sid.action {
@@ -1014,9 +1029,15 @@ fn seg6_local(sid: &Sid) -> Result<Vec<RouteLwTunnelEncap>, SysError> {
         None if sid.psp => Some(nested(&[(1, &(1_u32 << 1).to_ne_bytes())])),
         None => None,
     };
-    let all = [Some((ACTION, number.to_ne_bytes().to_vec())), argument, flavors];
+    let all = [
+        Some((ACTION, number.to_ne_bytes().to_vec())),
+        argument,
+        flavors,
+    ];
     let all = all.into_iter().flatten();
-    Ok(all.map(|(k, v)| RouteLwTunnelEncap::Other(DefaultNla::new(k, v))).collect())
+    Ok(all
+        .map(|(k, v)| RouteLwTunnelEncap::Other(DefaultNla::new(k, v)))
+        .collect())
 }
 
 /// A segment routing header with these segments, all still to be visited (RFC 8754 2)
@@ -1116,7 +1137,11 @@ const STEERING_PRIORITY: u32 = 990;
 
 fn steering_rule(steering: &Steering) -> RuleMessage {
     let mut rule = RuleMessage::default();
-    rule.header.family = if steering.v6 { AddressFamily::Inet6 } else { AddressFamily::Inet };
+    rule.header.family = if steering.v6 {
+        AddressFamily::Inet6
+    } else {
+        AddressFamily::Inet
+    };
     rule.header.action = RuleAction::ToTable;
     rule.attributes = vec![
         RuleAttribute::Priority(STEERING_PRIORITY),
@@ -1171,7 +1196,10 @@ fn set_sysctl(family: &str, link: &str, key: &str, value: u8) {
 fn raise_sysctl(link: &str, key: &str, value: u8) {
     let current = std::fs::read_to_string(sysctl_path("ipv4", link, key));
     if current.is_ok_and(|c| c.trim().parse::<u8>().is_ok_and(|c| c < value)) {
-        info!(link, key, value, "changing a kernel setting for virtual addresses");
+        info!(
+            link,
+            key, value, "changing a kernel setting for virtual addresses"
+        );
         set_sysctl("ipv4", link, key, value);
     }
 }
@@ -1244,7 +1272,7 @@ fn parse_route_message(
         RouteType::BlackHole => RouteDest::Blackhole,
         RouteType::Unreachable => RouteDest::Unreachable,
         RouteType::Prohibit => RouteDest::Prohibit,
-        RouteType::Unicast => RouteDest::Unicast(parse_hops(msg, ifnames)),
+        RouteType::Unicast => RouteDest::Unicast(parse_hops(msg, ifnames).into()),
         _ => return None,
     };
 

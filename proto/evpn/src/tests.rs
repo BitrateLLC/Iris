@@ -66,7 +66,7 @@ impl Net {
         let kernel = Arc::new(MemoryKernelBackend::new());
         kernel.change_ethernet(|e| *e = links());
         let d = IrisDaemon::new(HERE.parse().unwrap(), kernel.clone());
-        d.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        d.create_table("main4", AddrFamily::Ipv4).await.unwrap();
         let gateway = VrfGateway {
             vni: 900,
             mac: [2, 7, 7, 7, 7, 7],
@@ -79,7 +79,7 @@ impl Net {
         };
         let mut cfg = EvpnConfig {
             name: "e".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             interfaces: vec!["vx*".into()],
             asn: Some(65001),
             networks: [(100, network)].into(),
@@ -566,9 +566,9 @@ async fn rfc7432_frames_have_labels() {
         labels: vec![200],
         ..Nexthop::default()
     };
-    let table = net.d.tables().get("master4").await.unwrap();
+    let table = net.d.tables().get("main4").await.unwrap();
     let source = iris_types::RouteSourceId::new("test", 0);
-    let dest = iris_types::RouteDest::Unicast(vec![hop]);
+    let dest = iris_types::RouteDest::Unicast(vec![hop].into());
     let attrs = iris_types::RouteAttrs::new(100, iris_types::RouteSource::Static, dest);
     let to = "10.0.0.6/32".parse().unwrap();
     let route = iris_types::RouteEntry::new(to, source, Arc::new(attrs));

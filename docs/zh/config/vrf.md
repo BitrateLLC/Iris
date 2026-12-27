@@ -4,15 +4,15 @@
 
 ```iris
 table blue4 ipv4;
-direct blue-links { vrf blue; ipv4 { table blue4; } }
-kernel blue4-out { vrf blue; kernel-table 10; ipv4 { table blue4; import none; export all; } }   # 编号用 `ip vrf` 查看
+direct blue-links { vrf blue; table blue4; }
+kernel blue4-out { vrf blue; kernel-table 10; table blue4 { receive nothing; send all; } }   # 编号用 `ip vrf` 查看
 bfd blue-bfd { vrf blue; }               # 用于这个 VRF 中写了 `bfd;` 的会话
 bgp blue-peer {
     vrf blue;
     local as 65001;
     neighbor 10.0.0.2 as 65002;
     bfd;
-    ipv4 { table blue4; import all; export all; }
+    table blue4 { receive all; send all; }
 }
 ```
 

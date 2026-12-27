@@ -19,7 +19,7 @@ pub fn attributes_of(route: &RouteEntry) -> Vec<PathAttribute> {
         _ => Vec::new(),
     };
     let mut attributes = vec![PathAttribute::Origin(origin), PathAttribute::AsPath(path)];
-    for (key, value) in known {
+    for (key, value) in known.iter() {
         attributes.push(match (key, value) {
             (ExtAttrKey::BgpLocalPref, ExtAttrValue::U32(v)) => PathAttribute::LocalPref(*v),
             (ExtAttrKey::BgpMed, ExtAttrValue::U32(v)) => PathAttribute::Med(*v),

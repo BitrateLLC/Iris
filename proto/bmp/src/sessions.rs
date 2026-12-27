@@ -201,14 +201,14 @@ mod tests {
         let router_id = Ipv4Addr::new(192, 0, 2, 1);
         let daemon = IrisDaemon::new(router_id, Arc::new(MemoryKernelBackend::new()));
         daemon
-            .create_table("master6", AddrFamily::Ipv6)
+            .create_table("main6", AddrFamily::Ipv6)
             .await
             .unwrap();
         let sessions = daemon.bgp_sessions();
         sessions.report_up(session(5, vec![AddrFamily::Ipv6]));
         let cfg = BmpConfig {
             name: "bmp1".into(),
-            table: "master6".into(),
+            table: "main6".into(),
             collector: listener.local_addr().unwrap(),
             sys_name: "r1".into(),
             local_as: Some(65001),

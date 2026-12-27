@@ -9,16 +9,14 @@ use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_bgp::packet::{
     ATTR_FLAG_OPTIONAL, ATTR_MP_REACH_NLRI, BgpCodecOpts, PathAttribute, UpdateMessage,
     encode_message_opts,
 };
 use iris_bgp::record::{attributes_of, next_hop_of};
+use iris_core::{ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext};
 use iris_rib::{ChannelConfig, PrefixRoutes, RoutingTableHandle};
-use iris_types::{
-    ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteSource, as_path_first_as,
-};
+use iris_types::{ExtAttrKey, ExtAttrValue, NetAddr, ProtoClass, RouteSource, as_path_first_as};
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -112,13 +110,17 @@ impl TableDump {
                     if !self.peer_index.contains_key(NON_BGP_PEER_KEY) {
                         let idx = self.peers.len() as u16;
                         self.peer_index.insert(NON_BGP_PEER_KEY.to_string(), idx);
-                        self.peers.push((IpAddr::V4(Ipv4Addr::UNSPECIFIED), Ipv4Addr::UNSPECIFIED, 0));
+                        self.peers.push((
+                            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                            Ipv4Addr::UNSPECIFIED,
+                            0,
+                        ));
                     }
                     continue;
                 }
-                if !self.peer_index.contains_key(&r.source.proto_name) {
+                if !self.peer_index.contains_key(r.source.proto_name.as_str()) {
                     let idx = self.peers.len() as u16;
-                    self.peer_index.insert(r.source.proto_name.clone(), idx);
+                    self.peer_index.insert(r.source.proto_name.to_string(), idx);
                     let peer_ip = r.attrs.from.unwrap_or(IpAddr::V4(self.collector_id));
                     let peer_bgp_id = match r.attrs.ext_attrs.get(&ExtAttrKey::BgpPeerRouterId) {
                         Some(ExtAttrValue::Ipv4(rid)) => *rid,
@@ -204,7 +206,11 @@ impl TableDump {
                 } else {
                     0
                 };
-                let entries = if path_id == 0 { &mut plain } else { &mut addpath };
+                let entries = if path_id == 0 {
+                    &mut plain
+                } else {
+                    &mut addpath
+                };
                 entries.push((pidx, orig_ts, path_id, raw_attrs));
             }
 
@@ -278,15 +284,16 @@ fn serialize_route_bgp_attrs(route: &iris_types::RouteEntry) -> Option<Vec<u8>> 
 
 /// MRT-2: Expands MRT filename templates (`%Y`, `%m`, `%d`, `%H`, `%M`, `%S`, `%N`, `%%`)
 /// using pure-Rust UTC civil calendar conversion (Howard Hinnant's algorithm, zero external crates).
-pub fn format_mrt_filename(template: &std::path::Path, table_name: &str, now: SystemTime) -> PathBuf {
+pub fn format_mrt_filename(
+    template: &std::path::Path,
+    table_name: &str,
+    now: SystemTime,
+) -> PathBuf {
     let raw = template.to_string_lossy();
     if !raw.contains('%') {
         return template.to_path_buf();
     }
-    let secs = now
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3600;
@@ -362,7 +369,11 @@ impl Drop for Temporary {
 }
 
 /// Writes one file with the whole table.
-async fn dump(cfg: MrtConfig, table: RoutingTableHandle, router_id: Ipv4Addr) -> anyhow::Result<()> {
+async fn dump(
+    cfg: MrtConfig,
+    table: RoutingTableHandle,
+    router_id: Ipv4Addr,
+) -> anyhow::Result<()> {
     let dest = format_mrt_filename(&cfg.filename, &cfg.table, SystemTime::now());
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()
@@ -370,7 +381,10 @@ async fn dump(cfg: MrtConfig, table: RoutingTableHandle, router_id: Ipv4Addr) ->
         let _ = tokio::fs::create_dir_all(parent).await;
     }
     let sibling = |suffix: &str| {
-        let mut name = dest.file_name().unwrap_or("iris.mrt".as_ref()).to_os_string();
+        let mut name = dest
+            .file_name()
+            .unwrap_or("iris.mrt".as_ref())
+            .to_os_string();
         name.push(suffix);
         Temporary(dest.with_file_name(name))
     };
@@ -526,7 +540,7 @@ mod tests {
         // The parts of a dump make up the same file as all at once.
         let parts = routes.chunks(1).map(|part| dump.add_routes(part));
         let records = parts.collect::<Vec<_>>().concat();
-        [dump.peer_table("master4"), records].concat()
+        [dump.peer_table("main4"), records].concat()
     }
 
     #[test]
@@ -535,7 +549,7 @@ mod tests {
         let mut attrs = RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())].into()),
         );
         attrs.ext_attrs.insert(
             ExtAttrKey::BgpAsPath,
@@ -553,7 +567,10 @@ mod tests {
         let bytes = encode(0, &routes);
         // First record is Type 13 (TABLE_DUMP_V2), Subtype 1 (PEER_INDEX_TABLE)
         assert!(bytes.len() > 24);
-        assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), MRT_TYPE_TABLE_DUMP_V2);
+        assert_eq!(
+            u16::from_be_bytes([bytes[4], bytes[5]]),
+            MRT_TYPE_TABLE_DUMP_V2
+        );
         assert_eq!(
             u16::from_be_bytes([bytes[6], bytes[7]]),
             MRT_SUBTYPE_PEER_INDEX_TABLE
@@ -616,7 +633,8 @@ mod tests {
         let IpAddr::V6(v6) = nh else { unreachable!() };
         expected_mp.extend_from_slice(&v6.octets());
         assert!(
-            raw.windows(expected_mp.len()).any(|w| w == expected_mp.as_slice()),
+            raw.windows(expected_mp.len())
+                .any(|w| w == expected_mp.as_slice()),
             "expected RFC 6396 §4.3.4 abbreviated MP_REACH_NLRI in MRT attrs"
         );
     }
@@ -627,12 +645,12 @@ mod tests {
         let ts = UNIX_EPOCH + Duration::from_secs(1_773_578_096);
         let formatted = format_mrt_filename(
             std::path::Path::new("/var/log/mrt/%N-%Y%m%d-%H%M%S.mrt"),
-            "master4",
+            "main4",
             ts,
         );
         assert_eq!(
             formatted,
-            PathBuf::from("/var/log/mrt/master4-20260315-123456.mrt")
+            PathBuf::from("/var/log/mrt/main4-20260315-123456.mrt")
         );
     }
 
@@ -642,7 +660,7 @@ mod tests {
         let mut attrs = RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("192.0.2.1".parse().unwrap())].into()),
         );
         attrs.from = Some("192.0.2.1".parse().unwrap());
         attrs
@@ -661,6 +679,9 @@ mod tests {
         let pit = &bytes[12..12 + pit_len];
         // Last 4 bytes of single-peer PEER_INDEX_TABLE are the 4-byte Peer AS
         let peer_as = u32::from_be_bytes(pit[pit.len() - 4..].try_into().unwrap());
-        assert_eq!(peer_as, 65001, "REV-19: iBGP peer AS in MRT must be local_as, not 0");
+        assert_eq!(
+            peer_as, 65001,
+            "REV-19: iBGP peer AS in MRT must be local_as, not 0"
+        );
     }
 }

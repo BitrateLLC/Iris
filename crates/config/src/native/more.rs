@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use iris_types::csid::{Flavor, Segment};
 use iris_types::{AddrFamily, Esi, Rd, Sid, SidAction, Vrf};
 
-use super::{Args, Block, Builder, Result, sid_structure};
+use super::{Args, Block, Builder, NO_TABLE, Result, sid_structure};
 use crate::more::{
     EvpnElection, EvpnNetwork, EvpnSegment, EvpnSettings, L3vpnSettings, MoreChannelConfig,
     MoreKind, MoreProtoConfig, PolicyBinding, PolicyComputation, PolicyPath, PolicySegments,
@@ -26,11 +26,11 @@ fn targets(args: Vec<Args<'_>>) -> Result<BTreeSet<u64>> {
     Ok(all)
 }
 
-/// What is imported and what exported
+/// The targets of routes that are taken, and those to announce with routes
 fn both_targets(b: &mut Block<'_>) -> Result<(BTreeSet<u64>, BTreeSet<u64>)> {
     let both = targets(b.take_all("target"))?;
-    let mut import = targets(b.take_all("import-target"))?;
-    let mut export = targets(b.take_all("export-target"))?;
+    let mut import = targets(b.take_all("receive-target"))?;
+    let mut export = targets(b.take_all("send-target"))?;
     import.extend(&both);
     export.extend(&both);
     Ok((import, export))
@@ -269,10 +269,10 @@ impl Builder {
         let disabled = b.flag("disabled", false)?;
         let mut channels = Vec::new();
         let mut settings = Vec::new();
-        for (family, block) in b.channels()? {
-            settings.push((family, block));
+        for (table, block) in self.channels(&mut b)? {
+            settings.push((table, block));
         }
-        let families: Vec<AddrFamily> = settings.iter().map(|(f, _)| *f).collect();
+        let families: Vec<AddrFamily> = settings.iter().map(|(t, _)| t.family).collect();
         let kind = match kind {
             "l3vpn" => MoreKind::L3vpn(self.l3vpn(&mut b, &families)?),
             "evpn" => MoreKind::Evpn(evpn(&mut b)?),
@@ -301,7 +301,7 @@ impl Builder {
             return Err(b.err("only deals with IPv4"));
         }
         if families.is_empty() && kind.has_channels() {
-            return Err(b.err("needs an `ipv4` or `ipv6` block"));
+            return Err(b.err(NO_TABLE));
         }
         if !families.is_empty() && !kind.has_channels() {
             return Err(b.err("does not exchange routes with a table"));
@@ -323,17 +323,17 @@ impl Builder {
         if is_global && vrf.is_some() {
             return Err(b.err("cannot be in a VRF"));
         }
-        for (family, mut block) in settings {
-            let common = self.channel(&mut block, family)?;
-            let export_filter = self.policy(&mut block, "export")?;
+        for (table, mut block) in settings {
+            let common = self.channel(&mut block, &table)?;
+            let export_filter = self.policy(&mut block, "send")?;
             let is_filtered =
                 common.preference.is_some() || common.import.is_some() || export_filter.is_some();
             if matches!(kind, MoreKind::Pim(_)) && is_filtered {
-                return Err(block.err("only `table` can be set here, as PIM has no routes"));
+                return Err(block.err("has no options, as PIM has no routes"));
             }
             channels.push(MoreChannelConfig {
-                family,
-                table: common.table,
+                family: table.family,
+                table: table.name,
                 preference: common.preference.unwrap_or(kind.default_preference()),
                 import_filter: common.import,
                 export_filter,

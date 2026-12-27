@@ -30,7 +30,7 @@ ospf core {
         range 10.2.0.0/16 cost 20;       # 对其他区域合并成一条通告；也可写 `hide`
         interface eth1;
     }
-    ipv4 { export static; }              # version 3 也可以用 ipv6；导出的路由成为外部路由
+    table main4 { send only static; }    # version 3 用 IPv6 表；这些路由成为外部路由
 }
 ```
 
@@ -104,7 +104,7 @@ Version 3 只能用 HMAC 类型（RFC 7166）。version 2 可以在 HMAC 密码�
 
 ## 用 version 3 承载 IPv4
 
-**用 version 3 承载 IPv4**（RFC 5838）：把 `ipv6` 块换成 `ipv4` 即可。邻居也要支持该功能，邻居之间仍通过 IPv6 链路本地地址互相发现。这时 `instance` 默认为 64，最大 95。虚链路和 SRv6 不能与它一起使用。
+**用 version 3 承载 IPv4**（RFC 5838）：把 IPv6 表换成 IPv4 表即可。邻居也要支持该功能，邻居之间仍通过 IPv6 链路本地地址互相发现。这时 `instance` 默认为 64，最大 95。虚链路和 SRv6 不能与它一起使用。
 
 ## 另见
 

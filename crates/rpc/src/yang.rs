@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
 
-use iris_core::{BfdSessionSnapshot, IrisDaemon, ProtoStatus, date_and_time};
+use iris_core::{BfdSessionSnapshot, IrisDaemon, MainTables, ProtoStatus, date_and_time};
 use iris_rib::PrefixRoutes;
 use iris_types::{
     AddrFamily, InterfaceInfo, NetAddr, Nexthop, ProtoClass, RouteDest, RouteEntry, RouteSource,
@@ -44,6 +44,7 @@ pub(crate) async fn state(
         protocols.push(protocol(&status, details));
     }
     let (router_id, started) = (daemon.router_id(), daemon.started_at());
+    let main = daemon.tables().main();
     let render = move || {
         render(
             router_id,
@@ -52,6 +53,7 @@ pub(crate) async fn state(
             protocols,
             &families,
             &routes,
+            &main,
         )
     };
     // This takes a while for a large table.
@@ -152,8 +154,14 @@ fn bfd(sessions: &[BfdSessionSnapshot], interfaces: &[InterfaceInfo]) -> Value {
 fn bfd_settings(session: &BfdSessionSnapshot, out: &mut Map<String, Value>) {
     out.insert("local-multiplier".into(), session.multiplier.into());
     let interval = |ms: u32| Value::from(ms.saturating_mul(1000));
-    out.insert("desired-min-tx-interval".into(), interval(session.min_tx_ms));
-    out.insert("required-min-rx-interval".into(), interval(session.min_rx_ms));
+    out.insert(
+        "desired-min-tx-interval".into(),
+        interval(session.min_tx_ms),
+    );
+    out.insert(
+        "required-min-rx-interval".into(),
+        interval(session.min_rx_ms),
+    );
 }
 
 fn bfd_session(session: &BfdSessionSnapshot) -> Map<String, Value> {
@@ -263,6 +271,7 @@ fn render(
     protocols: Vec<Value>,
     families: &BTreeMap<String, AddrFamily>,
     routes: &BTreeMap<String, Vec<PrefixRoutes>>,
+    main: &MainTables,
 ) -> Value {
     let names: Vec<&str> = interfaces.iter().map(|i| i.name.as_str()).collect();
     let ribs = routes.iter().map(|(table, prefixes)| {
@@ -278,7 +287,7 @@ fn render(
         json!({
             "name": table,
             "address-family": family,
-            "default-rib": matches!(table.as_str(), "master4" | "master6"),
+            "default-rib": main.has(table),
             "routes": { "route": routes.collect::<Vec<_>>() },
         })
     });
@@ -414,10 +423,13 @@ mod tests {
         let attrs = RouteAttrs::new(
             100,
             RouteSource::Bgp,
-            RouteDest::Unicast(vec![Nexthop {
-                segments: vec!["fc00::1".parse().unwrap()],
-                ..Nexthop::via_dev("fe80::1".parse().unwrap(), "eth0")
-            }]),
+            RouteDest::Unicast(
+                vec![Nexthop {
+                    segments: vec!["fc00::1".parse().unwrap()],
+                    ..Nexthop::via_dev("fe80::1".parse().unwrap(), "eth0")
+                }]
+                .into(),
+            ),
         );
         let mut entry = RouteEntry::new(
             "10.0.0.0/8".parse().unwrap(),

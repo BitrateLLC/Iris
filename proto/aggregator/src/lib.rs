@@ -141,7 +141,8 @@ impl AggregatorProtocol {
 
             if matching.len() >= rule.min_contributors.max(1) {
                 let pref = rule.preference.unwrap_or(self.cfg.default_preference);
-                let mut attrs = RouteAttrs::new(pref, RouteSource::Aggregated, RouteDest::Blackhole);
+                let mut attrs =
+                    RouteAttrs::new(pref, RouteSource::Aggregated, RouteDest::Blackhole);
 
                 if rule.summary_only {
                     for (pfx, _) in &matching {
@@ -206,10 +207,9 @@ impl AggregatorProtocol {
                     any_atomic_aggregate = true;
                 }
                 if any_atomic_aggregate || rule.summary_only {
-                    attrs.ext_attrs.insert(
-                        ExtAttrKey::BgpAtomicAggregate,
-                        ExtAttrValue::Bool(true),
-                    );
+                    attrs
+                        .ext_attrs
+                        .insert(ExtAttrKey::BgpAtomicAggregate, ExtAttrValue::Bool(true));
                 }
                 // RFC 4271 §5.1.7: attach AGGREGATOR only when a valid non-zero local ASN is configured
                 if let Some(asn) = self.cfg.local_as.filter(|&a| a != 0) {
@@ -220,7 +220,7 @@ impl AggregatorProtocol {
                 }
 
                 let shared = ctx.interner.intern(attrs);
-                let entry = RouteEntry::new(rule.summary_prefix, source_id.clone(), shared);
+                let entry = RouteEntry::new(rule.summary_prefix, source_id, shared);
                 let needs_update = match active_summaries.get(&rule.summary_prefix) {
                     Some(prev) => prev.attrs != entry.attrs,
                     None => true,
@@ -236,9 +236,7 @@ impl AggregatorProtocol {
                     );
                 }
             } else if active_summaries.remove(&rule.summary_prefix).is_some() {
-                ctx.channel
-                    .withdraw(rule.summary_prefix, source_id.clone())
-                    .await?;
+                ctx.channel.withdraw(rule.summary_prefix, source_id).await?;
                 debug!(
                     protocol = %self.cfg.name,
                     summary = %rule.summary_prefix,
@@ -436,14 +434,14 @@ mod tests {
             Arc::new(MemoryKernelBackend::new()),
         );
         let table = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
 
         let summary = NetAddr::from_str("10.10.0.0/16").unwrap();
         let agg = AggregatorProtocol::new(AggregatorConfig {
             name: "agg4".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             default_preference: 190,
             local_as: Some(65000),
             summaries: vec![AggregateRule {
@@ -505,7 +503,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         let agg_routes = table.query_routes(Some(summary)).await.unwrap();
         assert_eq!(agg_routes.len(), 1);
-        assert_eq!(agg_routes[0].routes[0].attrs.source, RouteSource::Aggregated);
+        assert_eq!(
+            agg_routes[0].routes[0].attrs.source,
+            RouteSource::Aggregated
+        );
         // Preserves common leading AS_SEQUENCE [65001] and unions remainder into AS_SET [65010, 65020]
         assert_eq!(
             agg_routes[0].routes[0]
@@ -534,8 +535,12 @@ mod tests {
         );
 
         // Withdraw both contributors -> summary automatically withdrawn
-        ch.withdraw(c1, RouteSourceId::new("bgp1", 0)).await.unwrap();
-        ch.withdraw(c2, RouteSourceId::new("bgp1", 0)).await.unwrap();
+        ch.withdraw(c1, RouteSourceId::new("bgp1", 0))
+            .await
+            .unwrap();
+        ch.withdraw(c2, RouteSourceId::new("bgp1", 0))
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(table.query_routes(Some(summary)).await.unwrap().is_empty());
 

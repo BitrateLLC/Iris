@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use iris_types::{ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, RouteDest, RouteEntry, RouteSource};
+use iris_types::{
+    ExtAttrKey, ExtAttrValue, NetAddr, Nexthop, RouteAttrs, RouteDest, RouteEntry, RouteSource,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::table::Tunnels;
@@ -144,7 +146,7 @@ impl HostCache {
         self.resolve_with(
             target,
             trie,
-            |list| list.first().filter(|r| r.is_valid()),
+            |list| list.first().filter(|r| r.is_valid()).map(|r| &*r.attrs),
             &Tunnels::default(),
         )
     }
@@ -158,7 +160,7 @@ impl HostCache {
         tunnels: &Tunnels,
     ) -> HostEntry
     where
-        E: Fn(&T) -> Option<&RouteEntry>,
+        E: Fn(&T) -> Option<&RouteAttrs>,
     {
         if let Some(cached) = self.entries.get(&target) {
             return cached.clone();
@@ -180,7 +182,7 @@ pub(crate) fn resolve_tunnel<T, E>(
     tunnels: &Tunnels,
 ) -> HostEntry
 where
-    E: Fn(&T) -> Option<&RouteEntry>,
+    E: Fn(&T) -> Option<&RouteAttrs>,
 {
     resolve_recursive_generic(target, trie, &extract_best, tunnels, true)
 }
@@ -193,7 +195,7 @@ fn resolve_recursive_generic<T, E>(
     with_labeled: bool,
 ) -> HostEntry
 where
-    E: Fn(&T) -> Option<&RouteEntry>,
+    E: Fn(&T) -> Option<&RouteAttrs>,
 {
     let mut visited_ips = Vec::new();
     let mut resolving_prefixes = Vec::new();
@@ -221,7 +223,7 @@ where
     );
 
     let dest = if !out_nhs.is_empty() {
-        RouteDest::Unicast(out_nhs)
+        RouteDest::Unicast(out_nhs.into())
     } else if let Some(sd) = special_dest {
         sd
     } else {
@@ -257,7 +259,7 @@ fn resolve_branch<T, E>(
     best_metric: &mut Option<u32>,
     special_dest: &mut Option<RouteDest>,
 ) where
-    E: Fn(&T) -> Option<&RouteEntry>,
+    E: Fn(&T) -> Option<&RouteAttrs>,
 {
     if !all_visited_ips.contains(&cur_ip) {
         all_visited_ips.push(cur_ip);
@@ -287,38 +289,37 @@ fn resolve_branch<T, E>(
     // - DO allow resolving a multihop BGP next-hop through a non-recursive direct eBGP route
     //   (e.g. eBGP learning remote loopback /32, then running multihop BGP over it — REV-4)!
     // - Always reject our own local interface address (`Direct` with `from == Some(cur_ip)`).
-    if best.attrs.source == RouteSource::Bgp {
+    if best.source == RouteSource::Bgp {
         let is_direct_ebgp = depth == 0
-            && best.attrs.igp_metric.is_none()
+            && best.igp_metric.is_none()
             && matches!(
-                best.attrs.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
+                best.ext_attrs.get(&ExtAttrKey::BgpIsEbgp),
                 Some(ExtAttrValue::Bool(true))
             );
-        let is_labeled = depth == 0
-            && with_labeled
-            && best.attrs.ext_attrs.contains_key(&ExtAttrKey::BgpLabel);
+        let is_labeled =
+            depth == 0 && with_labeled && best.ext_attrs.contains_key(&ExtAttrKey::BgpLabel);
         if !is_direct_ebgp && !is_labeled {
             path_visited.remove(&cur_ip);
             return;
         }
     }
-    if best.attrs.source == RouteSource::Direct && best.attrs.from == Some(cur_ip) {
+    if best.source == RouteSource::Direct && best.from == Some(cur_ip) {
         path_visited.remove(&cur_ip);
         return;
     }
 
-    let next_metric = acc_metric.saturating_add(best.attrs.igp_metric.unwrap_or(0));
+    let next_metric = acc_metric.saturating_add(best.igp_metric.unwrap_or(0));
 
-    match &best.attrs.dest {
+    match &best.dest {
         RouteDest::Blackhole | RouteDest::Unreachable | RouteDest::Prohibit => {
             if special_dest.is_none() {
-                *special_dest = Some(best.attrs.dest.clone());
+                *special_dest = Some(best.dest.clone());
             }
         }
         RouteDest::Unicast(nhs) => {
             for nh in nhs {
                 let mut nh = nh.clone();
-                if best.attrs.source != RouteSource::Bgp {
+                if best.source != RouteSource::Bgp {
                     if with_labeled && tunnels.ends_at(&matched_prefix, &nh) {
                         nh.labels = vec![NO_LABEL];
                     } else {
@@ -327,7 +328,7 @@ fn resolve_branch<T, E>(
                 }
                 nh.labels.extend(acc_labels);
                 // Case 1: Directly attached interface route (Direct or device-only route)
-                if best.attrs.source == RouteSource::Direct
+                if best.source == RouteSource::Direct
                     || (nh.gateway.is_none() && nh.interface.is_some())
                 {
                     let resolved_nh = Nexthop {
@@ -372,11 +373,9 @@ fn resolve_branch<T, E>(
                     // Other protocols, and direct eBGP, only have gateways that are on a link.
                     // Without `protocol direct` that link's subnet is not in the table, which
                     // knows no route to the gateway then, or just this one (a default route).
-                    let on_link = match best.attrs.source {
+                    let on_link = match best.source {
                         // Those of the others are resolved already.
-                        RouteSource::Bgp => {
-                            best.attrs.igp_metric.is_none() || nh.interface.is_some()
-                        }
+                        RouteSource::Bgp => best.igp_metric.is_none() || nh.interface.is_some(),
                         _ => true,
                     };
                     if out_nhs.len() == before_len
@@ -439,7 +438,7 @@ mod tests {
                 Arc::new(RouteAttrs::new(
                     240,
                     RouteSource::Direct,
-                    RouteDest::Unicast(vec![Nexthop::dev("eth0")]),
+                    RouteDest::Unicast(vec![Nexthop::dev("eth0")].into()),
                 )),
             )],
         );
@@ -451,7 +450,7 @@ mod tests {
                 Arc::new(RouteAttrs::new(
                     240,
                     RouteSource::Direct,
-                    RouteDest::Unicast(vec![Nexthop::dev("eth1")]),
+                    RouteDest::Unicast(vec![Nexthop::dev("eth1")].into()),
                 )),
             )],
         );
@@ -460,10 +459,13 @@ mod tests {
         let mut igp_attrs = RouteAttrs::new(
             150,
             RouteSource::Ospf,
-            RouteDest::Unicast(vec![
-                Nexthop::via("10.0.1.2".parse().unwrap()),
-                Nexthop::via("10.0.2.2".parse().unwrap()),
-            ]),
+            RouteDest::Unicast(
+                vec![
+                    Nexthop::via("10.0.1.2".parse().unwrap()),
+                    Nexthop::via("10.0.2.2".parse().unwrap()),
+                ]
+                .into(),
+            ),
         );
         igp_attrs.igp_metric = Some(20);
         trie.insert(
@@ -476,18 +478,19 @@ mod tests {
         );
 
         let mut cache = HostCache::new();
-        let entry = cache.resolve(
-            "10.255.0.2".parse().unwrap(),
-            &trie,
-            |r| r.attrs.source == RouteSource::Direct,
-        );
+        let entry = cache.resolve("10.255.0.2".parse().unwrap(), &trie, |r| {
+            r.attrs.source == RouteSource::Direct
+        });
         assert_eq!(entry.igp_metric, Some(20));
         assert_eq!(
             entry.dest,
-            RouteDest::Unicast(vec![
-                Nexthop::via_dev("10.0.1.2".parse().unwrap(), "eth0"),
-                Nexthop::via_dev("10.0.2.2".parse().unwrap(), "eth1"),
-            ])
+            RouteDest::Unicast(
+                vec![
+                    Nexthop::via_dev("10.0.1.2".parse().unwrap(), "eth0"),
+                    Nexthop::via_dev("10.0.2.2".parse().unwrap(), "eth1"),
+                ]
+                .into()
+            )
         );
         assert_eq!(cache.len(), 1);
 
@@ -503,12 +506,12 @@ mod tests {
         let a_attrs = Arc::new(RouteAttrs::new(
             200,
             RouteSource::Static,
-            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("10.0.0.2".parse().unwrap())].into()),
         ));
         let b_attrs = Arc::new(RouteAttrs::new(
             200,
             RouteSource::Static,
-            RouteDest::Unicast(vec![Nexthop::via("10.0.0.1".parse().unwrap())]),
+            RouteDest::Unicast(vec![Nexthop::via("10.0.0.1".parse().unwrap())].into()),
         ));
         trie.insert(
             NetAddr::from_str("10.0.0.1/32").unwrap(),

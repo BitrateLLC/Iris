@@ -155,7 +155,12 @@ fn add_ao(sock: &impl AsRawFd, peers: NetAddr, key: &TcpAoKey, first: bool) -> i
         algorithm,
         ifindex: 0,
         set: if first {
-            (if cfg!(target_endian = "big") { 3_u32 << 30 } else { 3 }).to_ne_bytes()
+            (if cfg!(target_endian = "big") {
+                3_u32 << 30
+            } else {
+                3
+            })
+            .to_ne_bytes()
         } else {
             [0; 4]
         },
@@ -179,8 +184,9 @@ pub fn protect(
     auth: &TcpAuth,
     connecting: bool,
 ) -> io::Result<()> {
-    let explain =
-        |what: &str, err: io::Error| io::Error::new(err.kind(), format!("cannot set {what}: {err}"));
+    let explain = |what: &str, err: io::Error| {
+        io::Error::new(err.kind(), format!("cannot set {what}: {err}"))
+    };
     match auth {
         TcpAuth::None => Ok(()),
         TcpAuth::Md5(key) => {

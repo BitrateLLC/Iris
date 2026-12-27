@@ -13,7 +13,7 @@ rip lan {
         authentication hmac-sha256 key 1 "secret";   # RFC 4822；IPv6 不支持
     }
     interface lo { passive; }            # 只通告它的网络
-    ipv4 { export static; }              # 或 ipv6
+    table main4 { send only static; }    # 或 IPv6 表
 }
 ```
 

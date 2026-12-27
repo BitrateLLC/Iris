@@ -15,22 +15,22 @@ pub mod netlink;
 mod nft;
 #[cfg(target_os = "linux")]
 pub mod raw;
+mod receive;
 #[cfg(target_os = "linux")]
 mod rtnl;
 #[cfg(target_os = "linux")]
-pub mod tcp;
-mod receive;
-#[cfg(target_os = "linux")]
 mod stand_ins;
+#[cfg(target_os = "linux")]
+pub mod tcp;
 pub mod tcp_auth;
 #[cfg(target_os = "linux")]
 pub mod tunnel;
 #[cfg(target_os = "linux")]
 pub mod udp;
 
+pub use receive::{ReceivedV6, receive_v6, report_interface_v6};
 #[cfg(target_os = "linux")]
 pub use socket2::SockFilter;
-pub use receive::{ReceivedV6, receive_v6, report_interface_v6};
 
 use std::net::IpAddr;
 

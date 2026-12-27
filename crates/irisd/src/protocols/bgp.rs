@@ -105,6 +105,7 @@ pub async fn build(
         secondary_family,
         secondary_local_addr: b.secondary_local_addr,
         secondary_igp_table: b.secondary_igp_table.clone(),
+        other_table: b.other_table.clone(),
         secondary_preference: b.secondary_preference,
         secondary_next_hop_self: b.secondary_next_hop_self,
         secondary_next_hop_keep: b.secondary_next_hop_keep,

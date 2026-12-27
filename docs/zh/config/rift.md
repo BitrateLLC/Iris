@@ -8,13 +8,13 @@ rift fabric {
     interface lo { passive; }
     authentication hmac-sha256 key 1 "secret";        # 用于邻居之间
     origin-authentication hmac-sha256 key 1 "secret"; # 用于确认网络信息的发布者
-    ipv4 { export static; }
-    ipv6;
+    table main4 { send only static; }
+    table main6;
 }
 ```
 
 - 只有顶层节点需要写 `level top-of-fabric;`，其他节点自动得出自己的层级。`level leaf;` 让节点固定在底层，`level leaf-to-leaf;` 还会使用底层节点之间的链路，写 0 到 24 的数字则直接指定层级。
-- 按照标准的要求，顶层节点会丢弃发往未知目的地的报文：它们有一条 `unreachable` 默认路由。**如果顶层还有通往外部的出口，请在那里写 `discard-default off;` 并导出一条默认路由。**
+- 按照标准的要求，顶层节点会丢弃发往未知目的地的报文：它们有一条 `unreachable` 默认路由。**如果顶层还有通往外部的出口，请在那里写 `discard-default off;` 并发送一条默认路由。**
 - 向上的流量按 `bandwidth` 分配。`interface` 块里的 `metric` 可以降低某条链路的优先程度。
 - `overload;` 表示不转发其他节点之间的流量。`flood-reduction off;`、`holding-time`、`lifetime`、`pod`、`hostname` 和 `system-id 0000.0000.0a00.0001;` 一般不需要写。
 - 过滤器可以读写 `rift_metric` 和 `rift_tag`。使用 914 和 915 端口。BFD 要求链路上有 IPv4 地址；链路上没有 IPv4 地址时，IPv4 路由使用 IPv6 下一跳。

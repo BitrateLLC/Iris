@@ -324,9 +324,8 @@ fn bind((vrf, addr): &Bound, others: &Listeners) -> io::Result<TcpListener> {
     // for the moment, so that no other server gets our connections by accident. Other users
     // never can, but some kernels remember the agreement for processes of the same user.
     let shared: Vec<_> = if addr.ip().is_unspecified() {
-        let same = |(v, a): &Bound| {
-            v == vrf && a.port() == addr.port() && a.is_ipv4() == addr.is_ipv4()
-        };
+        let same =
+            |(v, a): &Bound| v == vrf && a.port() == addr.port() && a.is_ipv4() == addr.is_ipv4();
         others.iter().filter(|(bound, _)| same(bound)).collect()
     } else {
         Vec::new()

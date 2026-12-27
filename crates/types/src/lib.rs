@@ -1,6 +1,5 @@
 //! Core routing primitives shared across all Iris crates.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
@@ -8,27 +7,47 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 mod advertisement;
+mod aspa;
+mod bare_route;
 mod communities;
 pub mod csid;
-pub mod te;
+mod ext_attrs;
+mod few;
 mod flow;
+mod hash;
+mod hops;
+mod name;
+mod numbered;
+mod one_or_more;
 mod overlay;
+mod prefix_map;
 mod roa;
 mod router_keys;
-mod aspa;
+pub mod te;
+mod tight_map;
 
 pub use advertisement::{
     AdvertisedPrefix, AdvertisedRoute, AdvertisementConfig, RouterPreference, is_domain_name,
 };
-pub use communities::{
-    ExtCommunity, ExtCommunityPattern, Ipv6ExtCommunity, as_color, as_link_bandwidth, color_community,
-    link_bandwidth_community,
-};
-pub use flow::{FlowActions, FlowField, FlowPart, FlowPrefix, FlowRule, FlowTest};
-pub use overlay::{Esi, Mac, OverlayFamily, OverlayInfo, OverlayKey, Rd, Stream};
 pub use aspa::{AspaRecord, Direction};
+pub use bare_route::{BareRoute, Moment};
+pub use communities::{
+    ExtCommunity, ExtCommunityPattern, Ipv6ExtCommunity, as_color, as_link_bandwidth,
+    color_community, link_bandwidth_community,
+};
+pub use ext_attrs::{CommonAttrs, ExtAttrs};
+pub use few::Few;
+pub use flow::{FlowActions, FlowField, FlowPart, FlowPrefix, FlowRule, FlowTest};
+pub use hash::{FastMap, FastSet, FastState, Mixed, Mixer, shrink_sparse};
+pub use hops::Hops;
+pub use name::ProtoName;
+pub use numbered::Numbered;
+pub use one_or_more::OneOrMore;
+pub use overlay::{Esi, Mac, OverlayFamily, OverlayInfo, OverlayKey, Rd, Stream};
+pub use prefix_map::PrefixMap;
 pub use roa::{RoaRecord, RoaStatus, RoaTable};
 pub use router_keys::{RouterKeyRecord, RouterKeys};
+pub use tight_map::TightMap;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
@@ -289,14 +308,14 @@ impl fmt::Display for RouteSource {
 
 /// Unique identifier for the origin of a route within a table.
 /// At most one route entry exists per `(NetAddr, RouteSourceId)` pair in a routing table.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RouteSourceId {
-    pub proto_name: String,
+    pub proto_name: ProtoName,
     pub path_id: u64,
 }
 
 impl RouteSourceId {
-    pub fn new(proto_name: impl Into<String>, path_id: u64) -> Self {
+    pub fn new(proto_name: impl Into<ProtoName>, path_id: u64) -> Self {
         Self {
             proto_name: proto_name.into(),
             path_id,
@@ -383,7 +402,11 @@ impl fmt::Display for Nexthop {
         }
         if !self.segments.is_empty() {
             let segments: Vec<_> = self.segments.iter().map(Ipv6Addr::to_string).collect();
-            let kind = if self.inserted { "inserted" } else { "segments" };
+            let kind = if self.inserted {
+                "inserted"
+            } else {
+                "segments"
+            };
             write!(f, " {kind} {}", segments.join(","))?;
         }
         Ok(())
@@ -480,7 +503,9 @@ impl Sid {
     /// The addresses that belong to it
     pub fn prefix(&self) -> Ipv6Net {
         let len = self.next.map_or(128, |s| 128 - s.argument);
-        Ipv6Net::new(self.address, len).expect("not longer than an address").trunc()
+        Ipv6Net::new(self.address, len)
+            .expect("not longer than an address")
+            .trunc()
     }
 }
 
@@ -583,7 +608,7 @@ pub fn interface_matches(pattern: &str, name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RouteDest {
-    Unicast(Vec<Nexthop>),
+    Unicast(Hops),
     Blackhole,
     Unreachable,
     Prohibit,
@@ -616,19 +641,17 @@ pub enum AsPathSegment {
 impl AsPathSegment {
     pub fn asns(&self) -> &[u32] {
         match self {
-            Self::AsSet(v)
-            | Self::AsSequence(v)
-            | Self::ConfedSequence(v)
-            | Self::ConfedSet(v) => v,
+            Self::AsSet(v) | Self::AsSequence(v) | Self::ConfedSequence(v) | Self::ConfedSet(v) => {
+                v
+            }
         }
     }
 
     pub fn asns_mut(&mut self) -> &mut Vec<u32> {
         match self {
-            Self::AsSet(v)
-            | Self::AsSequence(v)
-            | Self::ConfedSequence(v)
-            | Self::ConfedSet(v) => v,
+            Self::AsSet(v) | Self::AsSequence(v) | Self::ConfedSequence(v) | Self::ConfedSet(v) => {
+                v
+            }
         }
     }
 
@@ -695,7 +718,7 @@ pub fn as_path_prepend_confed(segs: &mut Vec<AsPathSegment>, member_as: u32) {
 }
 
 /// Extended protocol-specific attribute key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ExtAttrKey {
     BgpLocalPref,
     BgpMed,
@@ -760,7 +783,6 @@ pub enum ExtAttrKey {
     RiftTag,
     KernelMetric,
     PipeTrace,
-    Custom(String),
 }
 
 /// Extended attribute value.
@@ -852,7 +874,10 @@ pub fn format_ext_community(ec: u64) -> String {
             let val = (ec & 0xFFFF) as u16;
             format!("({kind}, {asn}, {val})")
         }
-        _ => format!("(unknown, 0x{type_hi:02x}{type_lo:02x}, 0x{:012x})", ec & 0xFFFF_FFFF_FFFF),
+        _ => format!(
+            "(unknown, 0x{type_hi:02x}{type_lo:02x}, 0x{:012x})",
+            ec & 0xFFFF_FFFF_FFFF
+        ),
     }
 }
 
@@ -1041,8 +1066,11 @@ pub struct RouteAttrs {
     pub dest: RouteDest,
     pub igp_metric: Option<u32>,
     pub from: Option<IpAddr>,
-    pub ext_attrs: BTreeMap<ExtAttrKey, ExtAttrValue>,
+    pub ext_attrs: ExtAttrs,
 }
+
+// There are many of them. The allocator rounds up what they take together with the counters.
+const _: () = assert!(size_of::<RouteAttrs>() == 88);
 
 impl RouteAttrs {
     pub fn new(preference: u16, source: RouteSource, dest: RouteDest) -> Self {
@@ -1052,7 +1080,7 @@ impl RouteAttrs {
             dest,
             igp_metric: None,
             from: None,
-            ext_attrs: BTreeMap::new(),
+            ext_attrs: ExtAttrs::new(),
         }
     }
 
@@ -1246,8 +1274,10 @@ mod tests {
         let ro_as4 = encode_ext_comm_as4(0x03, 4_200_000_001, 42);
         assert_eq!(format_ext_community(ro_as4), "(ro, 4200000001, 42)");
         let color = color_community(1, 100);
-        assert_eq!((color, as_color(color)), (0x030b_4000_0000_0064, Some((1, 100))));
+        assert_eq!(
+            (color, as_color(color)),
+            (0x030b_4000_0000_0064, Some((1, 100)))
+        );
         assert_eq!(format_ext_community(color), "(color, 1, 100)");
     }
 }
-

@@ -82,7 +82,10 @@ impl MemoryKernelBackend {
     }
 
     pub fn steering(&self) -> Vec<Steering> {
-        self.steering.lock().expect("memory backend lock poisoned").clone()
+        self.steering
+            .lock()
+            .expect("memory backend lock poisoned")
+            .clone()
     }
 
     /// Changes who is where, like packets that come in.
@@ -96,11 +99,17 @@ impl MemoryKernelBackend {
 
     /// The frames that were sent, with their interfaces
     pub fn frames(&self) -> Vec<(u32, Vec<u8>)> {
-        self.frames.lock().expect("memory backend lock poisoned").clone()
+        self.frames
+            .lock()
+            .expect("memory backend lock poisoned")
+            .clone()
     }
 
     pub fn bridge_filter(&self) -> BridgeFilter {
-        self.filter.lock().expect("memory backend lock poisoned").clone()
+        self.filter
+            .lock()
+            .expect("memory backend lock poisoned")
+            .clone()
     }
 
     pub fn label_ports(&self) -> LabelPorts {
@@ -142,8 +151,7 @@ impl KernelBackend for MemoryKernelBackend {
             let is_for_all = entry.mac == FdbEntry::EVERYBODY;
             e.fdb.retain(|old| {
                 let is_there = old.vlan == entry.vlan || entry.vlan == FdbEntry::NOT_IN_BRIDGE;
-                !(old.mac == entry.mac && is_there)
-                    || is_for_all && old.remote != entry.remote
+                !(old.mac == entry.mac && is_there) || is_for_all && old.remote != entry.remote
             });
             e.fdb.extend(is_there.then(|| FdbEntry {
                 kind: EntryKind::Foreign,
@@ -155,7 +163,8 @@ impl KernelBackend for MemoryKernelBackend {
 
     async fn set_neighbor(&self, entry: &NeighborEntry, is_there: bool) -> Result<(), SysError> {
         self.change_ethernet(|e| {
-            e.neighbors.retain(|old| (old.link, old.ip) != (entry.link, entry.ip));
+            e.neighbors
+                .retain(|old| (old.link, old.ip) != (entry.link, entry.ip));
             e.neighbors.extend(is_there.then(|| entry.clone()));
         });
         Ok(())
@@ -173,7 +182,10 @@ impl KernelBackend for MemoryKernelBackend {
     }
 
     async fn set_router_port(&self, port: u32, gets_all: Option<bool>) -> Result<(), SysError> {
-        let mut ports = self.router_ports.lock().expect("memory backend lock poisoned");
+        let mut ports = self
+            .router_ports
+            .lock()
+            .expect("memory backend lock poisoned");
         ports.insert(port, gets_all);
         Ok(())
     }
@@ -190,7 +202,10 @@ impl KernelBackend for MemoryKernelBackend {
     }
 
     async fn set_label_ports(&self, new: &LabelPorts) -> Result<(), SysError> {
-        *self.label_ports.lock().expect("memory backend lock poisoned") = new.clone();
+        *self
+            .label_ports
+            .lock()
+            .expect("memory backend lock poisoned") = new.clone();
         Ok(())
     }
 
@@ -334,7 +349,7 @@ mod tests {
         backend.seed_route(KernelRoute {
             table_id: 254,
             prefix: pfx,
-            dest: RouteDest::Unicast(vec![Nexthop::dev("eth0")]),
+            dest: RouteDest::Unicast(vec![Nexthop::dev("eth0")].into()),
             protocol: 2,
             metric: Some(0),
             pref_src: None,
@@ -345,7 +360,9 @@ mod tests {
             .replace_route(&KernelRoute {
                 table_id: 254,
                 prefix: pfx,
-                dest: RouteDest::Unicast(vec![Nexthop::via(Ipv4Addr::new(10, 0, 0, 1).into())]),
+                dest: RouteDest::Unicast(
+                    vec![Nexthop::via(Ipv4Addr::new(10, 0, 0, 1).into())].into(),
+                ),
                 protocol: RTPROT_IRIS,
                 metric: Some(crate::KRT_DEFAULT_METRIC),
                 pref_src: None,
@@ -368,7 +385,7 @@ mod tests {
             .replace_route(&KernelRoute {
                 table_id: 254,
                 prefix: pfx,
-                dest: RouteDest::Unicast(vec![Nexthop::dev("eth0")]),
+                dest: RouteDest::Unicast(vec![Nexthop::dev("eth0")].into()),
                 protocol: RTPROT_IRIS,
                 metric: Some(0),
                 pref_src: None,

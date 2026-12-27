@@ -73,7 +73,10 @@ pub(crate) fn state(router: &Router, since: SystemTime) -> Value {
         })
     });
     // The prefix is the key, which leaves no room for those that depend on the source.
-    let plain = router.learned.values().filter(|r| r.prefix.source().is_none());
+    let plain = router
+        .learned
+        .values()
+        .filter(|r| r.prefix.source().is_none());
     let routes = plain.map(|route| {
         let mut out = json!({
             "prefix": route.prefix.to_string(),

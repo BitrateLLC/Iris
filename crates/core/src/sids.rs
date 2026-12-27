@@ -233,7 +233,10 @@ mod tests {
                 },
             ],
         );
-        assert_eq!(installed().await, ["fc00::1/128", "fc00::6/128", "fc00:0:5::/48"]);
+        assert_eq!(
+            installed().await,
+            ["fc00::1/128", "fc00::6/128", "fc00:0:5::/48"]
+        );
         // A protocol cannot have what the configuration has.
         let into = SidAction::EndB6(vec!["fc00:0:9::".parse().unwrap()]);
         let own = vec![sid("fc00::6", into.clone()), sid("fc00::b", into)];

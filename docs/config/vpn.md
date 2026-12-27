@@ -7,20 +7,20 @@
 ```iris
 mpls { interfaces eth0; }                # towards the other routers
 table red4 ipv4;
-direct red-links { vrf red; ipv4 { table red4; } }
-kernel red-out { vrf red; kernel-table 10; ipv4 { table red4; import none; export bgp; } }
+direct red-links { vrf red; table red4; }
+kernel red-out { vrf red; kernel-table 10; table red4 { receive nothing; send only bgp; } }
 l3vpn red {
     vrf red;                             # create it yourself, with `ip link add red type vrf table 10`
     rd 10.0.0.1:1;
-    target 65001:1;                      # or import-target and export-target; may be repeated
-    ipv4 { table red4; export direct; }  # what others get to know; also ipv6
+    target 65001:1;                      # or receive-target and send-target; may be repeated
+    table red4 { send only direct; }     # what others get to know; an IPv6 table, too
 }
 bgp pe2 {
     local 10.0.0.1 as 65001;
     neighbor 10.0.0.2 as 65001;
     vpn;                                 # `vpn ipv4;` for just one of them
     # route-targets;                     # only send what the other side wants (RFC 4684)
-    ipv4 { import none; export none; }
+    table main4 { receive nothing; send nothing; }
 }
 ```
 
@@ -34,7 +34,7 @@ bgp other-as {                           # to the other AS
     local 192.0.2.1 as 65001;
     neighbor 192.0.2.2 as 65002;
     vpn next-hop-self;
-    ipv4 { import none; export none; }
+    table main4 { receive nothing; send nothing; }
 }
 ```
 
@@ -55,7 +55,7 @@ bgp leaf2 {
     local 10.0.0.1 as 65001;
     neighbor 10.0.0.2 as 65001;
     evpn;
-    ipv4 { import none; export none; }
+    table main4 { receive nothing; send nothing; }
 }
 ```
 

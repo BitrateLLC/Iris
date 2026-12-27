@@ -29,9 +29,17 @@ use iris_types::{
 use more::MoreProtoConfig;
 use thiserror::Error;
 
-/// Built-in filters behind `import all` / `export none`; the native format reserves both names.
+/// Built-in filters behind `receive all` and `send nothing`; both names are reserved.
 const ACCEPT_ALL_FILTER: &str = "all";
-const REJECT_ALL_FILTER: &str = "none";
+const REJECT_ALL_FILTER: &str = "nothing";
+
+fn main_table(tables: &[TableConfig], family: AddrFamily) -> Option<&str> {
+    let mut tables = tables.iter();
+    tables.find(|t| t.family == family).map(|t| t.name.as_str())
+}
+
+/// In place of the name of a table, for protocols that have nothing to do with any
+pub const NO_TABLE_NAME: &str = "";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -398,7 +406,7 @@ impl StaticRouteConfig {
                     }
                     nhs.push(nh.to_nexthop());
                 }
-                RouteDest::Unicast(nhs)
+                RouteDest::Unicast(nhs.into())
             }
         };
 
@@ -532,8 +540,10 @@ pub struct BgpProtoConfig {
     /// The segment for the packets of the routes that this router announces as its own
     pub srv6_sid: Option<Sid>,
     pub secondary_srv6_sid: Option<Sid>,
-    /// Optional secondary routing table for dual-stack single-session MP-BGP (e.g. `master6`).
+    /// The table for the other address family, if the session has routes for both
     pub secondary_table: Option<String>,
+    /// If not: the main table of the other address family. Next hops can belong to that.
+    pub other_table: Option<String>,
     pub secondary_local_addr: Option<IpAddr>,
     pub secondary_igp_table: Option<String>,
     pub secondary_preference: Option<u16>,
@@ -1133,6 +1143,12 @@ impl IrisConfig {
         native::parse(text, Path::new("<config>"))
     }
 
+    /// The main table of an address family, if there is any table for it. It is the first one, and
+    /// leads to other routers.
+    pub fn main_table(&self, family: AddrFamily) -> Option<&str> {
+        main_table(&self.tables, family)
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         let mut table_families = BTreeMap::new();
         for t in &self.tables {
@@ -1189,13 +1205,6 @@ impl IrisConfig {
                 p.name()
             )));
         }
-        if !table_families.contains_key(p.table()) {
-            return Err(ConfigError::Validation(format!(
-                "protocol '{}' references unknown table '{}'",
-                p.name(),
-                p.table()
-            )));
-        }
         for fname in p.referenced_filters() {
             if !self.filters.contains_key(&fname) {
                 return Err(ConfigError::Validation(format!(
@@ -1204,7 +1213,17 @@ impl IrisConfig {
                 )));
             }
         }
-        let table_fam = table_families[p.table()];
+        let table_fam = match (p.table(), table_families.get(p.table())) {
+            (_, Some(family)) => *family,
+            // Only for protocols without tables, which do not look at it
+            (NO_TABLE_NAME, None) => AddrFamily::Ipv4,
+            (name, None) => {
+                return Err(ConfigError::Validation(format!(
+                    "protocol '{}' references unknown table '{name}'",
+                    p.name()
+                )));
+            }
+        };
         match p {
             ProtocolConfig::Static(s) => {
                 for r in &s.routes {
@@ -1230,13 +1249,13 @@ impl IrisConfig {
                 }
                 let Some(&peer_fam) = table_families.get(pipe.peer_table.as_str()) else {
                     return Err(ConfigError::Validation(format!(
-                        "pipe '{}' references unknown peer-table '{}'",
+                        "pipe '{}' references unknown table '{}'",
                         pipe.name, pipe.peer_table
                     )));
                 };
                 if table_fam != peer_fam {
                     return Err(ConfigError::Validation(format!(
-                        "pipe '{}' table '{}' and peer-table '{}' have different address families",
+                        "pipe '{}': the tables '{}' and '{}' have different address families",
                         pipe.name, pipe.table, pipe.peer_table
                     )));
                 }
@@ -1257,27 +1276,27 @@ impl IrisConfig {
                 if is_ebgp {
                     if bgp.import_filter.is_none() {
                         return Err(ConfigError::Validation(format!(
-                            "bgp '{}' (eBGP) requires explicit import policy",
+                            "bgp '{}' (eBGP) needs a `receive` policy, such as `receive all;`",
                             bgp.name
                         )));
                     }
                     if bgp.export_filter.is_none() {
                         return Err(ConfigError::Validation(format!(
-                            "bgp '{}' (eBGP) requires explicit export policy",
+                            "bgp '{}' (eBGP) needs a `send` policy, such as `send nothing;`",
                             bgp.name
                         )));
                     }
-                    if bgp.secondary_table.is_some() {
+                    if let Some(table) = &bgp.secondary_table {
                         if bgp.secondary_import_filter.is_none() {
                             return Err(ConfigError::Validation(format!(
-                                "bgp '{}' (eBGP) second channel requires explicit import policy",
-                                bgp.name
+                                "bgp '{}' (eBGP) table '{}' needs a `receive` policy, such as `receive all;`",
+                                bgp.name, table
                             )));
                         }
                         if bgp.secondary_export_filter.is_none() {
                             return Err(ConfigError::Validation(format!(
-                                "bgp '{}' (eBGP) second channel requires explicit export policy",
-                                bgp.name
+                                "bgp '{}' (eBGP) table '{}' needs a `send` policy, such as `send nothing;`",
+                                bgp.name, table
                             )));
                         }
                     }
@@ -1691,7 +1710,7 @@ impl IrisConfig {
 
     /// Computes a deterministic canonical fingerprint for a protocol including its referenced filters.
     pub fn protocol_fingerprint(&self, proto: &ProtocolConfig) -> String {
-        let mut s = format!("{proto:?}");
+        let mut s = format!("{proto:?}{}", self.main_table_mark(proto));
         if !self.functions.is_empty() && !proto.referenced_filters().is_empty() {
             for f in &self.functions {
                 s.push_str("\n#fn:\n");
@@ -1734,7 +1753,21 @@ impl IrisConfig {
                 i.graceful_shutdown = false;
             }
         }
-        format!("{stripped:?} asbr={is_asbr}")
+        let mark = self.main_table_mark(proto);
+        format!("{stripped:?} asbr={is_asbr}{mark}")
+    }
+
+    /// Tells main tables from others for BMP, which reports them as something else.
+    fn main_table_mark(&self, proto: &ProtocolConfig) -> &'static str {
+        let is_main = |name| {
+            self.tables
+                .iter()
+                .any(|t| t.name == name && self.main_table(t.family) == Some(name))
+        };
+        match proto {
+            ProtocolConfig::Bmp(c) if is_main(c.table.as_str()) => " main",
+            _ => "",
+        }
     }
 
     /// Checks that nothing else uses the labels of a global block.

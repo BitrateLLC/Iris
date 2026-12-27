@@ -336,9 +336,11 @@ mod tests {
 
     #[test]
     fn protocols_that_are_left_out_are_refused() {
-        let peer = "local as 65001; neighbor 192.0.2.2 as 65002; ipv4 { import all; export none; }";
+        let peer = "local as 65001; neighbor 192.0.2.2 as 65002; table main4 { receive all; send nothing; }";
         let check = |text: &str, compiled: &[&str]| {
-            let cfg = IrisConfig::from_text(&format!("router-id 192.0.2.1; {text}")).unwrap();
+            let cfg =
+                IrisConfig::from_text(&format!("router-id 192.0.2.1; table main4 ipv4; {text}"))
+                    .unwrap();
             check_for(&cfg, compiled).map_err(|e| e.to_string())
         };
         let bgp = format!("bgp x {{ {peer} }}");

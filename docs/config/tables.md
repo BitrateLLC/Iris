@@ -8,7 +8,7 @@ Routes that you write down yourself.
 
 ```iris
 static routes4 {
-    ipv4;
+    table main4;
     route 198.51.100.0/24 via 10.0.0.2;
     route 198.51.101.0/24 via 10.0.0.2 interface eth0 weight 2 onlink via interface eth1 preference 50;
     route 203.0.113.0/24 blackhole;      # or: unreachable, prohibit
@@ -26,7 +26,7 @@ direct lan {
     interfaces eth* lo;                  # all by default
     exclude-interfaces docker0;
     scan-interval 10;
-    ipv4;
+    table main4;
 }
 ```
 
@@ -35,7 +35,7 @@ direct lan {
 Installs routes into a routing table of Linux. **Without a `kernel` block, Iris only learns and announces routes, and the packets of this host do not follow them.**
 
 ```iris
-kernel main4 {
+kernel k4 {
     kernel-table 254;
     metric 32;
     scan-interval 20;
@@ -43,7 +43,7 @@ kernel main4 {
     preferred-source 10.0.0.1;           # this host's own address for traffic along these routes
     learn;
     persist;                             # keep the routes on exit
-    ipv4 { import none; export all; }
+    table main4 { receive nothing; send all; }
 }
 ```
 
@@ -55,11 +55,9 @@ Passes routes between two tables.
 
 ```iris
 pipe to-cust {
-    table master4;
-    peer-table cust4;
     mode transparent;                    # or: opaque
-    import none;                         # from peer-table into table
-    export all;                          # from table into peer-table
+    from cust4 to main4 nothing;         # optional: without it, nothing goes this way
+    from main4 to cust4 all;             # or `only static`, `where ...`, `filter ...`
 }
 ```
 
@@ -71,7 +69,7 @@ Announces a summary while there are more specific routes for it.
 aggregate summaries {
     local-as $MY_AS;
     summary 10.0.0.0/8 { preference 190; as-set; summary-only; min-contributors 1; }
-    ipv4 { export all; }
+    table main4 { send all; }
 }
 ```
 

@@ -183,7 +183,7 @@ impl Speaker<'_> {
         self.send().await;
         let preference = self.cfg.channel.preference;
         let routes = self.engine.routes().map(|(prefix, route)| {
-            let dest = RouteDest::Unicast(route.hops);
+            let dest = RouteDest::Unicast(route.hops.into());
             let mut attrs = RouteAttrs::new(preference, RouteSource::Rip, dest);
             attrs.igp_metric = Some(route.metric.into());
             attrs.from = Some(route.from);

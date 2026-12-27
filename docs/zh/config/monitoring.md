@@ -6,7 +6,7 @@
 
 ```iris
 mrt dumps {
-    table master4;
+    table main4;
     file "/var/log/iris/%Y%m%d-%H%M.mrt";
     interval 1h;
     local-as $MY_AS;
@@ -19,12 +19,12 @@ mrt dumps {
 
 ```iris
 bmp monitor {
-    table master4;
+    table main4;
     collector 192.0.2.20 port 11019;
     system-name "core1";
     local-as $MY_AS;
     loc-rib;                             # 同时上报路由表本身（RFC 9069）
-    # adj-rib-in;                        # 同时上报邻居发来的路由（导入过滤之前）
+    # adj-rib-in;                        # 同时上报邻居发来的路由（过滤之前）
     # adj-rib-out;                       # 同时上报发给邻居的路由（RFC 8671）
     # statistics-interval 5m;            # 上报路由数量（RFC 9972）
 }
@@ -39,13 +39,13 @@ bmp monitor {
 在 `ospf` 块和 `bgp` 块里都写上 `link-state;`，BGP 就会把 OSPF 知道的路由器、链路和前缀告诉邻居（BGP-LS，RFC 9552；分段路由信息依据 RFC 9085、RFC 9514）。控制器用这些信息计算路径。
 
 ```iris
-ospf core { link-state instance 1; area 0 { interface eth0; } ipv4; }   # 用于区分多个网络；默认 0
+ospf core { link-state instance 1; area 0 { interface eth0; } table main4; }   # 用于区分多个网络；默认 0
 bgp controller {
     local as 65001;
     neighbor 10.0.0.9 as 65001;
     link-state;
     extended-messages;                   # 网络较大时使用
-    ipv4 { import none; export none; }
+    table main4 { receive nothing; send nothing; }
 }
 ```
 

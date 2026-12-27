@@ -2,7 +2,7 @@
 
 ## State as YANG data
 
-`irisctl show yang` prints interfaces, protocols and routes as JSON (RFC 7951) for standard modules: `ietf-interfaces`, `ietf-ip`, `ietf-routing` (RFC 8349), `ietf-ospf` (RFC 9129), `ietf-bfd` (RFC 9314) and `ietf-babel` (RFC 9647). `-t master4` limits the routes to one table. What these modules have no place for, such as the preference of a route, follows [iris-routing.yang](https://github.com/BitrateLLC/Iris/blob/main/docs/yang/iris-routing.yang).
+`irisctl show yang` prints interfaces, protocols and routes as JSON (RFC 7951) for standard modules: `ietf-interfaces`, `ietf-ip`, `ietf-routing` (RFC 8349), `ietf-ospf` (RFC 9129), `ietf-bfd` (RFC 9314) and `ietf-babel` (RFC 9647). `-t main4` limits the routes to one table. What these modules have no place for, such as the preference of a route, follows [iris-routing.yang](https://github.com/BitrateLLC/Iris/blob/main/docs/yang/iris-routing.yang).
 
 IS-IS, RIP and RIFT are only listed by name and state. LSAs of OSPF come with their headers and as raw data, not decoded. Missing are virtual links, BFD sessions in VRFs, routes of Babel that depend on the source address, and its neighbors without an `interface`.
 
@@ -33,6 +33,6 @@ location ~ ^/(restconf|\.well-known/host-meta) {      # nginx, in a server with 
 }
 ```
 
-Whoever can reach the socket can change the configuration. Changes through RESTCONF take effect at once and are written to the configuration file; `If-Match` keeps you from overwriting those of others. JSON and XML are supported, and the query parameters `depth`, `fields` and `content`. `/restconf/data/ietf-routing:routing/ribs/rib=master4` reads just one table.
+Whoever can reach the socket can change the configuration. Changes through RESTCONF take effect at once and are written to the configuration file; `If-Match` keeps you from overwriting those of others. JSON and XML are supported, and the query parameters `depth`, `fields` and `content`. `/restconf/data/ietf-routing:routing/ribs/rib=main4` reads just one table.
 
 `irisctl show config` prints the configuration in use. If the file has an `include`, this is the whole of it, without comments.

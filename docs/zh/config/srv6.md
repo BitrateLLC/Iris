@@ -14,7 +14,7 @@ srv6 {
 }
 ```
 
-- 其他路由器需要有到这些地址的路由。OSPF version 3 和 IS-IS 用 `locator` 通告（见下文）；使用其他协议时，导出一条 `static` 路由。
+- 其他路由器需要有到这些地址的路由。OSPF version 3 和 IS-IS 用 `locator` 通告（见下文）；使用其他协议时，发送一条 `static` 路由。
 - `end-dt4` 和 `end-dt46` 需要一个使用该表的 VRF 设备（`ip link add ... type vrf table 10`），Iris 不会创建它。
 - 这里的 `via` 后面不能写链路本地地址。
 - `sid fc00:0:1:: end next-csid block 32 node 16;` 表示其他路由器可以压缩这个段（RFC 9800），`end-x` 也可以这样写。Linux 要求这两个数都是整字节。
@@ -36,18 +36,18 @@ ospf core {
         interface eth0;
         interface lo;
     }
-    ipv6;
+    table main6;
 }
-kernel main { ipv6 { import none; export ospf; } }
+kernel k6 { table main6 { receive nothing; send only ospf; } }
 bgp other-end {
     local 2001:db8:f::1 as 65000;
     neighbor 2001:db8:f::2 as 65000;
     srv6;                                # 使用这个邻居通告的段
     extended-next-hop;                   # IPv4 路由使用 IPv6 下一跳
-    ipv4 {
+    table main4 {
         srv6-sid fc00:1::46;             # 发往本机路由的报文送到这个段
-        import all;
-        export static;
+        receive all;
+        send only static;
     }
 }
 ```

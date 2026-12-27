@@ -6,7 +6,7 @@ Writes the routes of a table to a file at regular intervals (RFC 6396). Programs
 
 ```iris
 mrt dumps {
-    table master4;
+    table main4;
     file "/var/log/iris/%Y%m%d-%H%M.mrt";
     interval 1h;
     local-as $MY_AS;
@@ -19,12 +19,12 @@ Reports BGP routes to a collector as they change (RFC 7854).
 
 ```iris
 bmp monitor {
-    table master4;
+    table main4;
     collector 192.0.2.20 port 11019;
     system-name "core1";
     local-as $MY_AS;
     loc-rib;                             # also report the table itself (RFC 9069)
-    # adj-rib-in;                        # also what neighbors send, before the import filter
+    # adj-rib-in;                        # also what neighbors send, before the filter
     # adj-rib-out;                       # also what is sent to them (RFC 8671)
     # statistics-interval 5m;            # numbers of routes (RFC 9972)
 }
@@ -39,13 +39,13 @@ By default, `bmp` reports the best BGP routes, each under the neighbor it came f
 With `link-state;` in an `ospf` block and in a `bgp` block, BGP tells the neighbor about the routers, links and prefixes that OSPF knows (BGP-LS, RFC 9552, with segment routing according to RFC 9085 and RFC 9514). Controllers use that to compute paths.
 
 ```iris
-ospf core { link-state instance 1; area 0 { interface eth0; } ipv4; }   # tells several networks apart; 0 by default
+ospf core { link-state instance 1; area 0 { interface eth0; } table main4; }   # tells several networks apart; 0 by default
 bgp controller {
     local as 65001;
     neighbor 10.0.0.9 as 65001;
     link-state;
     extended-messages;                   # for large networks
-    ipv4 { import none; export none; }
+    table main4 { receive nothing; send nothing; }
 }
 ```
 

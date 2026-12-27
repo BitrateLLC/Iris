@@ -3,8 +3,8 @@
 //! Implements Hello/IHU neighbor liveness, Babel feasibility distance tracking (seqno + metric
 //! loop avoidance), Updates with split-horizon, Route/Seqno requests, and RIB synchronization.
 
-pub mod packet;
 mod delay;
+pub mod packet;
 mod router;
 mod transport;
 mod yang;
@@ -433,18 +433,18 @@ async fn second_event(second: &mut Option<(AddrFamily, ChannelHandle)>) -> Optio
 mod tests {
     use super::*;
     use crate::packet::{AE_IPV4, BabelTlv, encode_packet};
-    use iris_types::{RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId};
     use iris_core::IrisDaemon;
     use iris_filter::AcceptAllFilter;
     use iris_sys::memory::MemoryKernelBackend;
+    use iris_types::{RouteAttrs, RouteDest, RouteEntry, RouteSource, RouteSourceId};
     use std::net::{Ipv4Addr, UdpSocket as StdUdp};
     use std::str::FromStr;
 
     fn channel(family: AddrFamily) -> BabelChannel {
         BabelChannel {
             table: match family {
-                AddrFamily::Ipv4 => "master4".into(),
-                AddrFamily::Ipv6 => "master6".into(),
+                AddrFamily::Ipv4 => "main4".into(),
+                AddrFamily::Ipv6 => "main6".into(),
             },
             family,
             preference: 130,
@@ -515,20 +515,33 @@ mod tests {
         let ep1 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let ep2 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
-        let d1 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), Arc::new(MemoryKernelBackend::new()));
-        let d2 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
-        let t1 = d1.create_table("master4", AddrFamily::Ipv4).await.unwrap();
-        let t2 = d2.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        let d1 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        let d2 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        let t1 = d1.create_table("main4", AddrFamily::Ipv4).await.unwrap();
+        let t2 = d2.create_table("main4", AddrFamily::Ipv4).await.unwrap();
 
-        let six = d1.create_table("master6", AddrFamily::Ipv6).await.unwrap();
-        let t2_six = d2.create_table("master6", AddrFamily::Ipv6).await.unwrap();
+        let six = d1.create_table("main6", AddrFamily::Ipv6).await.unwrap();
+        let t2_six = d2.create_table("main6", AddrFamily::Ipv6).await.unwrap();
 
-        let ch6 = six.attach_channel(ChannelConfig::new("static6")).await.unwrap();
+        let ch6 = six
+            .attach_channel(ChannelConfig::new("static6"))
+            .await
+            .unwrap();
         let pfx6 = NetAddr::from_str("2001:db8::/32").unwrap();
         ch6.update(RouteEntry::new(
             pfx6,
             RouteSourceId::new("static6", 0),
-            Arc::new(RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole)),
+            Arc::new(RouteAttrs::new(
+                200,
+                RouteSource::Static,
+                RouteDest::Blackhole,
+            )),
         ))
         .await
         .unwrap();
@@ -543,7 +556,11 @@ mod tests {
         ch1.update(RouteEntry::new(
             pfx,
             RouteSourceId::new("static1", 0),
-            Arc::new(RouteAttrs::new(200, RouteSource::Static, RouteDest::Blackhole)),
+            Arc::new(RouteAttrs::new(
+                200,
+                RouteSource::Static,
+                RouteDest::Blackhole,
+            )),
         ))
         .await
         .unwrap();
@@ -616,8 +633,11 @@ mod tests {
         let peer_ep = fake_peer.local_addr().unwrap();
         let babel_ep = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
-        let d = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
-        let t = d.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        let d = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        let t = d.create_table("main4", AddrFamily::Ipv4).await.unwrap();
 
         let auth = BabelAuth::default();
         let b = BabelProtocol::new(BabelConfig {
@@ -645,8 +665,18 @@ mod tests {
         // P0-11: Unconfigured rogue source MUST be dropped
         let rogue = StdUdp::bind("127.0.0.1:0").unwrap();
         let rogue_adv = encode_packet(&[
-            BabelTlv::Hello { flags: 0, seqno: 1, interval_cs: 400, timestamp: None },
-            BabelTlv::Ihu { rxcost: 96, interval_cs: 400, address: Some(babel_ep.ip()), timestamps: None },
+            BabelTlv::Hello {
+                flags: 0,
+                seqno: 1,
+                interval_cs: 400,
+                timestamp: None,
+            },
+            BabelTlv::Ihu {
+                rxcost: 96,
+                interval_cs: 400,
+                address: Some(babel_ep.ip()),
+                timestamps: None,
+            },
             BabelTlv::RouterId(0x9999_8888_7777_6666),
             BabelTlv::Update {
                 ae: AE_IPV4,
@@ -661,12 +691,25 @@ mod tests {
         ]);
         rogue.send_to(&rogue_adv, babel_ep).unwrap();
         tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(t.query_routes(None).await.unwrap().is_empty(), "P0-11: rogue Babel peer must be ignored");
+        assert!(
+            t.query_routes(None).await.unwrap().is_empty(),
+            "P0-11: rogue Babel peer must be ignored"
+        );
 
         // BABEL-4: Configured peer establishes bidirectional reachability via Hello + IHU first
         let adv = encode_packet(&[
-            BabelTlv::Hello { flags: 0, seqno: 1, interval_cs: 500, timestamp: None },
-            BabelTlv::Ihu { rxcost: 96, interval_cs: 500, address: Some(babel_ep.ip()), timestamps: None },
+            BabelTlv::Hello {
+                flags: 0,
+                seqno: 1,
+                interval_cs: 500,
+                timestamp: None,
+            },
+            BabelTlv::Ihu {
+                rxcost: 96,
+                interval_cs: 500,
+                address: Some(babel_ep.ip()),
+                timestamps: None,
+            },
             BabelTlv::RouterId(0x1111_2222_3333_4444),
             BabelTlv::Update {
                 ae: AE_IPV4,

@@ -38,7 +38,7 @@ bgp upstream {
     graceful-restart aware;              # on（默认）、off 或 aware：只协助邻居重启
     graceful-restart-time 120;
     graceful-notification;               # 收发大多数 NOTIFICATION 后也保留路由（RFC 8538）
-    graceful-shutdown;                   # 给导出的路由打标
+    graceful-shutdown;                   # 给发出的路由打标
     honor-graceful-shutdown;             # 收到打标的路由时把 LOCAL_PREF 设为 0
     honor-blackhole;                     # 丢弃发往带 BLACKHOLE 标记的路由的流量（RFC 7999）
     # send-validation-state;             # 仅限 iBGP：把 RPKI 验证状态告诉邻居（RFC 8097）
@@ -54,60 +54,60 @@ bgp upstream {
     # confederation-member;              # 邻居属于同一个联盟
     # aigp originate;                    # on、off 或 originate（RFC 7311）
 
-    ipv4 {
-        import filter upstream-in;       # eBGP 必须写明 import 和 export
-        export static;
+    table main4 {
+        receive filter upstream-in;      # eBGP 必须写明 receive 和 send
+        send only static;
         receive-limit 5000 action disable;  # 路由过多时怎么办，见下文
-        import-limit 1000 action warn;
-        export-limit 100;
+        accept-limit 1000 action warn;
+        send-limit 100;
         keep-filtered;
         next-hop-self;                   # on、off、ebgp 或 ibgp；后两种只针对从这类邻居学到的路由
         next-hop-keep;                   # 同上
-        igp-table master4;               # 通过这张表解析下一跳，见下文
+        igp-table main4;                 # 通过这张表解析下一跳，见下文
         add-paths both;                  # rx, tx, both, off
         # labeled;                       # 带 MPLS 标签的路由（RFC 8277），见“MPLS”
         # srv6-sid fc00:1::46;           # 随路由通告这个段，见“SRv6”
         orf-receive;                     # 允许邻居决定向它发送哪些路由（RFC 5291）
         orf-send 10.0.0.0/8 max 24;      # 请邻居只发这些前缀；可以写多条
     }
-    ipv6 {
+    table main6 {
         next-hop-address 2001:db8::1;    # 只能用在写在后面的那个地址族
-        import all;
-        export none;
+        receive all;
+        send nothing;
     }
 }
 
 # 多个会话共用的选项；会话自己写的优先。
 template bgp ibgp {
     local as $MY_AS;
-    ipv4 { next-hop-self; import all; export all; }
+    table main4 { next-hop-self; receive all; send all; }
 }
 bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
 ```
 
 `local` 地址和邻居地址必须属于同一地址族。
 
-两个地址族的选项互不影响：`ipv4` 里的设置不会用到 `ipv6` 上。
+两张表的选项互不影响：`main4` 里的设置不会用到 `main6` 上。模板里写了同一地址族的表时，两边的选项合并，表名以会话自己写的为准。
 
 ## 邻居
 
 邻居使用链路本地地址时，要在 `%` 后面写上接口名，例如 `neighbor fe80::1%wg0 as 65002;`。它通告的链路本地下一跳也会走这个接口。不同接口上的邻居可以使用相同的链路本地地址。不写接口时，Iris 无法主动连接，只能等对方连过来。
 
-使用 `range` 时，Iris 等待该前缀内的邻居连接，数量不限。每个邻居都有自己的会话，沿用该配置块的选项和过滤器，在 `irisctl show protocols` 中显示为 `<名称>/<地址>`；连接断开几秒后，会话自动消失。用 `external` 代替 AS（例如 `neighbor 192.0.2.2 external;`）时，接受除本机 AS 以外的任何 AS。`range` 不写 `as` 时会接受任何 AS，因此同样必须写明 `import` 和 `export`。多个配置块可以监听同一个地址和端口：邻居优先归入写明其地址的配置块，否则归入匹配前缀最长的 `range`。
+使用 `range` 时，Iris 等待该前缀内的邻居连接，数量不限。每个邻居都有自己的会话，沿用该配置块的选项和过滤器，在 `irisctl show protocols` 中显示为 `<名称>/<地址>`；连接断开几秒后，会话自动消失。用 `external` 代替 AS（例如 `neighbor 192.0.2.2 external;`）时，接受除本机 AS 以外的任何 AS。`range` 不写 `as` 时会接受任何 AS，因此同样必须写明 `receive` 和 `send`。多个配置块可以监听同一个地址和端口：邻居优先归入写明其地址的配置块，否则归入匹配前缀最长的 `range`。
 
 ## 下一跳
 
 从 iBGP 邻居和 `multihop` 邻居学到的路由，下一跳通常不在直连子网内。Iris 会在该地址族的路由表中查找下一跳；设置了 `igp-table` 时则在那张表中查找。找不到去往下一跳的路由时，相应的路由不会被使用。
 
-开启 `extended-next-hop` 后，IPv4 路由可以使用 IPv6 下一跳。如果 `ipv4` 设置了 `igp-table`，这类下一跳会依次使用 `ipv6` 块的 `igp-table`、`ipv6` 块的路由表，最后是 `master6`。
+开启 `extended-next-hop` 后，IPv4 路由可以使用 IPv6 下一跳。如果 IPv4 表设置了 `igp-table`，这类下一跳会使用 IPv6 表的 `igp-table`，没有写就使用 IPv6 表本身；会话没有 IPv6 表时使用 IPv6 主表。
 
 ## 限制路由数量
 
 有三种限制可以防止路由过多，每种都可以用 `action` 指定处理方式：
 
-- `receive-limit` 统计邻居发来的路由，在导入过滤器之前计数；`import-limit` 统计过滤器接受的路由；`export-limit` 统计发给邻居的路由。
+- `receive-limit` 统计邻居发来的路由，在过滤器之前计数；`accept-limit` 统计过滤器接受的路由；`send-limit` 统计发给邻居的路由。
 - `block`（默认）丢弃超出限制的路由，`warn` 只记录日志。
-- `restart` 断开会话，60 秒后重试，之后的间隔逐次延长，最长 5 分钟；`disable` 断开会话，直到执行 `irisctl restart <名称>`。这两种只能用于 BGP；其他协议只有 `import-limit`。
+- `restart` 断开会话，60 秒后重试，之后的间隔逐次延长，最长 5 分钟；`disable` 断开会话，直到执行 `irisctl restart <名称>`。这两种只能用于 BGP；其他协议只有 `accept-limit`。
 
 ## 路由抖动抑制
 
@@ -127,11 +127,11 @@ bgp rr1 from ibgp { neighbor 10.0.0.2 as $MY_AS; }
 
 ## 出站路由过滤
 
-`orf-send 前缀 [min N] [max N]` 请邻居只通告匹配的路由，省去先发送再拒绝的开销。这只是请求：邻居没有开启 `orf-receive`（RFC 5291 和 5292）时会忽略它，所以导入策略仍然要拒绝不需要的路由。不写 `min` 和 `max` 时只匹配该前缀本身；写了 `max` 就包含不超过该长度的更长前缀。开启 `orf-receive` 后，如果邻居声明要发过滤条件，在收到之前不会向它发送任何路由。
+`orf-send 前缀 [min N] [max N]` 请邻居只通告匹配的路由，省去先发送再拒绝的开销。这只是请求：邻居没有开启 `orf-receive`（RFC 5291 和 5292）时会忽略它，所以 `receive` 策略仍然要拒绝不需要的路由。不写 `min` 和 `max` 时只匹配该前缀本身；写了 `max` 就包含不超过该长度的更长前缀。开启 `orf-receive` 后，如果邻居声明要发过滤条件，在收到之前不会向它发送任何路由。
 
 ## 黑洞路由
 
-`honor-blackhole` 会把收到的带 `65535:666` 团体字的路由装成黑洞路由，并加上 `no-export`。**导入策略必须只接受属于该邻居的前缀**，否则它可以让任何人断网；同时要放行 /32、/128 这样的长前缀。
+`honor-blackhole` 会把收到的带 `65535:666` 团体字的路由装成黑洞路由，并加上 `no-export`。**`receive` 策略必须只接受属于该邻居的前缀**，否则它可以让任何人断网；同时要放行 /32、/128 这样的长前缀。
 
 ## 验证状态
 

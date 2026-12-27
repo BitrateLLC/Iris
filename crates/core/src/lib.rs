@@ -3,17 +3,17 @@
 pub mod backoff;
 mod channels;
 mod children;
+mod flows;
+mod in_vrf;
 mod label_paths;
 mod label_switch;
 mod labels;
+pub mod link_state;
 mod live;
-mod flows;
+mod next_hops;
 mod overlay;
 mod paths;
 mod policies;
-mod next_hops;
-mod in_vrf;
-pub mod link_state;
 pub mod repair;
 mod restart;
 mod sids;
@@ -38,46 +38,47 @@ use iris_rib::{
 };
 use iris_sys::{KernelBackend, SysError};
 use iris_types::{
-    BfdTimers, AddrFamily, DampingConfig, InterfaceInfo, NetAddr, ProtoClass, RoaTable, RouteEntry, RouterKeys, Vrf,
+    AddrFamily, BfdTimers, DampingConfig, InterfaceInfo, NetAddr, ProtoClass, RoaTable, RouteEntry,
+    RouterKeys, Vrf,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 pub use backoff::Backoff;
 pub use channels::{ChannelSettings, next_event, second_channel};
-pub use next_hops::{NextHops, Way};
 pub use children::{Child, Children};
-pub use live::{LiveOptions, Options};
-pub use vrf_targets::VrfTargets;
+pub use flows::{Best, FlowEntry, FlowTable, flow_actions};
+pub use in_vrf::InVrf;
 pub use label_paths::{LabelPaths, Relays};
 pub use label_switch::{LabelSwitch, Lease};
 pub use labels::{IMPLICIT_NULL, LabelEntry, LabelTable};
-pub use in_vrf::InVrf;
-pub use flows::{Best, FlowEntry, FlowTable, flow_actions};
-pub use overlay::{VXLAN, VrfGateway, 
-    OverlayEntry, OverlayRoute, OverlayTable, OverlayWatch, is_route_target, own_target,
+pub use link_state::{LinkStateEntry, LinkStateTable};
+pub use live::{LiveOptions, Options};
+pub use next_hops::{NextHops, Way};
+pub use overlay::{
+    OverlayEntry, OverlayRoute, OverlayTable, OverlayWatch, VXLAN, VrfGateway, is_route_target,
+    own_target,
 };
 pub use paths::{PathAnswer, PathQuestion, PathRequest, PathService, PathStep};
 pub use policies::{
-    ActivePolicy, Binding, Candidate, CandidateId, Computation, PolicyEntry, PolicyKey, PolicyOrigin, PolicyTable,
-    SegmentKind,
-    SegmentList, Segments,
+    ActivePolicy, Binding, Candidate, CandidateId, Computation, PolicyEntry, PolicyKey,
+    PolicyOrigin, PolicyTable, SegmentKind, SegmentList, Segments,
 };
-pub use link_state::{LinkStateEntry, LinkStateTable};
 pub use restart::{GracefulRestart, RestartHold};
 pub use sids::SidTable;
-pub use te::{Bandwidths, Constraints, NOT_RESERVABLE, TeEnd, TeLink, TeNetwork, TeTable};
-pub use tunnels::{TunnelName, TunnelOrder, TunnelOrders, TunnelState, TunnelTable};
-pub use te_segments::{TeSegments, label_of};
 pub use state::{DetailQueries, StateQueries, date_and_time};
-pub use worker::{Identity, Publisher, Section, Worker, jitter, random, work};
+pub use te::{Bandwidths, Constraints, NOT_RESERVABLE, TeEnd, TeLink, TeNetwork, TeTable};
+pub use te_segments::{TeSegments, label_of};
+pub use tunnels::{TunnelName, TunnelOrder, TunnelOrders, TunnelState, TunnelTable};
+pub use vrf_targets::VrfTargets;
 pub use watch_bgp::{
     FamilyCounts, SessionCounts, WatchReceiver, WatchRequest, WatchSender, WatchedUpdate, Watchers,
 };
+pub use worker::{Identity, Publisher, Section, Worker, jitter, random, work};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -85,6 +86,8 @@ pub enum CoreError {
     DuplicateTable(String),
     #[error("routing table '{0}' not found")]
     TableNotFound(String),
+    #[error("there is no table for {0} routes")]
+    NoMainTable(AddrFamily),
     #[error("routing table '{0}' is still in use by active protocol '{1}'")]
     TableInUse(String, String),
     #[error("protocol '{0}' already exists")]
@@ -143,6 +146,35 @@ pub enum ProtoCmd {
 #[derive(Clone, Default)]
 pub struct TableRegistry {
     inner: Arc<RwLock<BTreeMap<String, RoutingTableHandle>>>,
+    main: Arc<watch::Sender<MainTables>>,
+}
+
+/// The names of the main tables, which lead to other routers: one for each address family, if there
+/// are any tables for it
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MainTables {
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+}
+
+impl MainTables {
+    pub fn of(&self, family: AddrFamily) -> Option<&str> {
+        match family {
+            AddrFamily::Ipv4 => self.ipv4.as_deref(),
+            AddrFamily::Ipv6 => self.ipv6.as_deref(),
+        }
+    }
+
+    fn slot(&mut self, family: AddrFamily) -> &mut Option<String> {
+        match family {
+            AddrFamily::Ipv4 => &mut self.ipv4,
+            AddrFamily::Ipv6 => &mut self.ipv6,
+        }
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.ipv4.as_deref() == Some(name) || self.ipv6.as_deref() == Some(name)
+    }
 }
 
 impl TableRegistry {
@@ -163,8 +195,33 @@ impl TableRegistry {
         if guard.contains_key(&name) {
             return Err(CoreError::DuplicateTable(name));
         }
-        guard.insert(name, handle);
+        let family = handle.family();
+        guard.insert(name.clone(), handle);
+        // The first one, unless `set_main` says something else
+        self.main.send_if_modified(|main| {
+            let slot = main.slot(family);
+            let is_first = slot.is_none();
+            slot.get_or_insert(name);
+            is_first
+        });
         Ok(())
+    }
+
+    pub fn main(&self) -> MainTables {
+        self.main.borrow().clone()
+    }
+
+    /// Tells about other main tables.
+    pub fn watch_main(&self) -> watch::Receiver<MainTables> {
+        self.main.subscribe()
+    }
+
+    pub fn set_main(&self, tables: MainTables) {
+        self.main.send_if_modified(|main| {
+            let is_new = *main != tables;
+            *main = tables;
+            is_new
+        });
     }
 
     pub async fn all(&self) -> Vec<(String, RoutingTableHandle)> {
@@ -177,7 +234,12 @@ impl TableRegistry {
     }
 
     pub async fn remove(&self, name: &str) -> Option<RoutingTableHandle> {
-        self.inner.write().await.remove(name)
+        let removed = self.inner.write().await.remove(name)?;
+        self.main.send_if_modified(|main| {
+            let slot = main.slot(removed.family());
+            slot.take_if(|main| main == name).is_some()
+        });
+        Some(removed)
     }
 
     pub async fn drain_all(&self) -> Vec<RoutingTableHandle> {
@@ -590,6 +652,7 @@ impl ProtocolContext {
 pub trait Protocol: Send + 'static {
     fn name(&self) -> &str;
     fn proto_class(&self) -> ProtoClass;
+    /// The table that the protocol exchanges routes with, or nothing for one that does not
     fn table_name(&self) -> &str;
     /// All routing table names referenced by this protocol (primary table plus any secondary
     /// tables such as `Pipe.peer_table` or `Bgp.igp_table`), preventing unsafe hot-removal.
@@ -659,6 +722,8 @@ pub struct IrisDaemon {
     kernel: Arc<dyn KernelBackend>,
     cancel: CancellationToken,
     tables: TableRegistry,
+    /// In place of a table for protocols that have none, from the first of those on
+    no_table: OnceCell<RoutingTableHandle>,
     protocols: Mutex<BTreeMap<String, RunningProto>>,
 }
 
@@ -695,6 +760,7 @@ impl IrisDaemon {
             kernel,
             cancel: CancellationToken::new(),
             tables: TableRegistry::new(),
+            no_table: OnceCell::new(),
             protocols: Mutex::new(BTreeMap::new()),
         }
     }
@@ -731,7 +797,10 @@ impl IrisDaemon {
     pub async fn sids(&self) -> &SidTable {
         let mut task = self.sid_sync.lock().await;
         if task.is_none() {
-            let sync = self.sids.clone().sync(Arc::clone(&self.kernel), self.cancel.clone());
+            let sync = self
+                .sids
+                .clone()
+                .sync(Arc::clone(&self.kernel), self.cancel.clone());
             *task = Some(tokio::spawn(sync));
         }
         &self.sids
@@ -904,18 +973,18 @@ impl IrisDaemon {
         let table_name = proto.table_name().to_string();
         let referenced_tables = proto.referenced_tables();
 
-        let table = self
-            .tables
-            .get(&table_name)
-            .await
-            .ok_or_else(|| CoreError::TableNotFound(table_name.clone()))?;
+        let table = if table_name.is_empty() {
+            let spawn =
+                async || spawn_routing_table("", AddrFamily::Ipv4, Arc::clone(&self.interner));
+            self.no_table.get_or_init(spawn).await.clone()
+        } else {
+            let table = self.tables.get(&table_name).await;
+            table.ok_or_else(|| CoreError::TableNotFound(table_name.clone()))?
+        };
 
         let mut protos = self.protocols.lock().await;
         // CFG-13: Prune any previously crashed/exited task under the same name before re-spawning
-        if protos
-            .get(&name)
-            .is_some_and(|p| p.handle.is_finished())
-        {
+        if protos.get(&name).is_some_and(|p| p.handle.is_finished()) {
             protos.remove(&name);
         }
         if protos.contains_key(&name) {
@@ -1055,9 +1124,9 @@ impl IrisDaemon {
                 .ok_or_else(|| CoreError::ProtocolNotFound(name.to_string()))?
         };
         let (reply_tx, reply_rx) = oneshot::channel();
-        tx.send(ProtoCmd::Reload(reply_tx))
-            .await
-            .map_err(|_| CoreError::ReloadFailed(name.to_string(), "protocol task stopped".into()))?;
+        tx.send(ProtoCmd::Reload(reply_tx)).await.map_err(|_| {
+            CoreError::ReloadFailed(name.to_string(), "protocol task stopped".into())
+        })?;
         match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(msg))) => Err(CoreError::ReloadFailed(name.to_string(), msg)),
@@ -1089,12 +1158,7 @@ impl IrisDaemon {
     }
 
     /// Updates stored fingerprints for a running protocol after a hitless filter reload.
-    pub async fn update_protocol_fingerprints(
-        &self,
-        name: &str,
-        full_fp: String,
-        core_fp: String,
-    ) {
+    pub async fn update_protocol_fingerprints(&self, name: &str, full_fp: String, core_fp: String) {
         if let Some(p) = self.protocols.lock().await.get_mut(name) {
             p.config_fingerprint = full_fp;
             p.core_fingerprint = core_fp;
@@ -1137,14 +1201,17 @@ impl IrisDaemon {
         let mut statuses = Vec::with_capacity(entries.len());
         for (name, class, table, tx) in entries {
             let (reply_tx, reply_rx) = oneshot::channel();
-            if tokio::time::timeout(Duration::from_secs(2), tx.send(ProtoCmd::GetStatus(reply_tx)))
-                .await
-                .is_ok_and(|r| r.is_ok())
+            if tokio::time::timeout(
+                Duration::from_secs(2),
+                tx.send(ProtoCmd::GetStatus(reply_tx)),
+            )
+            .await
+            .is_ok_and(|r| r.is_ok())
                 && let Ok(Ok(status)) = tokio::time::timeout(Duration::from_secs(2), reply_rx).await
-                {
-                    statuses.push(status);
-                    continue;
-                }
+            {
+                statuses.push(status);
+                continue;
+            }
             statuses.push(ProtoStatus {
                 name,
                 class,
@@ -1189,24 +1256,38 @@ impl IrisDaemon {
         Ok(out)
     }
 
-    /// LPM lookup across a specific table (or default `master4`/`master6` matching IP family).
+    /// The table with this name, or else the main one for the address
+    async fn table_for(
+        &self,
+        name: Option<&str>,
+        ip: IpAddr,
+    ) -> Result<(String, RoutingTableHandle), CoreError> {
+        let name = if let Some(name) = name {
+            name.to_string()
+        } else {
+            let family = match ip {
+                IpAddr::V4(_) => AddrFamily::Ipv4,
+                IpAddr::V6(_) => AddrFamily::Ipv6,
+            };
+            let main = self.tables.main();
+            main.of(family)
+                .ok_or(CoreError::NoMainTable(family))?
+                .to_string()
+        };
+        match self.tables.get(&name).await {
+            Some(table) => Ok((name, table)),
+            None => Err(CoreError::TableNotFound(name)),
+        }
+    }
+
+    /// The best route for an address and the name of the table, which is the main one by default
     pub async fn lookup_lpm(
         &self,
         table_name: Option<&str>,
         ip: IpAddr,
-    ) -> Result<Option<(String, RouteEntry)>, CoreError> {
-        let default_name = match ip {
-            IpAddr::V4(_) => "master4",
-            IpAddr::V6(_) => "master6",
-        };
-        let target = table_name.unwrap_or(default_name);
-        let handle = self
-            .tables
-            .get(target)
-            .await
-            .ok_or_else(|| CoreError::TableNotFound(target.to_string()))?;
-        let hit = handle.lookup_lpm(ip).await?;
-        Ok(hit.map(|r| (target.to_string(), r)))
+    ) -> Result<(String, Option<RouteEntry>), CoreError> {
+        let (name, table) = self.table_for(table_name, ip).await?;
+        Ok((name, table.lookup_lpm(ip).await?))
     }
 
     /// Recursive next-hop resolution through `HostCache` (for `irisctl resolve <ip>`).
@@ -1215,18 +1296,8 @@ impl IrisDaemon {
         table_name: Option<&str>,
         ip: IpAddr,
     ) -> Result<(String, HostEntry), CoreError> {
-        let default_name = match ip {
-            IpAddr::V4(_) => "master4",
-            IpAddr::V6(_) => "master6",
-        };
-        let target = table_name.unwrap_or(default_name);
-        let handle = self
-            .tables
-            .get(target)
-            .await
-            .ok_or_else(|| CoreError::TableNotFound(target.to_string()))?;
-        let entry = handle.resolve_nexthop(ip).await?;
-        Ok((target.to_string(), entry))
+        let (name, table) = self.table_for(table_name, ip).await?;
+        Ok((name, table.resolve_nexthop(ip).await?))
     }
 
     /// Gracefully stops all protocol tasks and routing table actors.
@@ -1240,8 +1311,9 @@ impl IrisDaemon {
         // REV-39: Stop non-BMP protocols (especially BGP) before BMP so every BGP session
         // finishes sending its Cease NOTIFICATION and publishing `report_down(...)` before BMP
         // drains its session queue and emits RFC 7854 Termination.
-        let (bmp_protos, other_protos): (Vec<_>, Vec<_>) =
-            running.into_iter().partition(|p| p.class == ProtoClass::Bmp);
+        let (bmp_protos, other_protos): (Vec<_>, Vec<_>) = running
+            .into_iter()
+            .partition(|p| p.class == ProtoClass::Bmp);
 
         for proto in &other_protos {
             proto.cancel.cancel();
@@ -1271,7 +1343,8 @@ impl IrisDaemon {
             let _ = task.await;
         }
 
-        for table in self.tables.drain_all().await {
+        let no_table = self.no_table.get().cloned();
+        for table in self.tables.drain_all().await.into_iter().chain(no_table) {
             table.shutdown().await;
         }
     }
@@ -1293,7 +1366,7 @@ mod tests {
             ProtoClass::Static
         }
         fn table_name(&self) -> &str {
-            "master4"
+            "main4"
         }
         fn channel_config(&self) -> ChannelConfig {
             ChannelConfig {
@@ -1312,7 +1385,7 @@ mod tests {
                         let _ = tx.send(ProtoStatus {
                             name: "fail_proto".into(),
                             class: ProtoClass::Static,
-                            table: "master4".into(),
+                            table: "main4".into(),
                             state: ProtoState::Up,
                             info: "ok".into(),
                             since: SystemTime::now(),
@@ -1335,7 +1408,10 @@ mod tests {
             Ipv4Addr::new(10, 0, 0, 1),
             Arc::new(MemoryKernelBackend::new()),
         );
-        daemon.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        daemon
+            .create_table("main4", AddrFamily::Ipv4)
+            .await
+            .unwrap();
         daemon
             .spawn_protocol(Box::new(FailingReloadProto))
             .await
@@ -1344,11 +1420,11 @@ mod tests {
         let err = daemon.reload_protocol("fail_proto").await.unwrap_err();
         assert!(matches!(err, CoreError::ReloadFailed(_, _)));
 
-        let rm_err = daemon.remove_table("master4").await.unwrap_err();
+        let rm_err = daemon.remove_table("main4").await.unwrap_err();
         assert!(matches!(rm_err, CoreError::TableInUse(_, _)));
 
         daemon.stop_protocol("fail_proto").await.unwrap();
-        assert!(daemon.remove_table("master4").await.unwrap());
+        assert!(daemon.remove_table("main4").await.unwrap());
         daemon.shutdown().await;
     }
 }

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use iris_auth::BfdAuth;
 use iris_core::{
-    BfdDetails, BfdRegistry, BfdSessionSnapshot, ProtoCmd, ProtoState, ProtoStatus, Protocol, ProtocolContext,
+    BfdDetails, BfdRegistry, BfdSessionSnapshot, ProtoCmd, ProtoState, ProtoStatus, Protocol,
+    ProtocolContext,
 };
 use iris_rib::ChannelConfig;
 use iris_types::ProtoClass;
@@ -216,7 +217,9 @@ impl SessionState {
     fn expired(&self, now: Instant) -> bool {
         if self.in_demand_mode() {
             let limit = self.tx_interval() * u32::from(self.detect_mult);
-            return self.poll_since.is_some_and(|t| now.duration_since(t) > limit);
+            return self
+                .poll_since
+                .is_some_and(|t| now.duration_since(t) > limit);
         }
         matches!(self.state, BfdState::Up | BfdState::Init)
             && self
@@ -410,7 +413,11 @@ impl BfdProtocol {
                     SessionState::new(
                         peer_addr,
                         my_disc,
-                        (req.timers.min_tx_ms, req.timers.min_rx_ms, req.timers.multiplier),
+                        (
+                            req.timers.min_tx_ms,
+                            req.timers.min_rx_ms,
+                            req.timers.multiplier,
+                        ),
                         self.cfg.auth.clone(),
                         self.cfg.demand,
                     ),
@@ -636,14 +643,15 @@ impl Protocol for BfdProtocol {
         let since = SystemTime::now();
         // BFD-1: When binding wildcard `0.0.0.0:port`, prefer dual-stack `[::]:port` (only_v6=false)
         // so both IPv4 and IPv6 BFD peers are served on a single listener.
-        let effective_bind = if self.cfg.bind_addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
-            SocketAddr::new(
-                IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-                self.cfg.bind_addr.port(),
-            )
-        } else {
-            self.cfg.bind_addr
-        };
+        let effective_bind =
+            if self.cfg.bind_addr.ip() == IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
+                SocketAddr::new(
+                    IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+                    self.cfg.bind_addr.port(),
+                )
+            } else {
+                self.cfg.bind_addr
+            };
         let vrf = ctx.vrf.device();
         let primary_gtsm = self.cfg.bind_addr.port() != BFD_MULTIHOP_PORT;
         let socket = bind_bfd_socket_opts(
@@ -657,7 +665,10 @@ impl Protocol for BfdProtocol {
         // BFD-5: Use an RFC 5881 ephemeral source port (49152-65535) for TX when bound to port 3784/4784
         let tx_ephemeral = bind_bfd_tx_socket(socket.local_addr()?, primary_gtsm, vrf);
         let tx_sock = tx_ephemeral.as_ref().unwrap_or(&socket);
-        let tx_is_v6 = tx_sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(sock_is_v6);
+        let tx_is_v6 = tx_sock
+            .local_addr()
+            .map(|a| a.is_ipv6())
+            .unwrap_or(sock_is_v6);
 
         // REV-7 / RFC 5883: When running on the default single-hop port 3784, ALSO open a
         // multihop listener + TX socket on port 4784 WITHOUT RX GTSM so multihop BGP BFD works!
@@ -737,7 +748,14 @@ impl Protocol for BfdProtocol {
         }
         let mut req_rx = ctx.bfd.subscribe_requests();
         let _ = self
-            .sync_dynamic_requests(&ctx.bfd, tx_sock, tx_is_v6, &static_peers, &mut sessions, &mut disc_seed)
+            .sync_dynamic_requests(
+                &ctx.bfd,
+                tx_sock,
+                tx_is_v6,
+                &static_peers,
+                &mut sessions,
+                &mut disc_seed,
+            )
             .await;
         self.publish_states(&sessions, &echoes, &static_peers, &ctx.bfd);
 
@@ -1043,15 +1061,21 @@ mod tests {
         let p1 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let p2 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
-        let d1 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), Arc::new(MemoryKernelBackend::new()));
-        let d2 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
-        d1.create_table("master4", AddrFamily::Ipv4).await.unwrap();
-        d2.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        let d1 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        let d2 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        d1.create_table("main4", AddrFamily::Ipv4).await.unwrap();
+        d2.create_table("main4", AddrFamily::Ipv4).await.unwrap();
 
         let auth = None::<BfdAuth>;
         let (bfd1, rx1) = BfdProtocol::with_state_watcher(BfdConfig {
             name: "bfd1".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             bind_addr: p1,
             neighbors: vec![BfdNeighborConfig {
                 peer_addr: p2,
@@ -1068,7 +1092,7 @@ mod tests {
         });
         let bfd2 = BfdProtocol::new(BfdConfig {
             name: "bfd2".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             bind_addr: p2,
             neighbors: vec![BfdNeighborConfig {
                 peer_addr: p1,
@@ -1100,7 +1124,13 @@ mod tests {
 
     #[test]
     fn bfd_session_suppresses_periodic_tx_when_peer_min_rx_is_zero() {
-        let mut sess = SessionState::new("127.0.0.1:3784".parse().unwrap(), 100, (50, 50, 3), None, None);
+        let mut sess = SessionState::new(
+            "127.0.0.1:3784".parse().unwrap(),
+            100,
+            (50, 50, 3),
+            None,
+            None,
+        );
         assert!(sess.should_transmit_periodic());
         let pkt = BfdControlPacket {
             version: BFD_VERSION,
@@ -1157,10 +1187,16 @@ mod tests {
         let p1 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let p2 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
-        let d1 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), Arc::new(MemoryKernelBackend::new()));
-        let d2 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
-        d1.create_table("master4", AddrFamily::Ipv4).await.unwrap();
-        d2.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        let d1 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        let d2 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        d1.create_table("main4", AddrFamily::Ipv4).await.unwrap();
+        d2.create_table("main4", AddrFamily::Ipv4).await.unwrap();
 
         let auth = Some(BfdAuth {
             kind: iris_auth::BfdAuthType::MeticulousSha1,
@@ -1170,7 +1206,7 @@ mod tests {
         // Daemon 1 starts BFD with NO static neighbors; BGP/OSPF will request a dynamic session
         let (bfd1, rx1) = BfdProtocol::with_state_watcher(BfdConfig {
             name: "bfd1".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             bind_addr: p1,
             neighbors: Vec::new(),
             auth: auth.clone(),
@@ -1178,7 +1214,7 @@ mod tests {
         });
         let bfd2 = BfdProtocol::new(BfdConfig {
             name: "bfd2".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             bind_addr: p2,
             neighbors: vec![BfdNeighborConfig {
                 peer_addr: p1,
@@ -1204,7 +1240,11 @@ mod tests {
             iris_core::BfdSessionRequest {
                 peer: p2.ip(),
                 port: p2.port(),
-                timers: iris_types::BfdTimers { min_tx_ms: 40, min_rx_ms: 40, multiplier: 3 },
+                timers: iris_types::BfdTimers {
+                    min_tx_ms: 40,
+                    min_rx_ms: 40,
+                    multiplier: 3,
+                },
             },
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1226,15 +1266,21 @@ mod tests {
         let p1 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let p2 = StdUdp::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
-        let d1 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), Arc::new(MemoryKernelBackend::new()));
-        let d2 = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 2), Arc::new(MemoryKernelBackend::new()));
-        d1.create_table("master4", AddrFamily::Ipv4).await.unwrap();
-        d2.create_table("master4", AddrFamily::Ipv4).await.unwrap();
+        let d1 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        let d2 = IrisDaemon::new(
+            Ipv4Addr::new(10, 0, 0, 2),
+            Arc::new(MemoryKernelBackend::new()),
+        );
+        d1.create_table("main4", AddrFamily::Ipv4).await.unwrap();
+        d2.create_table("main4", AddrFamily::Ipv4).await.unwrap();
 
         let auth = None::<BfdAuth>;
         let (bfd1, rx1) = BfdProtocol::with_state_watcher(BfdConfig {
             name: "bfd1".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             bind_addr: p1,
             neighbors: vec![BfdNeighborConfig {
                 peer_addr: p2,
@@ -1251,7 +1297,7 @@ mod tests {
         });
         let bfd2 = BfdProtocol::new(BfdConfig {
             name: "bfd2".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             bind_addr: p2,
             neighbors: vec![BfdNeighborConfig {
                 peer_addr: p1,

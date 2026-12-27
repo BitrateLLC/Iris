@@ -533,7 +533,9 @@ impl MoreKind {
 
 impl MoreProtoConfig {
     pub fn table(&self) -> &str {
-        self.channels.first().map_or("master4", |c| &c.table)
+        self.channels
+            .first()
+            .map_or(crate::NO_TABLE_NAME, |c| &c.table)
     }
 
     pub(crate) fn sid_mut(&mut self) -> Option<&mut Sid> {

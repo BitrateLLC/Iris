@@ -14,9 +14,9 @@ nhrp spokes {                            # 服务器上不写 `server`，而是�
     server 10.255.0.1 at 192.0.2.1;      # 服务器在隧道内的地址，以及它的外部地址
     password "secret";                   # 最长 8 字节，明文发送
     holding-time 7200;                   # 默认值
-    ipv4;                                # 每个块一种地址族
+    table main4;                         # 每个块一种地址族
 }
-kernel out { ipv4 { import none; export all; } }   # 直达路由也由它写入内核：RTS_NHRP
+kernel out { table main4 { receive nothing; send all; } }   # 直达路由也由它写入内核：RTS_NHRP
 ```
 
 - 到其他路由器后方网络的路由要由别处提供：经由隧道的 BGP，或指向服务器的静态路由。

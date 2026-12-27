@@ -255,14 +255,8 @@ pub fn encode_peer_up(
 /// Encodes an RFC 7854 §4.10 BMP Peer Up Notification using actual BGP session handshake data
 /// (real wire Sent/Received OPEN messages and real TCP ports — REV-30).
 pub fn encode_peer_up_from_session(router_id: Ipv4Addr, info: &BgpSessionInfo) -> Vec<u8> {
-    let mut payload =
-        Vec::with_capacity(42 + 20 + info.sent_open.len() + info.recv_open.len());
-    push_per_peer_header(
-        &mut payload,
-        info.peer_addr,
-        info.peer_bgp_id,
-        info.peer_as,
-    );
+    let mut payload = Vec::with_capacity(42 + 20 + info.sent_open.len() + info.recv_open.len());
+    push_per_peer_header(&mut payload, info.peer_addr, info.peer_bgp_id, info.peer_as);
     match (info.peer_addr, info.local_addr) {
         (IpAddr::V6(_), IpAddr::V6(v6)) => payload.extend_from_slice(&v6.octets()),
         (IpAddr::V6(_), IpAddr::V4(_)) => {
@@ -371,20 +365,25 @@ struct LocRib {
     router_id: Ipv4Addr,
     local_as: u32,
     family: AddrFamily,
-    /// Zero for the default tables, else a value of its own for each table.
+    /// Zero for the main tables, else a value of its own for each table.
     distinguisher: u64,
     name: String,
     routes: HashMap<NetAddr, RouteEntry>,
 }
 
 impl LocRib {
-    fn new(router_id: Ipv4Addr, local_as: u32, family: AddrFamily, table: &str) -> Self {
-        let is_default = matches!(table, "master4" | "master6");
+    fn new(
+        router_id: Ipv4Addr,
+        local_as: u32,
+        family: AddrFamily,
+        table: &str,
+        is_main: bool,
+    ) -> Self {
         Self {
             router_id,
             local_as,
             family,
-            distinguisher: if is_default {
+            distinguisher: if is_main {
                 0
             } else {
                 // FNV-1a: must not change between restarts.
@@ -392,7 +391,7 @@ impl LocRib {
                     (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
                 })
             },
-            name: if is_default { "global" } else { table }.to_string(),
+            name: if is_main { "global" } else { table }.to_string(),
             routes: HashMap::new(),
         }
     }
@@ -555,6 +554,7 @@ impl Protocol for BmpProtocol {
                 self.cfg.local_as.unwrap_or(0),
                 table.family(),
                 &self.cfg.table,
+                ctx.tables.main().has(&self.cfg.table),
             )),
             _ => None,
         };
@@ -640,7 +640,8 @@ impl Protocol for BmpProtocol {
                 })
             });
             let mut statistics = self.cfg.statistics_interval.map(|every| {
-                let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+                let mut timer =
+                    tokio::time::interval_at(tokio::time::Instant::now() + every, every);
                 timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 timer
             });
@@ -816,12 +817,8 @@ impl Protocol for BmpProtocol {
                     .collect();
                 for (pkey, pas) in gone {
                     announced_peers.remove(&pkey);
-                    let down = encode_peer_down(
-                        pkey.0,
-                        pkey.1,
-                        pas,
-                        BMP_PEER_DOWN_REMOTE_NO_NOTIFY,
-                    );
+                    let down =
+                        encode_peer_down(pkey.0, pkey.1, pas, BMP_PEER_DOWN_REMOTE_NO_NOTIFY);
                     if write_bmp_timeout(stream, &down).await.is_err() {
                         return false;
                     }
@@ -1308,13 +1305,13 @@ mod tests {
             Arc::new(MemoryKernelBackend::new()),
         );
         let table = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
 
         let bmp = BmpProtocol::new(BmpConfig {
             name: "bmp1".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             collector: addr,
             sys_name: "iris-test".into(),
             local_as: Some(65000),
@@ -1371,7 +1368,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router_id = Ipv4Addr::new(10, 0, 0, 9);
         let daemon = IrisDaemon::new(router_id, Arc::new(MemoryKernelBackend::new()));
-        let table = daemon.create_table("cust4", AddrFamily::Ipv4).await.unwrap();
+        // The first one is the main table.
+        daemon
+            .create_table("main4", AddrFamily::Ipv4)
+            .await
+            .unwrap();
+        let table = daemon
+            .create_table("cust4", AddrFamily::Ipv4)
+            .await
+            .unwrap();
         let ch = table
             .attach_channel(ChannelConfig {
                 export_enabled: false,
@@ -1437,16 +1442,25 @@ mod tests {
         assert_eq!(first.iter().sum::<usize>(), 1);
 
         ch.update(route("198.51.100.0/24")).await.unwrap();
-        assert_eq!(update(&next().await.1).nlri[0].to_string(), "198.51.100.0/24");
-        ch.withdraw("198.51.100.0/24".parse().unwrap(), RouteSourceId::new("static1", 0))
-            .await
-            .unwrap();
+        assert_eq!(
+            update(&next().await.1).nlri[0].to_string(),
+            "198.51.100.0/24"
+        );
+        ch.withdraw(
+            "198.51.100.0/24".parse().unwrap(),
+            RouteSourceId::new("static1", 0),
+        )
+        .await
+        .unwrap();
         let gone = update(&next().await.1).withdrawn_routes;
         assert_eq!(gone[0].to_string(), "198.51.100.0/24");
 
         daemon.shutdown().await;
         let (kind, down) = next().await;
-        assert_eq!((kind, down[42]), (BMP_TYPE_PEER_DOWN, BMP_PEER_DOWN_LOCAL_TLV));
+        assert_eq!(
+            (kind, down[42]),
+            (BMP_TYPE_PEER_DOWN, BMP_PEER_DOWN_LOCAL_TLV)
+        );
         assert_eq!(next().await.0, BMP_TYPE_TERMINATION);
     }
 
@@ -1464,7 +1478,10 @@ mod tests {
         assert_eq!(up[5], BMP_TYPE_PEER_UP);
         // Sent OPEN starts at offset 6 (hdr) + 42 (per-peer) + 20 (local addr + ports) = 68
         // Byte 68 + 28 = opt_param_len of Sent OPEN -> must be non-zero (carries real capabilities!)
-        assert!(up[68 + 28] > 0, "REV-20: Sent OPEN must carry BGP capabilities");
+        assert!(
+            up[68 + 28] > 0,
+            "REV-20: Sent OPEN must carry BGP capabilities"
+        );
 
         let eor = encode_end_of_rib(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)),
@@ -1517,12 +1534,12 @@ mod tests {
             Arc::new(MemoryKernelBackend::new()),
         );
         let table = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
         let bmp = BmpProtocol::new(BmpConfig {
             name: "bmp_rev30".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             collector: addr,
             sys_name: "iris-rev30".into(),
             local_as: Some(65001),
@@ -1584,7 +1601,7 @@ mod tests {
 
     #[tokio::test]
     async fn rev32_bmp_never_synthesizes_fake_peer_up_after_peer_down_and_sends_real_up_on_reconnect()
-    {
+     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1611,12 +1628,12 @@ mod tests {
             Arc::new(MemoryKernelBackend::new()),
         );
         let table = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
         let bmp = BmpProtocol::new(BmpConfig {
             name: "bmp_rev32".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             collector: addr,
             sys_name: "iris-rev32".into(),
             local_as: Some(65001),
@@ -1718,14 +1735,21 @@ mod tests {
             .filter(|(t, _)| *t == BMP_TYPE_PEER_UP)
             .map(|(_, body)| u16::from_be_bytes([body[42 + 16], body[42 + 17]]))
             .collect();
-        let peer_downs = frames.iter().filter(|(t, _)| *t == BMP_TYPE_PEER_DOWN).count();
+        let peer_downs = frames
+            .iter()
+            .filter(|(t, _)| *t == BMP_TYPE_PEER_DOWN)
+            .count();
         let non_eor_route_mons = frames
             .iter()
-            .filter(|(t, body)| *t == BMP_TYPE_ROUTE_MONITORING && body.len().saturating_sub(42) != 23)
+            .filter(|(t, body)| {
+                *t == BMP_TYPE_ROUTE_MONITORING && body.len().saturating_sub(42) != 23
+            })
             .count();
         let eor_route_mons = frames
             .iter()
-            .filter(|(t, body)| *t == BMP_TYPE_ROUTE_MONITORING && body.len().saturating_sub(42) == 23)
+            .filter(|(t, body)| {
+                *t == BMP_TYPE_ROUTE_MONITORING && body.len().saturating_sub(42) == 23
+            })
             .count();
 
         assert_eq!(peer_downs, 1, "expected exactly 1 Peer Down");
@@ -1773,12 +1797,12 @@ mod tests {
             Arc::new(MemoryKernelBackend::new()),
         );
         let table = daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
         let bmp = BmpProtocol::new(BmpConfig {
             name: "bmp_rev36".into(),
-            table: "master4".into(),
+            table: "main4".into(),
             collector: addr,
             sys_name: "iris-rev36".into(),
             local_as: Some(65001),
@@ -1926,7 +1950,7 @@ mod tests {
                 ProtoClass::Bgp
             }
             fn table_name(&self) -> &str {
-                "master4"
+                "main4"
             }
             fn channel_config(&self) -> ChannelConfig {
                 ChannelConfig {
@@ -2007,13 +2031,13 @@ mod tests {
             Arc::new(MemoryKernelBackend::new()),
         );
         daemon
-            .create_table("master4", AddrFamily::Ipv4)
+            .create_table("main4", AddrFamily::Ipv4)
             .await
             .unwrap();
         daemon
             .spawn_protocol(Box::new(BmpProtocol::new(BmpConfig {
                 name: "bmp_rev39".into(),
-                table: "master4".into(),
+                table: "main4".into(),
                 collector: addr,
                 sys_name: "iris-rev39".into(),
                 local_as: Some(65001),

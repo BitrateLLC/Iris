@@ -90,7 +90,7 @@ impl Lab {
         let kernel = Arc::new(MemoryKernelBackend::new());
         let daemon = Arc::new(IrisDaemon::new("10.0.0.1".parse().unwrap(), kernel));
         daemon
-            .create_table("master4", iris_types::AddrFamily::Ipv4)
+            .create_table("main4", iris_types::AddrFamily::Ipv4)
             .await
             .unwrap();
         let listener = iris_rpc::bind_unix_socket(&socket).await.unwrap();
@@ -349,7 +349,7 @@ async fn rfc6241_state_with_a_filter() {
         "<ribs><rib><address-family xmlns:v=\"{v4}\">v:ipv4-unicast</address-family><name/></rib></ribs>"
     );
     let found = c.ask(&routing(&rib)).await;
-    assert!(found.contains("<name>master4</name>"), "{found}");
+    assert!(found.contains("<name>main4</name>"), "{found}");
     let rib = rib.replace("ipv4", "ipv6");
     assert_eq!(c.ask(&routing(&rib)).await, "");
     assert!(c.ask("<get/>").await.contains("<module-set-id"));
@@ -371,9 +371,9 @@ async fn rfc8040_state_and_configuration() {
         answer.body,
         "<router-id xmlns=\"urn:ietf:params:xml:ns:yang:ietf-routing\">10.0.0.1</router-id>"
     );
-    let rib = "/restconf/data/ietf-routing:routing/ribs/rib=master%34";
+    let rib = "/restconf/data/ietf-routing:routing/ribs/rib=main%34";
     let answer = get(&format!("{rib}?fields=name;default-rib")).await;
-    let expected = "{\"ietf-routing:rib\":[{\"default-rib\":true,\"name\":\"master4\"}]}";
+    let expected = "{\"ietf-routing:rib\":[{\"default-rib\":true,\"name\":\"main4\"}]}";
     assert_eq!(answer.body, expected);
     let depth = get("/restconf/data?depth=1").await;
     assert_eq!(depth.body, "{\"ietf-restconf:data\":{}}");

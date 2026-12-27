@@ -388,7 +388,9 @@ mod tests {
     use iris_auth::MacAlgorithm;
 
     fn node(keys: &[&str]) -> Authenticator {
-        let keys = keys.iter().map(|k| (MacAlgorithm::HmacSha256, k.to_string()));
+        let keys = keys
+            .iter()
+            .map(|k| (MacAlgorithm::HmacSha256, k.to_string()));
         Authenticator::new(BabelAuth {
             keys: keys.collect(),
             permissive: false,
@@ -427,7 +429,11 @@ mod tests {
             .map(|i| alice.sign(&hello, a, if i < 2 { group } else { b }))
             .collect();
         for i in [3, 1, 2, 0] {
-            assert_eq!(bob.check(&packets[i], a, b, later(300)), (true, None), "{i}");
+            assert_eq!(
+                bob.check(&packets[i], a, b, later(300)),
+                (true, None),
+                "{i}"
+            );
         }
         for old in packets.iter().chain([&answer]) {
             assert!(!bob.check(old, a, b, later(9000)).0);
@@ -448,7 +454,10 @@ mod tests {
         // A restart needs a new challenge, and so does a long silence.
         bob.auth.permissive = false;
         let packet = node(&["old"]).sign(&hello, a, b);
-        assert!(matches!(bob.check(&packet, a, b, later(20_000)), (false, Some(_))));
+        assert!(matches!(
+            bob.check(&packet, a, b, later(20_000)),
+            (false, Some(_))
+        ));
         let packet = alice.sign(&hello, a, b);
         let silent = bob.check(&packet, a, b, later(400_000));
         assert!(matches!(silent, (false, Some(_))));

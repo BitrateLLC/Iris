@@ -14,7 +14,7 @@ srv6 {
 }
 ```
 
-- Other routers need routes to these addresses. `locator` in OSPF version 3 and IS-IS announces them, see below; with other protocols, export a `static` route.
+- Other routers need routes to these addresses. `locator` in OSPF version 3 and IS-IS announces them, see below; with other protocols, send a `static` route.
 - `end-dt4` and `end-dt46` need a VRF device with that table (`ip link add ... type vrf table 10`), which Iris does not create.
 - Link-local addresses cannot be used after `via` here.
 - `sid fc00:0:1:: end next-csid block 32 node 16;` makes a segment that others can compress (RFC 9800), also with `end-x`. Linux needs whole bytes for both numbers.
@@ -36,18 +36,18 @@ ospf core {
         interface eth0;
         interface lo;
     }
-    ipv6;
+    table main6;
 }
-kernel main { ipv6 { import none; export ospf; } }
+kernel k6 { table main6 { receive nothing; send only ospf; } }
 bgp other-end {
     local 2001:db8:f::1 as 65000;
     neighbor 2001:db8:f::2 as 65000;
     srv6;                                # use the segments of this neighbor
     extended-next-hop;                   # IPv4 routes with an IPv6 next hop
-    ipv4 {
+    table main4 {
         srv6-sid fc00:1::46;             # routes from here lead to this segment
-        import all;
-        export static;
+        receive all;
+        send only static;
     }
 }
 ```

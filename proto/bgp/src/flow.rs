@@ -213,7 +213,9 @@ impl FlowSession {
                 continue;
             };
             // As in `OverlaySession::keep`
-            let old = self.restarted[usize::from(v6)].as_ref().map(|(stay, _)| *stay);
+            let old = self.restarted[usize::from(v6)]
+                .as_ref()
+                .map(|(stay, _)| *stay);
             let last = old.filter(|old| old.is_long_lived && stay.then.is_some());
             if last.is_none() && old.is_some() {
                 self.sweep(v6);
@@ -292,7 +294,12 @@ impl FlowSession {
         loop {
             let [v4, v6] = &mut self.unicast;
             let check_at = self.check_at;
-            let sweep_at = self.restarted.iter().flatten().map(|(stay, _)| stay.until).min();
+            let sweep_at = self
+                .restarted
+                .iter()
+                .flatten()
+                .map(|(stay, _)| stay.until)
+                .min();
             let event = tokio::select! {
                 () = sleep_until(sweep_at.unwrap_or_else(Instant::now)), if sweep_at.is_some() => {
                     let is_over = |v6: &bool| {
