@@ -295,4 +295,4 @@ cd docs && npm ci && npm run dev
 
 ## License
 
-MIT or Apache-2.0, at your option.
+GPL-3.0-only, see [LICENSE](LICENSE).

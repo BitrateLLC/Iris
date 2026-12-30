@@ -145,7 +145,7 @@ jobs:
           mkdir -p "dist/${PKG}" release-assets
           cp "$IRISD" "dist/${PKG}/irisd"
           cp "$IRISCTL" "dist/${PKG}/irisctl"
-          cp LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
+          cp LICENSE "dist/${PKG}/"
           chmod +x "dist/${PKG}/irisd" "dist/${PKG}/irisctl"
           tar -C dist -czf "release-assets/${PKG}.tar.gz" "${PKG}"
           (cd release-assets && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")

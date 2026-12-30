@@ -295,4 +295,4 @@ cd docs && npm ci && npm run dev
 
 ## 许可证
 
-MIT 或 Apache-2.0，任选其一。
+GPL-3.0-only，见 [LICENSE](LICENSE)。
