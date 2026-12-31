@@ -277,7 +277,7 @@ impl Message {
         let data = data.get(..usize::from(half(10)?))?;
         let family = half(2)?;
         // Addresses of IPv4 on the outside, and only version 1
-        if half(0)? != 1 || *data.get(16)? != 1 || checksum(data) != 0 {
+        if data.len() < 20 || half(0)? != 1 || data[16] != 1 || checksum(data) != 0 {
             return None;
         }
         let kind = match data[17] {
@@ -371,6 +371,15 @@ mod tests {
             assert_eq!(Message::read(&data), Some(m));
             for end in 0..data.len() {
                 assert_eq!(Message::read(&data[..end]), None);
+                // The same if the message itself says that it is that short.
+                let mut short = data[..end].to_vec();
+                if end >= 16 {
+                    short[10..12].copy_from_slice(&(end as u16).to_be_bytes());
+                    short[12..14].fill(0);
+                    let sum = checksum(&short);
+                    short[12..14].copy_from_slice(&sum.to_be_bytes());
+                    let _ = Message::read(&short);
+                }
             }
         }
         // The packet of an indication

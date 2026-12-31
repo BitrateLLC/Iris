@@ -186,8 +186,8 @@ enum Expr {
     /// The table (else all) with the prefix and the AS (else those of the route)
     RoaCheck(Option<String>, Option<(Box<Expr>, Box<Expr>)>),
     Not(Box<Expr>),
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    /// Conditions with `&&` or `||` before each but the first, from left to right
+    Logic(Box<Expr>, Vec<(Logic, Expr)>),
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
@@ -246,6 +246,12 @@ enum VarRef {
     BgpExtCommunityEmpty,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Logic {
+    And,
+    Or,
+}
+
 #[derive(Debug, Clone)]
 enum Stmt {
     Accept(Option<String>),
@@ -282,8 +288,8 @@ enum Stmt {
     BgpExtCommunityDelete(Arc<[ExtCommunityPattern]>),
     BgpExtCommunityEmpty,
     If {
-        cond: Expr,
-        then_body: Vec<Stmt>,
+        /// The first one, and those after `else if`
+        arms: Vec<(Expr, Vec<Stmt>)>,
         else_body: Vec<Stmt>,
     },
     Case {
@@ -613,6 +619,19 @@ fn tokenize(input: &str) -> Result<(Vec<Token>, Vec<usize>), DslError> {
     Ok((tokens, offsets))
 }
 
+/// How many statements or expressions can be in each other. Each needs some of the stack, both
+/// here and when the filter runs.
+const MAX_NESTING: usize = 100;
+
+/// The stack that threads need to run any filter that compiles, with functions that call
+/// themselves until the limit: up to 4 MiB, and ten times as much without optimizations. Only what
+/// is used of it takes memory.
+pub const STACK_SIZE: usize = if cfg!(debug_assertions) {
+    64 << 20
+} else {
+    8 << 20
+};
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -621,6 +640,10 @@ struct Parser {
     roa_tables: Vec<String>,
     /// Whether something depends on ROAs or ASPAs
     uses_records: bool,
+    /// How many statements and expressions the parser is in
+    depth: usize,
+    /// How many expressions are in each other in the last one that was read
+    height: usize,
 }
 
 impl Parser {
@@ -632,6 +655,8 @@ impl Parser {
             locals: vec![HashMap::new()],
             roa_tables: Vec::new(),
             uses_records: false,
+            depth: 0,
+            height: 0,
         }
     }
 
@@ -646,6 +671,33 @@ impl Parser {
         if let Some(scope) = self.locals.last_mut() {
             scope.insert(name, ());
         }
+    }
+
+    /// Reads something that can have more of the same kind in it.
+    fn nested<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, DslError>,
+    ) -> Result<T, DslError> {
+        self.check_nesting(self.depth)?;
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
+    }
+
+    fn check_nesting(&self, depth: usize) -> Result<(), DslError> {
+        if depth >= MAX_NESTING {
+            return Err(DslError::Parse(format!(
+                "more than {MAX_NESTING} statements or expressions in each other"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The last expression becomes part of a new one, next to another with this height.
+    fn join(&mut self, height: usize) -> Result<(), DslError> {
+        self.height = self.height.max(height) + 1;
+        self.check_nesting(self.height)
     }
 
     fn is_type_keyword(word: &str) -> bool {
@@ -909,8 +961,10 @@ impl Parser {
     fn parse_call_args(&mut self) -> Result<Vec<Expr>, DslError> {
         self.expect(Token::LParen)?;
         let mut args = Vec::new();
+        let mut height = 0;
         while self.peek().is_some() && self.peek() != Some(&Token::RParen) {
             args.push(self.parse_expr()?);
+            height = height.max(self.height);
             if self.peek() == Some(&Token::Comma) {
                 self.next();
             } else {
@@ -918,6 +972,7 @@ impl Parser {
             }
         }
         self.expect(Token::RParen)?;
+        self.join(height)?;
         Ok(args)
     }
 
@@ -943,6 +998,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, DslError> {
+        self.nested(Self::parse_any_stmt)
+    }
+
+    fn parse_any_stmt(&mut self) -> Result<Stmt, DslError> {
         let ident = self.expect_ident()?;
         match ident.as_str() {
             "accept" => {
@@ -966,26 +1025,29 @@ impl Parser {
                 Ok(Stmt::Reject(msg))
             }
             "if" => {
-                let cond = self.parse_expr()?;
-                let kw = self.expect_ident()?;
-                if kw != "then" {
-                    return Err(DslError::Parse(format!("expected 'then', got '{kw}'")));
-                }
-                let then_body = self.parse_block_or_single()?;
-                // REV-23: Do not consume `else:` (a `case` default arm label) as an `if` else-branch!
-                let else_body = if matches!(self.peek(), Some(Token::Ident(s)) if s == "else")
-                    && self.peek_at(1) != Some(&Token::Colon)
-                {
+                let mut arms = Vec::new();
+                let mut else_body = Vec::new();
+                loop {
+                    let cond = self.parse_expr()?;
+                    let kw = self.expect_ident()?;
+                    if kw != "then" {
+                        return Err(DslError::Parse(format!("expected 'then', got '{kw}'")));
+                    }
+                    arms.push((cond, self.parse_block_or_single()?));
+                    // REV-23: Do not consume `else:` (a `case` default arm label) as an `if` else-branch!
+                    if !matches!(self.peek(), Some(Token::Ident(s)) if s == "else")
+                        || self.peek_at(1) == Some(&Token::Colon)
+                    {
+                        break;
+                    }
                     self.next();
-                    self.parse_block_or_single()?
-                } else {
-                    Vec::new()
-                };
-                Ok(Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                })
+                    if !matches!(self.peek(), Some(Token::Ident(s)) if s == "if") {
+                        else_body = self.parse_block_or_single()?;
+                        break;
+                    }
+                    self.next();
+                }
+                Ok(Stmt::If { arms, else_body })
             }
             "case" => {
                 let expr = self.parse_expr()?;
@@ -1419,32 +1481,36 @@ impl Parser {
 
     /// `&&` and `||` have equal precedence and are left-associative.
     fn parse_logical(&mut self) -> Result<Expr, DslError> {
-        let mut left = self.parse_unary()?;
+        let first = self.parse_unary()?;
+        let mut height = self.height;
+        let mut rest = Vec::new();
         loop {
-            match self.peek() {
-                Some(Token::AndAnd) => {
-                    self.next();
-                    let right = self.parse_unary()?;
-                    left = Expr::And(Box::new(left), Box::new(right));
-                }
-                Some(Token::OrOr) => {
-                    self.next();
-                    let right = self.parse_unary()?;
-                    left = Expr::Or(Box::new(left), Box::new(right));
-                }
+            let operator = match self.peek() {
+                Some(Token::AndAnd) => Logic::And,
+                Some(Token::OrOr) => Logic::Or,
                 _ => break,
-            }
+            };
+            self.next();
+            rest.push((operator, self.parse_unary()?));
+            height = height.max(self.height);
         }
-        Ok(left)
+        if rest.is_empty() {
+            return Ok(first);
+        }
+        self.join(height)?;
+        Ok(Expr::Logic(Box::new(first), rest))
     }
 
     fn parse_unary(&mut self) -> Result<Expr, DslError> {
-        if self.peek() == Some(&Token::Bang) {
-            self.next();
-            let inner = self.parse_unary()?;
-            return Ok(Expr::Not(Box::new(inner)));
-        }
-        self.parse_comparison()
+        self.nested(|parser| {
+            if parser.peek() != Some(&Token::Bang) {
+                return parser.parse_comparison();
+            }
+            parser.next();
+            let inner = parser.parse_unary()?;
+            parser.join(0)?;
+            Ok(Expr::Not(Box::new(inner)))
+        })
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, DslError> {
@@ -1484,7 +1550,9 @@ impl Parser {
             }
             _ => return Ok(left),
         };
+        let height = self.height;
         let right = self.parse_unary()?;
+        self.join(height)?;
         Ok(match op {
             "==" => Expr::Eq(Box::new(left), Box::new(right)),
             "!=" => Expr::Ne(Box::new(left), Box::new(right)),
@@ -1504,12 +1572,16 @@ impl Parser {
             match self.peek() {
                 Some(Token::Plus) => {
                     self.next();
+                    let height = self.height;
                     let right = self.parse_multiplicative()?;
+                    self.join(height)?;
                     left = Expr::Add(Box::new(left), Box::new(right));
                 }
                 Some(Token::Minus) => {
                     self.next();
+                    let height = self.height;
                     let right = self.parse_multiplicative()?;
+                    self.join(height)?;
                     left = Expr::Sub(Box::new(left), Box::new(right));
                 }
                 _ => break,
@@ -1527,7 +1599,9 @@ impl Parser {
                 _ => return Ok(left),
             };
             self.next();
+            let height = self.height;
             let right = self.parse_primary()?;
+            self.join(height)?;
             left = operator(Box::new(left), Box::new(right));
         }
     }
@@ -1880,6 +1954,7 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, DslError> {
+        self.height = 0;
         match self.next() {
             Some(Token::LParen) => self.parse_paren_expr_or_tuple(),
             Some(Token::LBracket) => self.parse_bracket_set(),
@@ -1957,7 +2032,9 @@ impl Parser {
                         self.expect(Token::Comma)?;
                         let net_expr = self.parse_expr()?;
                         self.expect(Token::Comma)?;
+                        let height = self.height;
                         let asn_expr = self.parse_expr()?;
+                        self.join(height)?;
                         self.expect(Token::RParen)?;
                         let route = (Box::new(net_expr), Box::new(asn_expr));
                         Ok(Expr::RoaCheck(Some(table), Some(route)))
@@ -2045,9 +2122,14 @@ fn validate_expr_calls(
             validate_expr_calls(a, functions)
         }
         Expr::Not(e) => validate_expr_calls(e, functions),
-        Expr::And(a, b)
-        | Expr::Or(a, b)
-        | Expr::Add(a, b)
+        Expr::Logic(first, rest) => {
+            validate_expr_calls(first, functions)?;
+            for (_, next) in rest {
+                validate_expr_calls(next, functions)?;
+            }
+            Ok(())
+        }
+        Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
         | Expr::Div(a, b)
@@ -2114,13 +2196,11 @@ fn validate_stmts_calls(
                     validate_expr_calls(e, functions)?;
                 }
             }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                validate_expr_calls(cond, functions)?;
-                validate_stmts_calls(then_body, functions)?;
+            Stmt::If { arms, else_body } => {
+                for (cond, body) in arms {
+                    validate_expr_calls(cond, functions)?;
+                    validate_stmts_calls(body, functions)?;
+                }
                 validate_stmts_calls(else_body, functions)?;
             }
             Stmt::Case {
@@ -2712,16 +2792,18 @@ impl DslFilter {
                 Stmt::BgpExtCommunityEmpty => {
                     ctx.route.attrs_mut().set_ext_communities([]);
                 }
-                Stmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => {
-                    let cond_val = self.eval_bool(cond, ctx, env);
-                    if let Some(act) = ctx.action {
-                        return StmtOutcome::Terminated(act);
+                Stmt::If { arms, else_body } => {
+                    let mut branch = else_body;
+                    for (cond, body) in arms {
+                        let is_met = self.eval_bool(cond, ctx, env);
+                        if let Some(act) = ctx.action {
+                            return StmtOutcome::Terminated(act);
+                        }
+                        if is_met {
+                            branch = body;
+                            break;
+                        }
                     }
-                    let branch = if cond_val { then_body } else { else_body };
                     match self.exec_stmts(branch, ctx, env) {
                         StmtOutcome::Continue => {}
                         other => return other,
@@ -3095,19 +3177,14 @@ impl DslFilter {
                 Value::Roa(status)
             }
             Expr::Not(inner) => Value::Bool(!self.eval_bool(inner, ctx, env)),
-            Expr::And(a, b) => {
-                if !self.eval_bool(a, ctx, env) {
-                    Value::Bool(false)
-                } else {
-                    Value::Bool(self.eval_bool(b, ctx, env))
+            Expr::Logic(first, rest) => {
+                let mut value = self.eval_bool(first, ctx, env);
+                for (operator, next) in rest {
+                    if value == (*operator == Logic::And) {
+                        value = self.eval_bool(next, ctx, env);
+                    }
                 }
-            }
-            Expr::Or(a, b) => {
-                if self.eval_bool(a, ctx, env) {
-                    Value::Bool(true)
-                } else {
-                    Value::Bool(self.eval_bool(b, ctx, env))
-                }
+                Value::Bool(value)
             }
             Expr::Add(a, b) => match (self.eval_expr(a, ctx, env), self.eval_expr(b, ctx, env)) {
                 (Value::Int(x), Value::Int(y)) => Value::Int(x.saturating_add(y)),
@@ -3803,6 +3880,75 @@ accept;
         let mut utf8_rt = make_rt("203.0.113.0/24");
         assert_eq!(utf8_case.evaluate(&mut utf8_rt), FilterAction::Accept);
         assert_eq!(utf8_rt.attrs.preference, 150);
+    }
+
+    #[test]
+    fn nesting_has_a_limit() {
+        let thread = std::thread::Builder::new().stack_size(STACK_SIZE);
+        thread.spawn(check_nesting).unwrap().join().unwrap();
+    }
+
+    fn check_nesting() {
+        let compile = |script: &str| DslFilter::compile("f", script, FilterAction::Reject, None);
+        let deep = |open: &str, inner: &str, close: &str, count: usize| {
+            format!("{}{inner}{}", open.repeat(count), close.repeat(count))
+        };
+        let is = |condition: String| format!("if {condition} then accept;");
+        let scripts = |count: usize| {
+            [
+                is(deep("(", "true", ")", count)),
+                is(deep("!", "true", "", count)),
+                is(deep("f(", "true", ")", count)) + " function f(bool x) { return x; }",
+                is(format!("1{} > 0", " + 1".repeat(count))),
+                deep("if true then { ", "accept;", " }", count),
+            ]
+        };
+        for script in scripts(100_000) {
+            let error = compile(&script).err().unwrap().to_string();
+            assert!(error.contains("in each other"), "{error}");
+        }
+        let attrs = RouteAttrs::new(1, RouteSource::Static, RouteDest::Blackhole);
+        let prefix = "192.0.2.0/24".parse().unwrap();
+        let source = iris_types::RouteSourceId::new("s", 0);
+        let mut route = RouteEntry::new(prefix, source, attrs.into());
+        for script in scripts(90) {
+            let filter = compile(&script).unwrap();
+            assert_eq!(filter.evaluate(&mut route), FilterAction::Accept);
+        }
+        // Chains can be long. They stop where they did before.
+        for script in [
+            is("proto = \"x\" || ".repeat(5000) + "proto = \"s\" || 1 / 0 = 1"),
+            is(format!("true{}", " && true || 1 / 0 = 1".repeat(5000))),
+            "if false then reject; else ".repeat(5000) + "accept;",
+            "if false then reject; else ".repeat(5000) + "if true then accept; else reject;",
+        ] {
+            let filter = compile(&script).unwrap();
+            assert_eq!(filter.evaluate(&mut route), FilterAction::Accept);
+        }
+    }
+
+    #[test]
+    fn chains_of_conditions_go_from_left_to_right() {
+        let attrs = RouteAttrs::new(1, RouteSource::Static, RouteDest::Blackhole);
+        let source = iris_types::RouteSourceId::new("s", 0);
+        let mut route = RouteEntry::new("192.0.2.0/24".parse().unwrap(), source, attrs.into());
+        for bits in 0..64 {
+            let bit = |at: u32| bits >> at & 1 == 1;
+            let (a, b, c) = (bit(0), bit(1), bit(2));
+            let mut want = a;
+            let mut text = a.to_string();
+            for (value, is_and) in [(b, bit(3)), (c, bit(4)), (bit(5), !bit(3))] {
+                want = if is_and { want && value } else { want || value };
+                text += &format!(" {} {value}", if is_and { "&&" } else { "||" });
+            }
+            let script = format!("if {text} then accept; reject;");
+            let filter = DslFilter::compile("f", &script, FilterAction::Reject, None).unwrap();
+            assert_eq!(
+                filter.evaluate(&mut route) == FilterAction::Accept,
+                want,
+                "{text}"
+            );
+        }
     }
 
     #[test]

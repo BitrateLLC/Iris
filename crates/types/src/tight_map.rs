@@ -218,7 +218,8 @@ impl<K: Eq + Hash, V, S: BuildHasher> TightMap<K, V, S> {
 
     fn grow(&mut self, places: usize) {
         self.places = places;
-        let mut len = places;
+        // The last entries may be behind all places.
+        let mut len = places.max(self.slots.len);
         let start = loop {
             // Puts all entries next to each other at the end, to spread them from there. Then each
             // only has to go back.
@@ -311,6 +312,18 @@ mod tests {
             assert_eq!(tight.remove(&Key(key)), map.remove(&key));
         }
         assert!(tight.is_empty() && tight.slots.len <= 1024);
+    }
+
+    #[test]
+    fn keeps_all_entries_of_small_maps() {
+        for number in 0..5000u32 {
+            let mut map = TightMap::<_, _>::default();
+            for key in 0..24 {
+                map.insert(number * 24 + key, key);
+                assert_eq!(map.iter().count(), map.len());
+            }
+            assert!((0..24).all(|key| map.get(&(number * 24 + key)) == Some(&key)));
+        }
     }
 
     #[test]

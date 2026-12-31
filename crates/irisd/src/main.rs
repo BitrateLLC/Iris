@@ -75,11 +75,10 @@ impl Active {
     }
 
     fn parse(path: &Path, text: String) -> Result<Self> {
-        let cfg = IrisConfig::from_text_for(path, &text)?;
+        let (cfg, has_includes) = IrisConfig::from_text_with_includes(path, &text)?;
         protocols::check(&cfg)?;
         // The text has to stand for itself.
-        let is_whole = text.lines().all(|l| !l.trim_start().starts_with("include"));
-        let text = if is_whole { text } else { cfg.to_text() };
+        let text = if has_includes { cfg.to_text() } else { text };
         Ok(Self { cfg, text })
     }
 }
@@ -272,8 +271,9 @@ impl ReconfigureHandler for Control {
         }
         // A program that cannot start again must not end.
         let path = &self.default_config_path;
-        IrisConfig::from_file(path)
-            .map_err(|e| format!("not restarting: {} is not usable: {e}", path.display()))?;
+        check_start(path)
+            .await
+            .map_err(|e| format!("not restarting: {} is not usable: {e:#}", path.display()))?;
         let program = own_program().map_err(|e| format!("not restarting: {e}"))?;
         self.daemon.restart().leave();
         self.daemon.cancel_token().cancel();
@@ -413,6 +413,78 @@ impl<'a> Plan<'a> {
     }
 }
 
+struct Start {
+    name: String,
+    protocol: Box<dyn Protocol>,
+    fingerprints: (String, String),
+    /// Whether another one with this name has to stop first
+    is_restart: bool,
+}
+
+/// The protocols and filters of a new configuration, before anything of it is in use
+#[derive(Default)]
+struct Staged {
+    starts: Vec<Start>,
+    reloads: Vec<FilterReload>,
+    unchanged: usize,
+}
+
+impl Staged {
+    async fn build(daemon: &IrisDaemon, cfg: &IrisConfig, steps: &[Step<'_>]) -> Result<Self> {
+        let mut out = Self::default();
+        for step in steps {
+            let (proto_cfg, name) = (step.protocol, step.protocol.name());
+            let fingerprints = step.fingerprints.clone();
+            let failed = || {
+                format!(
+                    "failed staging protocol '{name}'; aborted reconfigure without stopping active protocols"
+                )
+            };
+            match step.action {
+                Action::Keep => out.unchanged += 1,
+                Action::Reload => {
+                    let new = FilterReload::build(daemon, cfg, proto_cfg).with_context(failed)?;
+                    out.reloads.push(FilterReload {
+                        fingerprints: Some(fingerprints),
+                        ..new
+                    });
+                }
+                Action::Start | Action::Restart => {
+                    let protocol = protocols::build(daemon, cfg, proto_cfg).await;
+                    out.starts.push(Start {
+                        name: name.to_string(),
+                        protocol: protocol.with_context(failed)?,
+                        fingerprints,
+                        is_restart: step.action == Action::Restart,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Fails if irisd could not start with a file, such as because a key is missing.
+async fn check_start(path: &Path) -> Result<()> {
+    let cfg = Active::load(path)?.cfg;
+    // One that has nothing to do with the system
+    let daemon = IrisDaemon::new(cfg.router_id, Arc::new(MemoryKernelBackend::new()));
+    for t in &cfg.tables {
+        daemon.ensure_table(t.name.clone(), t.family).await?;
+    }
+    let wanted = cfg.protocols.iter().filter(|p| !p.is_disabled());
+    let mut result = Ok(());
+    for p in wanted {
+        let built = protocols::build(&daemon, &cfg, p).await;
+        result = built.map(drop).with_context(|| p.name().to_string());
+        if result.is_err() {
+            break;
+        }
+    }
+    daemon.shutdown().await;
+    result
+}
+
 /// Applies `cfg` incrementally against a running `IrisDaemon`.
 ///
 /// Validates immutable daemon/table settings and pre-builds all new/changed protocol instances
@@ -441,47 +513,21 @@ async fn apply_config(
         }
     }
 
-    configure_segments(daemon, cfg).await;
-
     // Phase 3: Compute diff and pre-build ALL new/modified enabled protocols (and hitless filter swaps)
     let Plan { steps, to_stop } = Plan::new(daemon, cfg, admin_disabled).await;
-
-    type StagedStart = (String, Box<dyn Protocol>, String, String, bool);
-    let mut staged_starts: Vec<StagedStart> = Vec::new();
-    let mut staged_filter_reloads: Vec<FilterReload> = Vec::new();
-    let mut unchanged = 0usize;
-
-    for step in &steps {
-        let (proto_cfg, name) = (step.protocol, step.protocol.name());
-        let (all, core) = &step.fingerprints;
-        match step.action {
-            Action::Keep => unchanged += 1,
-            Action::Reload => staged_filter_reloads.push(FilterReload {
-                fingerprints: Some(step.fingerprints.clone()),
-                ..FilterReload::build(daemon, cfg, proto_cfg)?
-            }),
-            Action::Start | Action::Restart => match protocols::build(daemon, cfg, proto_cfg).await
-            {
-                Ok(proto) => staged_starts.push((
-                    name.to_string(),
-                    proto,
-                    all.clone(),
-                    core.clone(),
-                    step.action == Action::Restart,
-                )),
-                Err(err) => {
-                    for created in &newly_created_tables {
-                        let _ = daemon.remove_table(created).await;
-                    }
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed staging protocol '{name}'; aborted reconfigure without stopping active protocols"
-                        )
-                    });
-                }
-            },
+    let staged = match Staged::build(daemon, cfg, &steps).await {
+        Ok(staged) => staged,
+        Err(err) => {
+            for created in &newly_created_tables {
+                let _ = daemon.remove_table(created).await;
+            }
+            return Err(err);
         }
-    }
+    };
+    let unchanged = staged.unchanged;
+
+    // From here on, nothing in the configuration can be wrong.
+    configure_segments(daemon, cfg).await;
 
     // Phase 4: Commit protocol stops, hitless filter reloads, restarts, and starts
     let main = |family| cfg.main_table(family).map(str::to_string);
@@ -497,7 +543,7 @@ async fn apply_config(
     }
 
     let mut reloaded = 0usize;
-    for item in staged_filter_reloads {
+    for item in staged.reloads {
         let name = item.name.clone();
         if !item.apply(daemon).await {
             continue;
@@ -508,19 +554,17 @@ async fn apply_config(
 
     let mut restarted = 0usize;
     let mut started = 0usize;
-    for (name, proto, new_fp, new_core_fp, is_restart) in staged_starts {
-        if is_restart {
-            daemon.stop_protocol(&name).await?;
-            daemon
-                .spawn_protocol_with_fingerprints(proto, new_fp, new_core_fp)
-                .await?;
+    for start in staged.starts {
+        if start.is_restart {
+            daemon.stop_protocol(&start.name).await?;
             restarted += 1;
         } else {
-            daemon
-                .spawn_protocol_with_fingerprints(proto, new_fp, new_core_fp)
-                .await?;
             started += 1;
         }
+        let (all, core) = start.fingerprints;
+        daemon
+            .spawn_protocol_with_fingerprints(start.protocol, all, core)
+            .await?;
     }
 
     // Phase 5: Remove tables deleted from config (now that removed protocols are stopped)
@@ -803,8 +847,15 @@ async fn configure_segments(daemon: &IrisDaemon, cfg: &IrisConfig) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Filters run in these threads.
+    runtime.thread_stack_size(iris_filter::dsl::STACK_SIZE);
+    let runtime = runtime.enable_all().build()?;
+    runtime.block_on(run())
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     tracing_subscriber::fmt()
@@ -1236,6 +1287,27 @@ table vrf100 ipv4;
         assert!(ask(RpcRequest::Confirm).await.contains("stays"));
         assert!(ask(RpcRequest::Rollback).await.contains("reloaded=1"));
         assert_eq!(ask(configure(true, None)).await, preview);
+        // Nothing of a configuration is used if it cannot work, and irisd does not start again.
+        let broken = "\nmpls { interfaces e*; route 100 via 192.0.2.1 interface e0; } table extra ipv4; \
+                      bgp b { local 192.0.2.9 as 1; neighbor 192.0.2.7 as 2; ipv4; \
+                      bgpsec { key \"/nowhere/key.pem\"; } } table more ipv4 { receive from b all; }";
+        std::fs::write(&conf_path, make_conf(false) + broken).unwrap();
+        for request in [configure(false, None), RpcRequest::GracefulRestart] {
+            let answer = ask(request).await;
+            assert!(answer.contains("cannot read /nowhere/key.pem"), "{answer}");
+        }
+        assert!(daemon.labels().await.list().is_empty());
+        assert!(daemon.get_table("extra").await.is_none());
+        // A long configuration fits into a request.
+        let text = make_conf(false) + &"# more than 64 KiB\n".repeat(10_000);
+        let long = RpcRequest::Configure {
+            path: None,
+            text: Some(text),
+            check: true,
+            confirm_within: None,
+            token: None,
+        };
+        assert_eq!(ask(long).await, preview);
         std::fs::write(&conf_path, make_conf(true)).unwrap();
         tokio::time::sleep(Duration::from_millis(120)).await;
 

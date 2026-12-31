@@ -338,6 +338,43 @@ fn takes_over_after_a_restart() {
 }
 
 #[test]
+fn nothing_expires_while_everybody_is_there() {
+    let all = (0..2).map(|node| Settings {
+        lifetime: 60,
+        refresh: 45,
+        ..settings(node, 1, Levels::BOTH)
+    });
+    let mut sim = Sim::new(all.collect(), &[&[0, 1]]);
+    sim.run(12);
+    let number = |sim: &Sim| {
+        let level = sim.engines[1].levels[1].as_ref().unwrap();
+        level.db.lsps.values().map(|s| s.lsp.entry.sequence).max()
+    };
+    let before = number(&sim);
+    // A network that comes and goes must not keep the rest from being told again.
+    let export = Export {
+        metric: 5,
+        level: None,
+        tag: None,
+    };
+    for round in 0..60 {
+        let is_there = round % 2 == 0;
+        sim.engines[0].set_export(own(7, false), is_there.then(|| export.clone()));
+        sim.run(5);
+        sim.check(1, 0, 15, &[(0, 0)]);
+        sim.check(0, 1, 15, &[(0, 1)]);
+    }
+    assert!(number(&sim) > before);
+    // Somebody else has let one of ours expire.
+    let level = sim.engines[0].levels[1].as_mut().unwrap();
+    let own_id = |id: &&crate::packet::LspId| id.node.system[5] == 1;
+    let id = *level.db.lsps.keys().find(own_id).unwrap();
+    level.db.lsps.remove(&id);
+    sim.run(60);
+    sim.check(1, 0, 15, &[(0, 0)]);
+}
+
+#[test]
 fn spreads_over_many_lsps() {
     let mut sim = Sim::new(flat(2, |_| {}), &[&[0, 1]]);
     let prefix = |n: u32| NetAddr::V4(ipnet::Ipv4Net::new((n << 8 | 11 << 24).into(), 24).unwrap());

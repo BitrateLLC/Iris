@@ -753,8 +753,11 @@ impl Engine {
         }
         match next {
             Next::None(problem) => self.report(key, problem),
+            // Without its reservation, the LSP itself may be gone.
             Next::End => {
-                self.lsps.get_mut(&key).expect("exists").reservation_timer = Timer::now(now)
+                if let Some(lsp) = self.lsps.get_mut(&key) {
+                    lsp.reservation_timer = Timer::now(now);
+                }
             }
             _ => {}
         }

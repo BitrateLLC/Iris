@@ -287,8 +287,9 @@ impl Engine {
 
     fn refresh(&mut self, now: Instant) {
         for prefix in std::mem::take(&mut self.dirty) {
-            self.learned
-                .retain(|p, all| *p != prefix || !all.is_empty());
+            if self.learned.get(&prefix).is_some_and(BTreeMap::is_empty) {
+                self.learned.remove(&prefix);
+            }
             let new = self.current(&prefix).filter(|new| new.metric < INFINITY);
             let old = self.announced.get_mut(&prefix);
             match (old, new) {

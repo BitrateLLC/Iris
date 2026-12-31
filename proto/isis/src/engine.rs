@@ -258,6 +258,8 @@ pub(crate) struct Level {
     /// When to look at our LSPs again
     write_at: Option<Instant>,
     written: Option<Instant>,
+    /// When to send each of ours again, even if it is still the same
+    refresh_at: BTreeMap<LspId, Instant>,
     pub backoff: Backoff,
     /// From the last calculation
     pub network: Network,
@@ -309,6 +311,7 @@ impl Engine {
                 strange: BTreeMap::new(),
                 write_at: Some(now),
                 written: None,
+                refresh_at: BTreeMap::new(),
                 backoff: Backoff::new(cfg.spf_delay, now),
                 network: Network::new(),
                 paths: BTreeMap::new(),
@@ -1122,14 +1125,15 @@ impl Engine {
     }
 
     /// Brings our LSPs up to date.
-    fn write(&mut self, number: usize, is_all: bool) {
+    fn write(&mut self, number: usize) {
+        let now = self.now;
         self.label_adjacencies();
         let bodies = self.bodies(number);
         let Some(level) = &mut self.levels[number] else {
             return;
         };
         level.write_at = None;
-        level.written = Some(self.now);
+        level.written = Some(now);
         let strange = std::mem::take(&mut level.strange);
         let before = std::mem::replace(&mut level.own, bodies);
         let sequence = |id: &LspId| {
@@ -1139,16 +1143,32 @@ impl Engine {
         let ids: BTreeSet<LspId> = before.keys().chain(strange.keys()).copied().collect();
         let gone = ids.into_iter().filter(|id| !level.own.contains_key(id));
         let gone: Vec<_> = gone.map(|id| (id, sequence(&id))).collect();
-        let changed = level.own.iter().filter(|(id, body)| {
-            is_all || strange.contains_key(id) || before.get(id) != Some(*body)
+        let is_different = |id: &LspId, body| {
+            let stored = level.db.lsps.get(id);
+            strange.contains_key(id)
+                || before.get(id) != Some(body)
+                || stored.is_none_or(Stored::is_purged)
+        };
+        let is_old = |id: &LspId| level.refresh_at.get(id).is_none_or(|at| *at <= now);
+        let new = level.own.iter().filter_map(|(id, body)| {
+            let is_different = is_different(id, body);
+            (is_different || is_old(id)).then(|| {
+                let sequence = sequence(id).saturating_add(1);
+                (*id, body.clone(), sequence, is_different)
+            })
         });
-        let changed = changed.map(|(id, body)| (*id, body.clone(), sequence(id).saturating_add(1)));
-        let changed: Vec<_> = changed.collect();
+        let new: Vec<_> = new.collect();
+        level.refresh_at.retain(|id, _| level.own.contains_key(id));
+        let refresh = Duration::from_secs(self.cfg.refresh.into());
+        for (id, ..) in &new {
+            let at = now + jitter(refresh, 0.75, 1.0);
+            level.refresh_at.insert(*id, at);
+        }
         for (id, sequence) in gone {
             self.purge(number, id, sequence);
         }
-        let is_different = !changed.is_empty();
-        for (id, (flags, body), sequence) in changed {
+        let is_different = new.iter().any(|(.., is_different)| *is_different);
+        for (id, (flags, body), sequence, _) in new {
             let entry = Entry {
                 lifetime: self.cfg.lifetime,
                 id,
@@ -1247,11 +1267,10 @@ impl Engine {
         }
         let is_overloaded = self.is_overloaded();
         for number in 0..2 {
-            let refresh = jitter(Duration::from_secs(self.cfg.refresh.into()), 0.75, 1.0);
             let Some(level) = &mut self.levels[number] else {
                 continue;
             };
-            let is_old = level.written.is_some_and(|at| now >= at + refresh);
+            let is_old = level.refresh_at.values().any(|at| *at <= now);
             let flag = |(flags, _): &(u8, Vec<u8>)| flags & crate::packet::FLAG_OVERLOAD != 0;
             let own = level.own.iter().find(|(id, _)| id.node.circuit == 0);
             let is_other = own.is_some_and(|(_, body)| flag(body) != is_overloaded);
@@ -1259,7 +1278,7 @@ impl Engine {
                 continue;
             }
             if is_old || is_other || level.write_at.is_some_and(|at| at <= now) {
-                self.write(number, is_old);
+                self.write(number);
             }
         }
         self.work();
@@ -1285,13 +1304,17 @@ impl Engine {
             let Some(level) = &mut self.levels[number] else {
                 continue;
             };
+            let mut gone = Vec::new();
             for id in level.db.expired(now) {
-                let Some(stored) = level.db.lsps.get(&id) else {
-                    continue;
-                };
-                let sequence = stored.lsp.entry.sequence;
+                if level.own.contains_key(&id) {
+                    // It is still right, so others need a new one.
+                    level.refresh_at.insert(id, now);
+                } else if let Some(stored) = level.db.lsps.get(&id) {
+                    gone.push((id, stored.lsp.entry.sequence));
+                }
+            }
+            for (id, sequence) in gone {
                 self.purge(number, id, sequence);
-                return;
             }
         }
     }

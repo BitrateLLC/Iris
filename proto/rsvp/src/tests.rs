@@ -447,6 +447,34 @@ fn rfc3209_paths_without_a_map() {
 }
 
 #[test]
+fn a_destination_can_become_an_own_address() {
+    let mut sim = Sim::new(4, &SQUARE, &[(0, tunnel(3, 0.0))]);
+    sim.route(0, &[(3, 1, 0)]);
+    sim.route(1, &[(3, 3, 1)]);
+    sim.run(3.0);
+    assert_eq!(sim.trace(0, 3), Some(vec![1, 3]));
+    let info = |index, name: &str, address, len| InterfaceInfo {
+        index,
+        name: name.into(),
+        up: true,
+        carrier: true,
+        mtu: 1500,
+        addrs: vec![NetAddr::V4(Ipv4Net::new(address, len).unwrap())],
+        ..InterfaceInfo::default()
+    };
+    let own = [
+        info(1, "lo", own(0), 32),
+        info(2, "lo2", own(3), 32),
+        info(10, "e0", on_link(0, 0), 24),
+        info(12, "e2", on_link(2, 0), 24),
+    ];
+    sim.engines[0].set_interfaces(&own, sim.now);
+    sim.route(0, &[(3, 2, 2)]);
+    sim.run(3.0);
+    assert_eq!(sim.trace(0, 3), None);
+}
+
+#[test]
 fn rfc3209_neighbors_that_restart() {
     let mut sim = Sim::new(4, &SQUARE, &[(0, tunnel(3, 1.0))]);
     sim.describe();

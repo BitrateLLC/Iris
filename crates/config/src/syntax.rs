@@ -4,6 +4,7 @@
 //! bodies are written in the filter language, so they are kept as raw text. `let` and
 //! `include` are resolved here; which statements are allowed where is up to [`crate::native`].
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -74,21 +75,30 @@ impl Stmt {
     }
 }
 
-/// Scans `text` and everything it includes.
-pub(crate) fn load(text: &str, path: &Path) -> Result<Vec<Stmt>, ConfigError> {
+/// How deep blocks can be in each other
+const MAX_DEPTH: usize = 32;
+
+/// How long all that `$NAME` stands for can be together. Constants that are made of others could
+/// otherwise use up all memory.
+const MAX_EXPANDED: usize = 32 << 20;
+
+/// Scans `text` and everything it includes. Also returns whether there was any `include`.
+pub(crate) fn load(text: &str, path: &Path) -> Result<(Vec<Stmt>, bool), ConfigError> {
     let mut loader = Loader {
-        constants: HashMap::new(),
+        constants: Constants::default(),
         open_files: Vec::new(),
         stmts: Vec::new(),
+        has_includes: false,
     };
     loader.file(text, path)?;
-    Ok(loader.stmts)
+    Ok((loader.stmts, loader.has_includes))
 }
 
 struct Loader {
-    constants: HashMap<String, String>,
+    constants: Constants,
     open_files: Vec<PathBuf>,
     stmts: Vec<Stmt>,
+    has_includes: bool,
 }
 
 impl Loader {
@@ -101,7 +111,7 @@ impl Loader {
             line: 1,
             loc: Loc::new(path, 1),
         };
-        while let Some(stmt) = scan.next_stmt(&self.constants, None)? {
+        while let Some(stmt) = scan.next_stmt(&self.constants, &[])? {
             match stmt.key() {
                 "let" => self.constant(&stmt)?,
                 "include" => self.include(&stmt, path)?,
@@ -118,6 +128,7 @@ impl Loader {
         };
         if self
             .constants
+            .values
             .insert(name.text.clone(), value.clone())
             .is_some()
         {
@@ -130,6 +141,7 @@ impl Loader {
         let ([_, pattern], Body::None) = (stmt.words.as_slice(), &stmt.body) else {
             return Err(stmt.loc.err("expected `include \"path\";`"));
         };
+        self.has_includes = true;
         let fail = |what: &str, e: std::io::Error| stmt.loc.err(format!("cannot read {what}: {e}"));
         let paths = resolve_include_paths(&pattern.text, from.parent())
             .map_err(|e| fail(&pattern.text, e))?;
@@ -147,7 +159,12 @@ impl Loader {
     }
 }
 
-type Constants = HashMap<String, String>;
+#[derive(Default)]
+struct Constants {
+    values: HashMap<String, String>,
+    /// The length of what they were replaced with
+    expanded: Cell<usize>,
+}
 
 struct Scanner<'a> {
     src: &'a str,
@@ -211,12 +228,13 @@ impl Scanner<'_> {
     }
 
     /// Reads the next statement, or `None` at the end of the file or enclosing block.
-    /// `block` is the line the enclosing `{` is on; `None` at the top level.
+    /// `blocks` has the lines that the enclosing `{` are on.
     fn next_stmt(
         &mut self,
         constants: &Constants,
-        block: Option<usize>,
+        blocks: &[usize],
     ) -> Result<Option<Stmt>, ConfigError> {
+        let block = blocks.last().copied();
         self.skip_space()?;
         while self.peek() == Some(';') {
             self.bump();
@@ -261,8 +279,12 @@ impl Scanner<'_> {
                         let text = self.raw(constants, '}', open)?;
                         break Body::Raw(text, body_line);
                     }
+                    if blocks.len() >= MAX_DEPTH {
+                        return Err(self.err(open, "too many blocks in each other"));
+                    }
+                    let blocks = [blocks, &[open]].concat();
                     let mut stmts = Vec::new();
-                    while let Some(stmt) = self.next_stmt(constants, Some(open))? {
+                    while let Some(stmt) = self.next_stmt(constants, &blocks)? {
                         stmts.push(stmt);
                     }
                     break Body::Block(stmts);
@@ -332,6 +354,26 @@ impl Scanner<'_> {
         }))
     }
 
+    fn lookup<'c>(
+        &self,
+        constants: &'c Constants,
+        name: &str,
+        line: usize,
+    ) -> Result<&'c str, ConfigError> {
+        let value = constants.values.get(name).ok_or_else(|| {
+            let msg = format!("`${name}` is not defined (a `let` must come before its first use)");
+            self.err(line, msg)
+        })?;
+        let expanded = constants.expanded.get() + value.len();
+        constants.expanded.set(expanded);
+        if expanded > MAX_EXPANDED {
+            let most = MAX_EXPANDED >> 20;
+            let msg = format!("with `${name}`, all constants together are longer than {most} MiB");
+            return Err(self.err(line, msg));
+        }
+        Ok(value)
+    }
+
     fn quoted(&mut self) -> Result<String, ConfigError> {
         let line = self.line;
         self.bump();
@@ -376,7 +418,7 @@ impl Scanner<'_> {
                 line,
             });
         };
-        let value = lookup(constants, name).ok_or_else(|| self.err(line, undefined(name)))?;
+        let value = self.lookup(constants, name, line)?;
         // A constant may hold a quoted string.
         if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
             && !inner.contains(['"', '\\'])
@@ -447,8 +489,7 @@ impl Scanner<'_> {
                         .unwrap_or(self.rest().len());
                     let name = self.rest()[..len].to_string();
                     self.pos += len;
-                    let value =
-                        lookup(constants, &name).ok_or_else(|| self.err(line, undefined(&name)))?;
+                    let value = self.lookup(constants, &name, line)?;
                     out.push_str(value);
                     continue;
                 }
@@ -475,14 +516,6 @@ fn is_policy(words: &[Word], keyword: &str) -> bool {
 
 fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn lookup<'a>(constants: &'a Constants, name: &str) -> Option<&'a str> {
-    constants.get(name).map(String::as_str)
-}
-
-fn undefined(name: &str) -> String {
-    format!("`${name}` is not defined (a `let` must come before its first use)")
 }
 
 /// Puts a `let` value on one line without its comments, so expanding it moves no other line.

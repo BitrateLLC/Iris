@@ -335,6 +335,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_best_route_stays_first_during_a_refresh() {
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let prefix = NetAddr::from_str("198.51.100.0/24").unwrap();
+        let mut channels = Vec::new();
+        let route = |name: &str, preference| {
+            let attrs = RouteAttrs::new(preference, RouteSource::Static, RouteDest::Blackhole);
+            RouteEntry::new(prefix, RouteSourceId::new(name, 0), interner.intern(attrs))
+        };
+        for (name, preference) in [("good", 200), ("bad", 100)] {
+            let channel = table.attach_channel(ChannelConfig::new(name));
+            let channel = channel.await.unwrap();
+            channel.update(route(name, preference)).await.unwrap();
+            channels.push(channel);
+        }
+        let first = async || {
+            let routes = table.query_routes(None).await.unwrap();
+            routes[0].routes[0].source.proto_name.to_string()
+        };
+        channels[0].begin_refresh().await.unwrap();
+        for preference in [90, 100] {
+            channels[1].update(route("bad", preference)).await.unwrap();
+            assert_eq!(first().await, "good");
+        }
+        channels[0].update(route("good", 200)).await.unwrap();
+        channels[0].end_refresh().await.unwrap();
+        assert_eq!(first().await, "good");
+        table.shutdown().await;
+    }
+
+    /// With several threads, tables run in one of their own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn tables_can_run_the_deepest_filters() {
+        let depth = 95;
+        let body = format!(
+            "{}return f(){};{}",
+            "if true then { ".repeat(depth),
+            " + 1".repeat(depth),
+            " }".repeat(depth)
+        );
+        let script = format!("function f() {{ {body} }} f(); accept;");
+        let compile =
+            move || iris_filter::DslFilter::compile("deep", &script, FilterAction::Accept, None);
+        // The thread of a test is too small for that without optimizations.
+        let thread = std::thread::Builder::new().stack_size(iris_filter::dsl::STACK_SIZE);
+        let filter = thread.spawn(compile).unwrap().join().unwrap();
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let config = ChannelConfig {
+            in_filter: Arc::new(filter.unwrap()),
+            ..ChannelConfig::new("x")
+        };
+        let channel = table.attach_channel(config).await.unwrap();
+        let attrs = RouteAttrs::new(100, RouteSource::Static, RouteDest::Blackhole);
+        let prefix = "192.0.2.0/24".parse().unwrap();
+        let route = RouteEntry::new(prefix, RouteSourceId::new("x", 0), interner.intern(attrs));
+        channel.update(route).await.unwrap();
+        // It gave up at the limit for calls, but it is still there.
+        table.query_routes(None).await.unwrap();
+        table.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_and_multicast_are_not_learned() {
+        let interner = Arc::new(AttrInterner::new());
+        let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));
+        let channel = table.attach_channel(ChannelConfig::new("x")).await.unwrap();
+        use RouteSource::{Babel, Bgp, Isis, Nhrp, Ospf, Rift, Rip, Static};
+        for source in [Babel, Bgp, Isis, Nhrp, Ospf, Rift, Rip, Static] {
+            let attrs = interner.intern(RouteAttrs::new(100, source, RouteDest::Blackhole));
+            for prefix in ["127.0.0.0/8", "224.0.0.0/4", "192.0.2.0/24"] {
+                let (prefix, id) = (prefix.parse().unwrap(), RouteSourceId::new("x", 0));
+                let route = RouteEntry::new(prefix, id, Arc::clone(&attrs));
+                channel.update(route).await.unwrap();
+            }
+            let count = table.query_routes(None).await.unwrap().len();
+            assert_eq!(count, if source == Static { 3 } else { 1 }, "{source}");
+        }
+        table.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn lpm_skips_filtered_only_more_specific_and_family_mismatch_safe() {
         let interner = Arc::new(AttrInterner::new());
         let table = spawn_routing_table("main4", AddrFamily::Ipv4, Arc::clone(&interner));

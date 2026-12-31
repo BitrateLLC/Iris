@@ -6,9 +6,8 @@ use std::sync::{Arc, Mutex};
 use iris_types::ProtoClass;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::{error, info};
 
-use crate::{CoreError, ProtoCmd, Protocol, ProtocolContext};
+use crate::{CoreError, ProtoCmd, Protocol, ProtocolContext, cleanup};
 
 #[derive(Debug, Clone)]
 pub(crate) struct ChildInfo {
@@ -35,6 +34,10 @@ impl Children {
             .iter()
             .map(|(n, c)| (n.clone(), c.clone()))
             .collect()
+    }
+
+    pub(crate) fn remove(&self, name: &str) {
+        self.0.lock().expect("lock poisoned").remove(name);
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<ChildInfo> {
@@ -102,23 +105,9 @@ impl ProtocolContext {
         };
         let children = self.children.clone();
         let mut running = children.0.lock().expect("lock poisoned");
-        running.insert(name.clone(), info);
+        running.insert(name, info);
         drop(running);
-        let (labels, link_state) = (self.labels.clone(), self.link_state.clone());
-        let overlay = self.overlay.clone();
-        let (flows, state_queries) = (self.flows.clone(), self.state_queries.clone());
-        let task = tokio::spawn(async move {
-            info!(protocol = %name, "protocol task started");
-            if let Err(error) = proto.run(ctx, cmd_rx).await {
-                error!(protocol = %name, %error, "protocol task exited with error");
-            }
-            labels.release_all(&name);
-            link_state.release_all(&name);
-            flows.release_all(&name);
-            overlay.release_all(&name);
-            state_queries.release(&name);
-            children.0.lock().expect("lock poisoned").remove(&name);
-        });
+        let task = tokio::spawn(cleanup::run(proto, ctx, cmd_rx));
         Ok(Child { cmd_tx, task })
     }
 }

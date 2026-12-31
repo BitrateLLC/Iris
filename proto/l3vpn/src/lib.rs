@@ -58,6 +58,18 @@ impl L3vpnProtocol {
     }
 }
 
+/// What tells the paths to a network apart. A host can have two of them from the same router
+/// while it changes its MAC address, so for hosts it is all that is known.
+type PathKey = (Rd, u32, Option<OverlayKey>, RouteSourceId);
+
+fn path_key(key: &OverlayKey, rd: Rd, source: RouteSourceId) -> PathKey {
+    match key {
+        OverlayKey::Mac { .. } => (rd, 0, Some(key.clone()), source),
+        OverlayKey::Prefix { tag, .. } => (rd, *tag, None, source),
+        _ => (rd, 0, None, source),
+    }
+}
+
 struct Vpn {
     cfg: L3vpnConfig,
     ctx: ProtocolContext,
@@ -69,7 +81,8 @@ struct Vpn {
     imported: BTreeMap<OverlayKey, Vec<(RouteSourceId, IpAddr, u64)>>,
     /// Those that would be there if there was a way to the next hop
     waiting: BTreeSet<OverlayKey>,
-    ids: HashMap<(Rd, RouteSourceId), u64>,
+    ids: HashMap<PathKey, u64>,
+    next_id: u64,
     tunnel: Option<Tunnel>,
     /// The own routes, if they may have to be told again
     routes: BTreeMap<NetAddr, RouteEntry>,
@@ -324,8 +337,11 @@ impl Vpn {
                 self.waiting.insert(key.clone());
                 continue;
             };
-            let next = self.ids.len() as u64;
-            let id = *self.ids.entry((rd, *source)).or_insert(next);
+            let id = *self
+                .ids
+                .entry(path_key(key, rd, *source))
+                .or_insert(self.next_id);
+            self.next_id = self.next_id.max(id + 1);
             let Some((channel, handle)) = self.channel(net.family()) else {
                 break;
             };
@@ -347,7 +363,10 @@ impl Vpn {
             let next_hop = route.next_hop().unwrap_or(Ipv4Addr::UNSPECIFIED.into());
             new.push((*source, next_hop, id));
         }
-        for (_, _, id) in old {
+        for (source, _, id) in old {
+            if matches!(key, OverlayKey::Mac { .. }) {
+                self.ids.remove(&path_key(key, rd, source));
+            }
             if let Some((_, handle)) = self.channel(net.family()) {
                 let source = RouteSourceId::new(self.cfg.name.clone(), id);
                 handle.withdraw(net, source).await?;
@@ -482,6 +501,7 @@ impl Protocol for L3vpnProtocol {
             imported: BTreeMap::new(),
             waiting: BTreeSet::new(),
             ids: HashMap::new(),
+            next_id: 0,
             tunnel: None,
             routes: BTreeMap::new(),
             problem: None,

@@ -93,6 +93,10 @@ Functions are written at the top level of the file. They see the route, but not 
 
 **`&&` and `||` have the same rank and are read from left to right.** `a || b && c` means `(a || b) && c`, so write parentheses.
 
+### How deep filters can be
+
+Blocks, parentheses, calls and calculations can be up to 100 levels deep in each other, everything counted together. Each `+`, `-`, `*` or `/` in a row is one level too. Chains of `else if` and of `&&` and `||` can be as long as you like, which matters for filters that a script writes. For long lists, a [set](#sets) is shorter and faster.
+
 ## Sets
 
 | Expression | Matches |

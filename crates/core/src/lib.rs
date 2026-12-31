@@ -3,6 +3,7 @@
 pub mod backoff;
 mod channels;
 mod children;
+mod cleanup;
 mod flows;
 mod in_vrf;
 mod label_paths;
@@ -46,7 +47,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, OnceCell, RwLock, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 pub use backoff::Backoff;
 pub use channels::{ChannelSettings, next_event, second_channel};
@@ -1029,37 +1030,7 @@ impl IrisDaemon {
             cancel: proto_cancel.clone(),
         };
 
-        let task_name = name.clone();
-        let (labels, restart) = (self.labels.clone(), self.restart.clone());
-        let (link_state, flows) = (self.link_state.clone(), self.flows.clone());
-        let vrf_targets = self.vrf_targets.clone();
-        let overlay = self.overlay.clone();
-        let policies = self.policies.clone();
-        let (te, tunnels) = (self.te.clone(), self.tunnels.clone());
-        let state_queries = self.state_queries.clone();
-        let details = self.details.clone();
-        let paths = self.paths.clone();
-        let handle = tokio::spawn(async move {
-            info!(protocol = %task_name, %class, "protocol task started");
-            if let Err(err) = proto.run(ctx, cmd_rx).await {
-                error!(protocol = %task_name, error = %err, "protocol task exited with error");
-            } else {
-                info!(protocol = %task_name, "protocol task stopped");
-            }
-            if !restart.is_leaving() {
-                labels.release_all(&task_name);
-            }
-            link_state.release_all(&task_name);
-            flows.release_all(&task_name);
-            vrf_targets.release_all(&task_name);
-            overlay.release_all(&task_name);
-            policies.release_all(&task_name);
-            te.release(&task_name);
-            tunnels.release(&task_name);
-            state_queries.release(&task_name);
-            details.release(&task_name);
-            paths.release(&task_name);
-        });
+        let handle = tokio::spawn(cleanup::run(proto, ctx, cmd_rx));
 
         protos.insert(
             name.clone(),
@@ -1108,6 +1079,8 @@ impl IrisDaemon {
                     "protocol task did not exit within timeout; aborting"
                 );
                 running.handle.abort();
+                // It cleans up at its next `await`, which must not hit a new one with this name.
+                let _ = tokio::time::timeout(Duration::from_secs(1), &mut running.handle).await;
             }
         }
         Ok(())
@@ -1400,6 +1373,53 @@ mod tests {
             let _ = ctx.channel.detach().await;
             Ok(())
         }
+    }
+
+    /// Has something to say, and then ends in one way or another.
+    struct Broken {
+        panics: bool,
+    }
+
+    #[async_trait]
+    impl Protocol for Broken {
+        fn name(&self) -> &str {
+            "broken"
+        }
+        fn proto_class(&self) -> ProtoClass {
+            ProtoClass::Static
+        }
+        fn table_name(&self) -> &str {
+            ""
+        }
+        fn channel_config(&self) -> ChannelConfig {
+            ChannelConfig::new("broken")
+        }
+        async fn run(
+            self: Box<Self>,
+            ctx: ProtocolContext,
+            _commands: mpsc::Receiver<ProtoCmd>,
+        ) -> anyhow::Result<()> {
+            ctx.labels.assign("broken", "a test");
+            assert!(!self.panics, "it is broken");
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_stays_behind_after_a_panic_or_an_abort() {
+        let kernel = Arc::new(MemoryKernelBackend::new());
+        let daemon = IrisDaemon::new(Ipv4Addr::new(10, 0, 0, 1), kernel);
+        for panics in [true, false] {
+            let broken = Box::new(Broken { panics });
+            daemon.spawn_protocol(broken).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let labels = daemon.labels().await.list();
+            assert_eq!(labels.len(), usize::from(!panics));
+            // The other one does not listen.
+            daemon.stop_protocol("broken").await.unwrap();
+            assert!(daemon.labels().await.list().is_empty());
+        }
+        daemon.shutdown().await;
     }
 
     #[tokio::test]

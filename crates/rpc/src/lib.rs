@@ -21,9 +21,10 @@ use iris_types::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Maximum JSON-RPC request line length accepted over the control socket (64 KiB DoS guard).
+/// The longest request on the control socket. A new configuration has to fit into it, which can
+/// have 64 MiB over NETCONF and RESTCONF, and is longer here because of its line breaks and quotes.
 #[cfg(unix)]
-const MAX_RPC_LINE_BYTES: usize = 64 * 1024;
+const MAX_RPC_LINE_BYTES: usize = 128 << 20;
 
 #[derive(Debug, Error)]
 pub enum RpcError {
@@ -653,6 +654,8 @@ pub async fn serve_unix_listener(
                     }
                     Err(err) => {
                         error!(error = %err, "failed accepting control socket connection");
+                        // It would fail again at once, such as without free file descriptors.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
                 }
             }

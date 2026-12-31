@@ -713,6 +713,30 @@ fn single_protocols_can_be_named_as_sources() {
 }
 
 #[test]
+fn nesting_and_constants_have_a_limit() {
+    let error = |text: &str| IrisConfig::from_text(text).unwrap_err().to_string();
+    let deep = "x {".repeat(30_000);
+    assert!(error(&deep).contains("too many blocks in each other"));
+    let mut text = "let A0 = xxxxxxxxxxxxxxxx;".to_string();
+    for n in 1..40 {
+        let last = n - 1;
+        text += &format!("\nlet A{n} = $A{last} $A{last};");
+    }
+    assert!(error(&text).contains("longer than 32 MiB"));
+}
+
+#[test]
+fn only_an_include_is_one() {
+    let has_includes = |text: &str| {
+        let result = IrisConfig::from_text_with_includes("/nowhere/iris.conf", text);
+        result.unwrap().1
+    };
+    let text = "router-id 10.0.0.1;\n/*\ninclude-any\ninclude \"x\";\n*/";
+    assert!(!has_includes(text));
+    assert!(has_includes(&format!("{text} include \"none/*.conf\";")));
+}
+
+#[test]
 fn differences_are_shown_like_a_file() {
     let config = |hold: &str, flows: &str, rest: &str| {
         let text = format!(

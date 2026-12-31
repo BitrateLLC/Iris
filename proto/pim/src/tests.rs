@@ -456,6 +456,31 @@ fn rfc7761_asserts() {
 }
 
 #[test]
+fn neighbors_cannot_ask_for_any_number_of_groups() {
+    let mut sim = line(false);
+    let (from, to) = (address(1, 1), address(1, 0));
+    // Router 0 has heard of 1.
+    sim.run(5);
+    let engine = &mut sim.engines[0];
+    for part in 0..200u32 {
+        let groups = (0..100).map(|n| packet::GroupWants {
+            group: std::net::Ipv4Addr::from(0xe100_0000 + part * 100 + n).into(),
+            joins: vec![packet::Want::All(address(POINT, POINT))],
+            prunes: Vec::new(),
+        });
+        let wants = Message::JoinPrune(packet::JoinPrune {
+            upstream: to,
+            holdtime: 210,
+            groups: groups.collect(),
+        });
+        let destination = ip("224.0.0.13");
+        let data = wants.write(from, destination);
+        engine.receive(2, from, destination, &data, sim.now);
+    }
+    assert_eq!(sim.engines[0].group_count(), 16384);
+}
+
+#[test]
 fn elects_a_router_for_hosts() {
     // 0 and 1 are both at the receivers, the rendezvous point is behind them.
     let networks: [&[usize]; 3] = [&[0, 1], &[0, 1, 2], &[2]];

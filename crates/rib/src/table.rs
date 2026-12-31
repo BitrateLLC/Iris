@@ -631,7 +631,13 @@ enum TableCmd {
 fn is_valid_dynamic_prefix(prefix: NetAddr, source: RouteSource) -> bool {
     if !matches!(
         source,
-        RouteSource::Bgp | RouteSource::Ospf | RouteSource::Babel
+        RouteSource::Bgp
+            | RouteSource::Ospf
+            | RouteSource::Babel
+            | RouteSource::Rip
+            | RouteSource::Isis
+            | RouteSource::Rift
+            | RouteSource::Nhrp
     ) {
         return true;
     }
@@ -781,6 +787,8 @@ pub fn spawn_routing_table(
         // Tokio would often run it in the thread of whoever has just sent something, and that only
         // once the sender has nothing more to do.
         let thread = std::thread::Builder::new().name(format!("table {}", handle.name));
+        // Filters run in it.
+        let thread = thread.stack_size(iris_filter::dsl::STACK_SIZE);
         let thread = thread.spawn(move || runtime.block_on(actor.run(cmd_rx)));
         thread.expect("no thread for a routing table");
     }

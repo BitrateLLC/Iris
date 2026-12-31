@@ -140,7 +140,8 @@ pub(crate) const NAMED_SOURCES: &str = "# from these blocks\n";
 
 type Result<T> = std::result::Result<T, ConfigError>;
 
-pub(crate) fn parse(text: &str, path: &Path) -> Result<IrisConfig> {
+/// Also returns whether the text includes other files.
+pub(crate) fn parse(text: &str, path: &Path) -> Result<(IrisConfig, bool)> {
     parse_config(text, path).map_err(|e| match (old_format(text), e) {
         (Some(hint), ConfigError::Syntax { file, line, msg }) => ConfigError::Syntax {
             msg: format!("{msg}\n{hint}"),
@@ -186,16 +187,16 @@ fn old_format(text: &str) -> Option<&'static str> {
     })
 }
 
-fn parse_config(text: &str, path: &Path) -> Result<IrisConfig> {
+fn parse_config(text: &str, path: &Path) -> Result<(IrisConfig, bool)> {
     let start = Loc::new(path, 1);
     let mut b = Builder::default();
-    let stmts = load(text, path)?;
+    let (stmts, has_includes) = load(text, path)?;
     // The other statements need to know the address families of the tables.
     let (tables, others): (Vec<_>, Vec<_>) = stmts.iter().partition(|s| s.key() == "table");
     for stmt in tables.into_iter().chain(others) {
         b.top_level(stmt)?;
     }
-    b.finish(&start)
+    Ok((b.finish(&start)?, has_includes))
 }
 
 /// The value words of one statement, read left to right.

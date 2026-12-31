@@ -244,6 +244,10 @@ impl Client {
             let query = tokio::select! {
                 () = at(self.expires) => {
                     self.expire();
+                    if !is_idle && !wants_all {
+                        // The changes on the way are for data that is gone.
+                        return Next::Now;
+                    }
                     continue;
                 }
                 () = at(answer_by) => {
@@ -742,6 +746,39 @@ mod tests {
 
         // A reload asks for everything.
         daemon.reload_protocol("rpki1").await.unwrap();
+        let again = read_pdu(&mut sock).await.unwrap();
+        assert_eq!(again, RtrPdu::ResetQuery { version: 1 });
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn changes_for_data_that_has_expired_are_not_used() {
+        let expire = Interval {
+            secs: 1,
+            keep: true,
+        };
+        let (daemon, listener) = start(|cfg| cfg.expire = expire).await;
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_pdu(&mut sock).await.unwrap();
+        let response = RtrPdu::CacheResponse {
+            version: 1,
+            session_id: 7,
+        };
+        let roa = prefix(1, true, "198.51.100.0/24", 24, 65010);
+        send(&mut sock, &[response.clone(), roa, end(1, 42)]).await;
+        wait_for(&daemon, "1 ROAs").await;
+        let news = RtrPdu::SerialNotify {
+            version: 1,
+            session_id: 7,
+            serial: 43,
+        };
+        send(&mut sock, &[news]).await;
+        let query = read_pdu(&mut sock).await.unwrap();
+        assert!(matches!(query, RtrPdu::SerialQuery { .. }));
+        send(&mut sock, &[response]).await;
+        // The rest takes too long, so it asks for everything instead.
+        let again = tokio::time::timeout(Duration::from_secs(10), listener.accept()).await;
+        let (mut sock, _) = again.expect("a new connection").unwrap();
         let again = read_pdu(&mut sock).await.unwrap();
         assert_eq!(again, RtrPdu::ResetQuery { version: 1 });
         daemon.shutdown().await;

@@ -312,11 +312,11 @@ pub fn compare_best_path(a: &RouteEntry, b: &RouteEntry) -> Ordering {
 /// panics regardless of input permutation).
 ///
 /// Algorithm:
-/// 1. Group BGP routes by `(is_valid, stale, preference, first_as)`.
+/// 1. Group BGP routes by `(is_valid, preference, first_as)`.
 /// 2. Within each group, find the best route(s) using intra-AS comparison (including MED).
 ///    Group winners (and any ECMP-equal ties on MED/attributes) receive `med_rank = 0`;
 ///    routes that strictly lost to a better route from the same neighboring AS receive `med_rank = 1`.
-/// 3. Sort the entire slice by a strict total order: `(is_valid, !stale, preference)` ->
+/// 3. Sort the entire slice by a strict total order: `(is_valid, preference)` ->
 ///    `med_rank` (group winners beat intra-AS MED losers) -> cross-AS total order (`compare_med = false`
 ///    for rank 0, `compare_med = true` for rank 1).
 pub fn sort_prefix_routes<T>(list: &mut [T], entry_of: impl Fn(&T) -> Candidate) {
@@ -326,8 +326,8 @@ pub fn sort_prefix_routes<T>(list: &mut [T], entry_of: impl Fn(&T) -> Candidate)
     let candidates: Vec<Candidate> = list.iter().map(entry_of).collect();
     let prefer_older = candidates.iter().any(|route| route.prefer_older);
 
-    // Step 1: For each (is_valid, stale, preference, is_reachable, first_as) BGP bucket, find the intra-AS winner
-    type GroupKey = (bool, bool, u16, bool, FirstAsKey);
+    // Step 1: For each (is_valid, preference, is_reachable, first_as) BGP bucket, find the intra-AS winner
+    type GroupKey = (bool, u16, bool, FirstAsKey);
     // Nearly always there are only a few, so that a list is faster than a map.
     let mut best_in_group: Vec<(GroupKey, usize)> = Vec::new();
     for (idx, entry) in candidates.iter().enumerate() {
@@ -336,7 +336,6 @@ pub fn sort_prefix_routes<T>(list: &mut [T], entry_of: impl Fn(&T) -> Candidate)
         }
         let key: GroupKey = (
             entry.is_valid(),
-            entry.flags.stale,
             entry.preference,
             entry.is_reachable,
             entry.first_as,
@@ -363,7 +362,6 @@ pub fn sort_prefix_routes<T>(list: &mut [T], entry_of: impl Fn(&T) -> Candidate)
             }
             let key: GroupKey = (
                 entry.is_valid(),
-                entry.flags.stale,
                 entry.preference,
                 entry.is_reachable,
                 entry.first_as,
@@ -386,11 +384,6 @@ pub fn sort_prefix_routes<T>(list: &mut [T], entry_of: impl Fn(&T) -> Candidate)
         match (a.is_valid(), b.is_valid()) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,
-            _ => {}
-        }
-        match (a.flags.stale, b.flags.stale) {
-            (false, true) => return Ordering::Less,
-            (true, false) => return Ordering::Greater,
             _ => {}
         }
         match b.preference.cmp(&a.preference) {
@@ -436,9 +429,6 @@ pub fn is_ecmp_equal(a: impl Into<Candidate>, b: impl Into<Candidate>) -> bool {
 
 fn are_ecmp_equal(a: &Candidate, b: &Candidate) -> bool {
     if !a.is_valid() || !b.is_valid() {
-        return false;
-    }
-    if a.flags.stale != b.flags.stale {
         return false;
     }
     // Never merge routes from different routing protocols (e.g. Static + BGP)

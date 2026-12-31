@@ -1125,11 +1125,19 @@ impl IrisConfig {
     /// Loads the native `iris.conf` format, resolving `include` relative to the file.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        native::parse(&std::fs::read_to_string(path)?, path)
+        Ok(native::parse(&std::fs::read_to_string(path)?, path)?.0)
     }
 
     /// The same for text that is not in the file, or not yet.
     pub fn from_text_for(path: impl AsRef<Path>, text: &str) -> Result<Self, ConfigError> {
+        Ok(Self::from_text_with_includes(path, text)?.0)
+    }
+
+    /// Also returns whether the text includes other files.
+    pub fn from_text_with_includes(
+        path: impl AsRef<Path>,
+        text: &str,
+    ) -> Result<(Self, bool), ConfigError> {
         native::parse(text, path.as_ref())
     }
 
@@ -1140,7 +1148,7 @@ impl IrisConfig {
 
     /// Parses native configuration text; `include` is relative to the working directory.
     pub fn from_text(text: &str) -> Result<Self, ConfigError> {
-        native::parse(text, Path::new("<config>"))
+        Self::from_text_for("<config>", text)
     }
 
     /// The main table of an address family, if there is any table for it. It is the first one, and

@@ -29,6 +29,8 @@ const FOREVER: Duration = Duration::from_secs(365 * 86400);
 
 /// Hosts can make up as many as they like.
 const MAX_SOURCES: usize = 16384;
+/// The same for groups
+const MAX_GROUPS: usize = 16384;
 
 /// The groups in one message; the rest goes into others.
 const MAX_WANTS: usize = 60;
@@ -242,13 +244,16 @@ impl Engine {
     }
 
     /// Creates the group, unless there are too many.
-    fn group(&mut self, group: IpAddr) -> &mut Group {
+    fn group(&mut self, group: IpAddr) -> Option<&mut Group> {
+        if self.groups.len() >= MAX_GROUPS && !self.groups.contains_key(&group) {
+            return None;
+        }
         self.dirty.insert(group);
         let point = self.net.point_of(group);
-        self.groups.entry(group).or_insert_with(|| Group {
+        Some(self.groups.entry(group).or_insert_with(|| Group {
             point,
             ..Group::default()
-        })
+        }))
     }
 
     fn source(&mut self, group: IpAddr, source: IpAddr) -> Option<&mut Source> {
@@ -263,7 +268,7 @@ impl Engine {
                 self.missing.insert(source);
             }
         }
-        Some(self.group(group).sources.entry(source).or_default())
+        Some(self.group(group)?.sources.entry(source).or_default())
     }
 
     fn local(&self, group: IpAddr) -> BTreeMap<u32, Wanted> {
@@ -463,7 +468,9 @@ impl Engine {
             for want in joins.iter().filter(|w| !(is_special && is_shared(w))) {
                 match want {
                     Want::All(at) if point == Some(*at) => {
-                        let g = self.group(wants.group);
+                        let Some(g) = self.group(wants.group) else {
+                            continue;
+                        };
                         join(&mut g.joins);
                         g.asserts.remove(&interface);
                         for (address, s) in &mut g.sources {
@@ -503,7 +510,12 @@ impl Engine {
                 .filter(|w| !(is_special && is_shared(w)))
             {
                 match want {
-                    Want::All(_) => prune(&mut self.group(wants.group).joins),
+                    Want::All(_) => {
+                        if let Some(g) = self.groups.get_mut(&wants.group) {
+                            prune(&mut g.joins);
+                            self.dirty.insert(wants.group);
+                        }
+                    }
                     Want::Source(source) => {
                         if let Some(s) = self.source(wants.group, *source) {
                             prune(&mut s.joins);
@@ -523,8 +535,10 @@ impl Engine {
                     }
                 }
             }
-            for s in self.group(wants.group).sources.values_mut() {
-                s.prunes.retain(|_, p| !p.is_ending);
+            if let Some(g) = self.group(wants.group) {
+                for s in g.sources.values_mut() {
+                    s.prunes.retain(|_, p| !p.is_ending);
+                }
             }
         }
         // Without others who may object, a prune is effective at once.
@@ -645,7 +659,9 @@ impl Engine {
                 return;
             }
         }
-        let g = self.group(group);
+        let Some(g) = self.group(group) else {
+            return;
+        };
         let old = g.asserts.get(&interface).map(|a| a.metric);
         let look = Look {
             net: &self.net,
@@ -683,7 +699,9 @@ impl Engine {
         } else {
             ASSERT_TIME
         };
-        let g = self.group(group);
+        let Some(g) = self.group(group) else {
+            return;
+        };
         let asserts = match source {
             Some(source) => &mut g.sources.entry(source).or_default().asserts,
             None => &mut g.asserts,

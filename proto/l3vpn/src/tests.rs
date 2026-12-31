@@ -291,6 +291,19 @@ async fn rfc9136_vpns_over_vxlan() {
         ("10.7.0.0/16", into.clone()),
     ];
     expect(&table, &want).await;
+    // The host gets another MAC address: for a while, there are both.
+    let new = OverlayKey::Mac {
+        rd: Rd(9),
+        tag: 0,
+        mac: Mac([2; 6]),
+        ip: "10.2.0.7".parse().ok(),
+    };
+    say(new, &[100, 900], 0x99);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    d.overlay().withdraw(&host("10.2.0.7"), "a");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    expect(&table, &want).await;
+
     let shown = |e: &Ethernet| {
         let fdb = e.fdb.iter().map(|f| (f.port, f.mac[5], f.remote));
         (fdb.collect::<Vec<_>>(), e.neighbors.len())
